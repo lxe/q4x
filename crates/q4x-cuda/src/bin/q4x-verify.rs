@@ -234,6 +234,8 @@ fn run_kl(args: &[String]) -> Result<()> {
 
     let cfg = Q4xEngineConfig {
         model_path: model.clone(),
+        source_dir: arg_val(args, "--ple").map(PathBuf::from),
+        expert_rank_path: arg_val(args, "--rank").map(PathBuf::from),
         topology: topo,
         kv_mode: kv,
         max_ctx: 8192,
@@ -334,6 +336,7 @@ fn run_bench(args: &[String]) -> Result<()> {
 
     let cfg = Q4xEngineConfig {
         model_path: model.clone(),
+        source_dir: arg_val(args, "--ple").map(PathBuf::from),
         dflash2_path: arg_val(args, "--dflash2").map(PathBuf::from),
         draft_vocab_path: arg_val(args, "--draft-vocab").map(PathBuf::from),
         expert_rank_path: arg_val(args, "--rank").map(PathBuf::from),

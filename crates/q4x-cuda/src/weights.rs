@@ -242,12 +242,24 @@ impl HostTensorStore {
                 .shape),
         }
     }
+
+    pub fn is_q8(&self, name: &str) -> bool {
+        match self {
+            Self::SafeTensors(_) => false,
+            Self::Q4x(q) => q
+                .header
+                .tensors
+                .get(name)
+                .is_some_and(|m| m.dtype == DType::Q8_0),
+        }
+    }
 }
 
-/// Host-RAM zero-copy PLE N-gram table (40.96 GB lossless BF16 across 128 shards)
+/// Host-RAM zero-copy PLE N-gram table (40.96 GB lossless BF16 or 21.76 GB Q8_0 across 128 shards)
 /// + `embed_tokens` (1.02 GB lossless BF16), plus persistent prefetch worker thread!
 pub struct HostEmbedPle {
     pub store: HostTensorStore,
+    pub ple_is_q8: bool,
     pub embed_name: String,
     pub embed_dim: usize,
     pub vocab_size: usize,
@@ -282,12 +294,14 @@ impl HostEmbedPle {
             shard_names.push(format!("{ple_pfx}.ngram_embedding.shard_{s}.weight"));
         }
         let store = HostTensorStore::Q4x(q4x);
+        let ple_is_q8 = store.is_q8(&shard_names[0]);
         let s0_shape = store.shape(&shard_names[0])?;
         let shard_rows = s0_shape[0];
         let head_dim = s0_shape[1];
 
         Ok(Self {
             store,
+            ple_is_q8,
             embed_name: "model.language_model.embed_tokens.weight".to_string(),
             embed_dim: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
@@ -308,6 +322,10 @@ impl HostEmbedPle {
         cfg: &Qwen4TextConfig,
         q4x: Option<&Q4xFile>,
     ) -> Result<Self> {
+        // Standalone Q4X PLE file (e.g. `--ple qwen4-ple-q8.q4x`)
+        if source_dir.is_file() {
+            return Self::open_from_q4x(Arc::new(Q4xFile::open(source_dir)?), cfg);
+        }
         // Open only embed_tokens + PLE shards (never mmap 64 GB of BF16 experts if using Q4X!)
         let idx_path = source_dir.join("model.safetensors.index.json");
         let idx_val: serde_json::Value = serde_json::from_slice(
@@ -357,6 +375,7 @@ impl HostEmbedPle {
 
         Ok(Self {
             store: HostTensorStore::SafeTensors(Arc::new(st)),
+            ple_is_q8: false,
             embed_name: "model.language_model.embed_tokens.weight".to_string(),
             embed_dim: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
@@ -456,23 +475,42 @@ impl HostEmbedPle {
     }
 
     pub fn gather_ple_from_ids(&self, ids: &[u64], out_u16: &mut Vec<u16>) -> Result<()> {
-        let row_bytes = self.head_dim * 2;
         out_u16.clear();
         out_u16.reserve(ids.len() * self.head_dim);
-        for &row in ids {
-            let shard = (row as usize) / self.shard_rows;
-            let local = (row as usize) % self.shard_rows;
-            let raw = self.store.tensor_bytes(&self.shard_names[shard])?;
-            let slice = &raw[local * row_bytes..(local + 1) * row_bytes];
-            let u16s: &[u16] = bytemuck::cast_slice(slice);
-            out_u16.extend_from_slice(u16s);
+        if !self.ple_is_q8 {
+            let row_bytes = self.head_dim * 2;
+            for &row in ids {
+                let shard = (row as usize) / self.shard_rows;
+                let local = (row as usize) % self.shard_rows;
+                let raw = self.store.tensor_bytes(&self.shard_names[shard])?;
+                let slice = &raw[local * row_bytes..(local + 1) * row_bytes];
+                let u16s: &[u16] = bytemuck::cast_slice(slice);
+                out_u16.extend_from_slice(u16s);
+            }
+        } else {
+            // Q8_0 row layout: (head_dim / 32) blocks x 34 bytes (2B f16 scale d + 32B i8 qs)
+            let n_blocks = self.head_dim / 32;
+            let row_bytes = n_blocks * 34;
+            for &row in ids {
+                let shard = (row as usize) / self.shard_rows;
+                let local = (row as usize) % self.shard_rows;
+                let raw = self.store.tensor_bytes(&self.shard_names[shard])?;
+                let slice = &raw[local * row_bytes..(local + 1) * row_bytes];
+                for blk in slice.chunks_exact(34) {
+                    let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                    for &qb in &blk[2..] {
+                        let v = (qb as i8 as f32) * d;
+                        out_u16.push(half::bf16::from_f32(v).to_bits());
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Sequentially fault all 128 BF16 PLE N-gram shards (40.96 GB) + `embed_tokens` into the
-    /// Linux page cache so Layer-1 PLE gathers hit DRAM (~0.1 ms) instead of cold NVMe faults (~2 ms).
-    /// Controlled by `Q4X_PLE_PREWARM`: default = background thread when MemAvailable >= 48 GiB;
+    /// Sequentially fault all 128 PLE N-gram shards (40.96 GB BF16 or 21.76 GB Q8_0) + `embed_tokens`
+    /// into the Linux page cache so Layer-1 PLE gathers hit DRAM (~0.1 ms) instead of cold NVMe faults.
+    /// Controlled by `Q4X_PLE_PREWARM`: default = background thread when sufficient RAM is available;
     /// `"sync"` = block until warm (for deterministic benchmarks); `"0"` = disable.
     pub fn maybe_prewarm_ram(host: &Arc<Self>) {
         let mode = std::env::var("Q4X_PLE_PREWARM").unwrap_or_else(|_| "bg".into());
@@ -487,7 +525,8 @@ impl HostEmbedPle {
                 })
             })
             .unwrap_or(0);
-        if avail_gb < 48 && mode != "force" && mode != "sync" {
+        let min_gb = if host.ple_is_q8 { 28 } else { 48 };
+        if avail_gb < min_gb && mode != "force" && mode != "sync" {
             return;
         }
         let sync_mode = mode.eq_ignore_ascii_case("sync");

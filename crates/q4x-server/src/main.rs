@@ -291,6 +291,13 @@ fn resolve_tokenizer_dir(ple: Option<&Path>, model: Option<&Path>) -> Option<Pat
         if p.join("tiktoken.model").is_file() {
             return Some(p.to_path_buf());
         }
+        if p.is_file() {
+            if let Ok(q4x) = q4x_core::format::Q4xFile::open(p) {
+                if let Some(dir) = extract_amalgam_tokenizer(&q4x) {
+                    return Some(dir);
+                }
+            }
+        }
     }
     if let Some(m) = model {
         if m.join("tiktoken.model").is_file() {

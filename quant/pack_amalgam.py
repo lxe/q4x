@@ -41,6 +41,7 @@ def main() -> None:
     ap.add_argument("--model", required=True, help="Quantized Q4X backbone (e.g. qwen4-best.q4x)")
     ap.add_argument("--source-dir", default="~/ai/qwen4/Qwen4-35B-A3B", help="HF BF16 source dir (for PLE/embed/vision/tokenizer)")
     ap.add_argument("--dflash2", default=None, help="Quantized DFlash2 Q4X file (optional)")
+    ap.add_argument("--ple-q4x", default=None, help="Pre-packed Q8_0/BF16 PLE Q4X file (overrides HF PLE/embed tensors)")
     ap.add_argument("--draft-vocab", default=None, help="draft_vocab_ids.json (optional)")
     ap.add_argument("--expert-rank", default=None, help="expert-rank.json (optional)")
     ap.add_argument("--include-vision", action="store_true", default=True)
@@ -52,6 +53,7 @@ def main() -> None:
     model_path = os.path.expanduser(args.model)
     src_dir = os.path.expanduser(args.source_dir)
     dflash2_path = os.path.expanduser(args.dflash2) if args.dflash2 else None
+    ple_q4x_path = os.path.expanduser(args.ple_q4x) if args.ple_q4x else None
     draft_vocab_path = os.path.expanduser(args.draft_vocab) if args.draft_vocab else None
     expert_rank_path = os.path.expanduser(args.expert_rank) if args.expert_rank else None
     out_path = os.path.expanduser(args.out)
@@ -59,6 +61,7 @@ def main() -> None:
     t0 = time.time()
     base_reader = Q4xReader(model_path)
     df2_reader = Q4xReader(dflash2_path) if dflash2_path else None
+    ple_reader = Q4xReader(ple_q4x_path) if ple_q4x_path else None
 
     specs: List[TensorSpec] = []
     sources: Dict[str, tuple] = {}
@@ -77,7 +80,28 @@ def main() -> None:
         sources[name] = ("base", name)
         bytes_by_section["backbone_quant"] += spec.nbytes
 
-    # 2. Lossless BF16 external tensors from HF safetensors
+    # 2a. Optional pre-packed PLE/embed Q4X (e.g. qwen4-ple-q8.q4x for Q8_0 PLE)
+    if ple_reader is not None:
+        for name, info in ple_reader.tensors.items():
+            if name in sources:
+                continue
+            spec = TensorSpec(
+                name=name,
+                dtype=info["dtype"],
+                shape=list(info["shape"]),
+                nbytes=int(info["nbytes"]),
+                meta=info.get("meta"),
+            )
+            specs.append(spec)
+            sources[name] = ("ple_q4x", name)
+            if "ngram_embedding" in name:
+                bytes_by_section[f"ple_{spec.dtype.lower()}_ram"] += spec.nbytes
+            elif "embed_tokens" in name:
+                bytes_by_section["embed_bf16_ram"] += spec.nbytes
+            else:
+                bytes_by_section["ple_meta"] += spec.nbytes
+
+    # 2b. Remaining external BF16 tensors from HF safetensors (e.g. lazy vision, or BF16 PLE if no --ple-q4x)
     name_to_shard, shapes = discover_source_tensors(src_dir)
     for name in sorted(name_to_shard.keys()):
         if not any(sub in name for sub in EXTERNAL_SUBSTRINGS):
@@ -144,12 +168,16 @@ def main() -> None:
         base_reader.close()
         if df2_reader:
             df2_reader.close()
+        if ple_reader:
+            ple_reader.close()
         print("[pack_amalgam] --dry-run complete (no file written).")
         return
 
+    ple_tag = "_pleq8" if ple_reader is not None and ple_reader.header.get("profile") == "ple_q8_0" else ""
     metadata = {
         "source": "Qwen/Qwen4-35B-A3B",
         "amalgam": True,
+        "ple_dtype": "Q8_0" if ple_tag else "BF16",
         "base_profile": base_reader.header.get("profile"),
         "base_metadata": base_reader.header.get("metadata", {}),
         "embedded": embedded,
@@ -158,7 +186,7 @@ def main() -> None:
     writer = StreamingQ4xWriter(
         out_path=out_path,
         arch="qwen4_moe",
-        profile=f"amalgam_{base_reader.header.get('profile', 'custom')}",
+        profile=f"amalgam_{base_reader.header.get('profile', 'custom')}{ple_tag}",
         specs=specs,
         config=base_reader.header.get("config"),
         external_assets={"self_contained": True},
@@ -166,11 +194,14 @@ def main() -> None:
     )
 
     try:
-        # Copy verbatim from base Q4X & DFlash2 Q4X
+        # Copy verbatim from base Q4X, optional PLE Q4X, & DFlash2 Q4X
         for spec in specs:
             src = sources[spec.name]
             if src[0] == "base":
                 writer.write_tensor(spec.name, base_reader.raw_bytes(src[1]))
+            elif src[0] == "ple_q4x":
+                assert ple_reader is not None
+                writer.write_tensor(spec.name, ple_reader.raw_bytes(src[1]))
             elif src[0] == "dflash2":
                 assert df2_reader is not None
                 writer.write_tensor(spec.name, df2_reader.raw_bytes(src[1]))
@@ -195,6 +226,8 @@ def main() -> None:
         base_reader.close()
         if df2_reader:
             df2_reader.close()
+        if ple_reader:
+            ple_reader.close()
 
     chk = Q4xReader(out_path)
     info = chk.verify_integrity()

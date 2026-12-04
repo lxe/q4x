@@ -36,7 +36,8 @@ Evaluated against exact BF16 teacher top-256 log-probs (`teacher_eval.bin`, **7,
 | `qwen4-q8.q4x` (Profile A, Q8_0, PyTorch ref) | 8.50 | 38.03 GB | 8.37 GB | ~727K | `0.01637` | 96.66% | `0.13258` | 92.42% |
 | `qwen4-q8.q4x` (**live `q4x-cuda`**, `kv=int8`) | 8.50 | 38.03 GB | 8.37 GB | ~727K | **`0.01680`** | — | `0.13997` | 91.67% |
 | **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, PyTorch ref) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.01941`** | **95.91%** | **`0.14785`** | **91.56%** |
-| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02049`** | **95.88%** | **`0.14987`** | **91.13%** |
+| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`, BF16 PLE) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02049`** | **95.88%** | **`0.14987`** | **91.13%** |
+| **`amalgam-pleq8.q4x`** (**live `q4x-cuda`**, `kv=int8`, **`Q8_0` PLE**, `48.7 GB` total) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02044`** | **95.34%** | **`0.15680`** | **90.91%** |
 | **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=nvfp4`) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+ (`~6.4 GB` KV)** | **`0.02431`** | **95.40%** | `0.19481` | `89.77%` |
 | `trellis_5.0` (uniform 5.0 bpw) | 5.00 | 23.69 GB | 22.71 GB | 1M+ | `0.02017` | 96.03% | `0.15704` | 91.35% |
 | `trellis_backhalf_int4.7` (4/5 gu, 5/6 dn) | 4.80 | 22.87 GB | 23.53 GB | 1M+ | `0.02327` | 95.16% | `0.16623` | 90.63% |
@@ -65,4 +66,4 @@ Every `.q4x` file uses a 64-byte-aligned zero-copy `mmap` container:
 - Bytes `16..16+len`: UTF-8 JSON header (`format`, `version`, `arch`, `profile`, `config`, `external_assets`, `metadata`, `tensors` map)
 - Zero-padded to `data_base = align64(16 + header_json_len)`; all tensor offsets are 64-byte aligned relative to `data_base`.
 - Supported dtypes: `BF16`, `F16`, `F32`, `I64`, `Q8_0`, `Q8_0_GPU`, `TRELLIS` (`exl3_gpu` / `dsx_stored`, `mul1`/`mcg`/`t16`/`3inst`, Hadamard-128 `suh`/`svh`), and `INT4_G128`.
-- **Single-Amalgam Option (`quant/pack_amalgam.py`):** Bundles backbone + external BF16 PLE/embed/vision + DFlash2 + `expert-rank.json` + `draft_vocab_ids.json` + tokenizer into one `.q4x` container once runtime amalgam loading is finalized.
+- **Single-Amalgam Containers (`quant/pack_amalgam.py`, `quant/pack_ple_q8.py`):** Natively loaded by `q4x serve|eval|bench` with zero extra flags. Available in two variants: lossless BF16 PLE (`qwen4-35b-a3b-amalgam.q4x`, `67.93 GB`, ideal for 128 GB+ RAM) and near-lossless `Q8_0` PLE (`qwen4-35b-a3b-amalgam-pleq8.q4x`, `48.73 GB`, ideal for 64 GB RAM, plus standalone `qwen4-ple-q8.q4x` at `22.78 GB`).

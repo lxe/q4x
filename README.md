@@ -17,7 +17,7 @@
 
 ## Why `q4x` is Interesting
 
-- **Lossless 41 GB N-gram table at 0 GB VRAM:** Over a third of Qwen4's weights (`20.48B` params) is a Layer-1 Per-Layer N-gram Embedding (PLE) table where each token reads just **4 KB**. `q4x` keeps the entire table lossless in BF16 in host RAM (pre-warmed into page cache and prefetched asynchronously during Layer 0) with zero quantization error.
+- **Lossless BF16 or Compact `Q8_0` N-gram table at 0 GB VRAM:** Over a third of Qwen4's weights (`20.48B` params) is a Layer-1 Per-Layer N-gram Embedding (PLE) table where each token reads just **4 KB**. `q4x` keeps it in host RAM (pre-warmed into page cache and prefetched asynchronously during Layer 0) — either **lossless BF16 (`41.0 GB`)** for 128 GB+ rigs or near-lossless **`Q8_0` (`21.8 GB`, `0.0204` KL)** for 64 GB RAM machines.
 - **24.5 GB VRAM that beats 30.5 GB Q6_K:** Using per-expert Hessians (`H1[e]`) and a back-half / `down_proj`-weighted EXL3 Hadamard-128 Trellis recipe (`qwen4-best.q4x`, `5.2 bpw` experts, lossless BF16 Hyper-Connections/routers/indexers, Q8_0 dense + `lm_head`), `q4x` achieves **`0.0194` KL / `95.9%` top-1** vs exact BF16 teacher logits — outperforming Unsloth's `UD-Q6_K_XL` (`30.45 GB`, `0.0247` KL) while using less VRAM than `UD-Q4_K_XL` (`24.72 GB`).
 - **Built for an asymmetric PCIe 3.0 x4 second GPU:** Zero CPU experts and zero weight streaming over PCIe. Every routed expert lives permanently in VRAM, load-balanced to an exact **50.00% / 50.00%** traffic split across GPU0 and GPU1 via lock-free `cuStreamWaitValue32_v2` mapped write-combined handoffs (`24.2 µs` @ 4 KB, `3.1 µs` GPU1 wait at verify) and **full Dual-GPU CUDA Graphs**.
 - **22 GB free VRAM for 1M+ context & multi-session caching:** Leaving ~22 GB free on dual 3090s enables native **1M+ context** with Qwen4's hybrid Gated DeltaNet (`FP16` recurrent state, `32.9 MB`/session) + Qwen Sparse Attention (`INT8` or QAT-native block-16 `NVFP4` KV cache) and a bounded host-RAM LRU prefix cache across concurrent agent sessions.
@@ -32,14 +32,16 @@
 # 1. Build (CUDA sm_86 for RTX 3090)
 CUDA_ARCHS=86 cargo build --release --workspace --features cuda
 
-# 2. Download the self-contained single-amalgam checkpoint (67.9 GB)
+# 2. Download a self-contained single-amalgam checkpoint:
+#    - 128 GB+ RAM (lossless BF16 PLE, 67.9 GB): qwen4-35b-a3b-amalgam.q4x
+#    - 64 GB RAM   (Q8_0 PLE, 48.7 GB):          qwen4-35b-a3b-amalgam-pleq8.q4x
 hf download lxe/Qwen4-35B-A3B-q4x qwen4-35b-a3b-amalgam.q4x --local-dir ./qwen4-q4x
 
 # 3. Serve OpenAI + Anthropic APIs & embedded WebUI on :8090 (auto-enables expert-split + DFlash2-Q8)
 ./target/release/q4x serve --model ./qwen4-q4x/qwen4-35b-a3b-amalgam.q4x --ctx 131072 --port 8090
 ```
 
-Prefer modular files (if you already have `Qwen/Qwen4-35B-A3B` locally)? Download `qwen4-best.q4x` (`24.5 GB`) + `qwen4-dflash2-q8.q4x` (`0.55 GB`) and pass `--ple /path/to/Qwen4-35B-A3B --dflash2 ... --rank ... --draft-vocab ...`. `q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
+Prefer modular files? Pair `qwen4-best.q4x` (`24.5 GB`) + `qwen4-dflash2-q8.q4x` (`0.55 GB`) with either `--ple /path/to/Qwen4-35B-A3B` (lossless BF16) or standalone `--ple ./qwen4-q4x/qwen4-ple-q8.q4x` (`22.8 GB` Q8_0 PLE). `q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
 
 ---
 
@@ -47,7 +49,7 @@ Prefer modular files (if you already have `Qwen/Qwen4-35B-A3B` locally)? Downloa
 
 - **[Architecture & Hardware Benchmarks](docs/ARCHITECTURE.md)** — model anatomy, operators (`HC`, `PLE`, `GDN`, `QSA`, `EXL3 Trellis`), asymmetric dual-GPU handoff, CUDA graphs, benchmarks, and repo layout.
 - **[Quantization & KL Pareto Study](docs/QUANTIZATION.md)** — sensitivity hierarchy, full KL/Top-1 Pareto table, chat-template KL floor analysis, and the `Q4X` v1 binary format (see also [quant/PARETO_REPORT.md](quant/PARETO_REPORT.md)).
-- **[Pre-Quantized Weights](https://huggingface.co/lxe/Qwen4-35B-A3B-q4x)** — self-contained `qwen4-35b-a3b-amalgam.q4x` (67.9 GB) plus modular `qwen4-best.q4x`, `qwen4-dflash2-q8.q4x`, `expert-rank.json`, and `draft_vocab_ids.json`.
+- **[Pre-Quantized Weights](https://huggingface.co/lxe/Qwen4-35B-A3B-q4x)** — self-contained amalgams (`qwen4-35b-a3b-amalgam.q4x` 67.9 GB BF16 PLE & `qwen4-35b-a3b-amalgam-pleq8.q4x` 48.7 GB Q8_0 PLE) plus modular `qwen4-best.q4x`, `qwen4-ple-q8.q4x`, `qwen4-dflash2-q8.q4x`, `expert-rank.json`, and `draft_vocab_ids.json`.
 
 ## License
 
