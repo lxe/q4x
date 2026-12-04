@@ -164,6 +164,7 @@ pub struct LayerExpertPool {
     pub arena: Buf,
     pub n_resident: usize,
     pub has_trellis: bool,
+    pub only_mul1_10_12: bool,
     pub has_q8: bool,
     pub has_other_non_trellis: bool,
 }
@@ -826,6 +827,7 @@ fn upload_expert_pool(
             arena,
             n_resident: 0,
             has_trellis: false,
+            only_mul1_10_12: false,
             has_q8: false,
             has_other_non_trellis: false,
         });
@@ -1068,11 +1070,17 @@ fn upload_expert_pool(
         };
     }
     let slots_dev = gpu.upload(&slots)?;
+    let only_mul1_10_12 = has_trellis
+        && slots.iter().filter(|s| s.gu_ptr != 0).all(|s| {
+            (s.gu_fmt != 1 || (s.cb == 2 && (s.gu_k2 == 10 || s.gu_k2 == 12)))
+                && (s.dn_fmt != 1 || (s.cb == 2 && (s.dn_k2 == 10 || s.dn_k2 == 12)))
+        });
     Ok(LayerExpertPool {
         slots_dev,
         arena,
         n_resident: resident_ids.len(),
         has_trellis,
+        only_mul1_10_12,
         has_q8,
         has_other_non_trellis,
     })

@@ -42,13 +42,15 @@ flowchart TD
 ```
 
 ### Key Qwen4-Specific Operators (`crates/q4x-cuda/src/kernels/`)
-1. **Hyper-Connections (`hc.cuh`):** 4 parallel residual streams (`hc_count=4`, `hc_lowrank=256`, `8192`-wide state) with learned low-rank down/up projections and branch injection gates before every attention and MoE block, plus a final `hyper_connection_mixer` feeding `lm_head` directly. Speculative verify (`M=2..8`) uses a zero-loop-barrier 2-row-in-registers `hc_down_inject_t8` kernel (2× fewer `normed` L2 reads).
+1. **Hyper-Connections (`hc.cuh`):** 4 parallel residual streams (`hc_count=4`, `hc_lowrank=256`, `8192`-wide state) with learned low-rank down/up projections and branch injection gates before every attention and MoE block, plus a final `hyper_connection_mixer` feeding `lm_head` directly. Decode (`M=1`) uses 2-row/CTA bit-shift BF16 `hc_down_inject_t1` + 1 KB smem `hc_up_mix_t1`; speculative verify (`M=2..8`) uses **SM86 BF16 Tensor Core `mma.sync.m16n8k16`** (`hc_down_inject_mma_t8` + `hc_up_mix_mma_t8`, cutting HC from `4.58 ms` → **`2.20 ms`**) plus fused `hc_combine_and_norm` and `moe_combine_hc_and_norm` across layers 1–38.
 2. **Layer-1 PLE N-gram Injection (`ple.cuh` + `q4x-core::ple`):** Bigram/trigram hash lookup using `layer_multipliers`, `ngram_heads_offsets`, and `ngram_heads_vocab_sizes` across 128 host-RAM shards (`0/256` hash mismatches vs BF16 teacher), passed through a **dilated causal `conv1d` (`dilation=3, kernel=4`)**, `norm_query`, `key_proj [8192,2048]`, and `value_proj [2048,2048]` gated residual injection.
-3. **Gated DeltaNet (`gdn.cuh`):** 30 linear-attention layers (`16` QK heads × `128`, `32` V heads × `128`), causal `conv1d` (`k=4`), `A_log`/`dt_bias` decay (FP64 transcendentals hoisted to `tid == 0`, 128× fewer FP64 ops on SM86), L2 normalization, **FP16** recurrent state update (`100%` coalesced 64B warp layout, double-buffered reductions), gated RMSNorm, and shared-memory-staged `dp4a` `Q8_0` projections.
-4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`). Supports `INT8`, QAT-native block-16 `E2M1` `NVFP4`, and `FP16` KV, with **GQA-8 shared-KV split-KV attention** (`8×` less KV bandwidth + single-barrier double-buffered reductions) and device-side `pos_ptr` for static CUDA Graph capture.
+3. **Gated DeltaNet (`gdn.cuh`):** 30 linear-attention layers (`16` QK heads × `128`, `32` V heads × `128`), fused `gdn_conv1d_silu_l2norm` (double-buffered, eliminating HBM round-trip), fused `gemv_bf16_dual_k2048` (`in_proj_a+b`), `A_log`/`dt_bias` decay (FP64 transcendentals hoisted to `tid == 0`, 128× fewer FP64 ops on SM86), **FP16** recurrent state update (`100%` coalesced 64B warp layout), gated RMSNorm with fused in-place `Q8_INPLACE` quantization (`gdn_gated_rmsnorm_sigmoid`), and fused dual-projection `gemv_q8r_dual_mma_t8` / coalesced `int4` `__dp4a` `out_proj`.
+4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE via zero-`pow()` `__constant__` `QSA_INV_FREQ_1E7`, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`). Supports `INT8`, QAT-native block-16 `E2M1` `NVFP4` (branchless register decode), and `FP16` KV, with **SM86 FP16 Tensor Core FlashAttention (`qsa_attn_prefill_mma`)** for dense causal prefill, **GQA-8 shared-KV split-KV attention** + fused `Q8_INPLACE` output gate for decode/verify, and device-side `pos_ptr` for static CUDA Graph capture.
 5. **EXL3 Trellis & Unique-Expert Grouped MoE (`trellis.cuh`, `moe.cuh`):**
-   - Branchless 64-bit EXL3 trellis unpacker supporting `k2 = 8..12` (4.0–6.0 bpw) across `mul1` (`0x83DCD12D`), `mcg`, and `t16` codebooks with Hadamard-128 (`suh`/`svh`).
-   - 4-way Split-K GEMV (`-28.5%` M=1 MoE latency) and `moe_group_unique_experts` (`<1.5 µs`) deduplicating active experts across `M=8` verify tokens (`64 → 17–22` unique experts, **~3.2× HBM reduction**).
+   - Fast `__funnelshift_r` EXL3 trellis unpacker supporting `k2 = 8..12` (4.0–6.0 bpw) across `mul1` (`0x83DCD12D`), `mcg`, and `t16` codebooks with Hadamard-128 (`suh`/`svh`).
+   - 1-warp raw-logit top-8 router (`8 expf`, zero `__syncthreads()`) fused with shared-expert gate scalar (`gemv_bf16_aux1_k2048`).
+   - Lean low-register **SM86 FP16 Tensor Core `mma.sync.m16n8k16`** grouped Trellis kernels (`moe_trellis_inner_mma_mul1`, `moe_trellis_inner_m1_mul1`) feeding `exl3_dq8` register fragments directly into MMA B-operands, paired with 1-hop **256-token CSR prefill** (`moe_group_unique_csr`, 2-pass shared-memory histogram) so every active expert is loaded once per 256 prompt tokens.
+   - Vectorized `uint4` GPU1 unpack copying `sel`/`wts` into GPU1 VRAM once per layer and BF16 `xch_y_gpu1` writeback (halving PCIe 3.0 x4 traffic).
 
 ---
 
@@ -66,7 +68,7 @@ Hardware probe (`probes/pcie_pingpong.cu`, `.102` SM86, CUDA 13.5, GPU0 x16 ↔ 
 - **`single`:** All weights on GPU0 (only viable for short context without DFlash2 on 24 GB).
 
 ### Dual-GPU CUDA Graphs
-Full `M=1` and `M=8` decode/verify graphs are captured across both GPU0 and GPU1 streams (using device-side `pos_ptr` and `cuStreamWaitValue32_v2` nodes) across dense and sparse QSA regimes (`24/24` bit-exact parity vs eager).
+Full **`M = 1..=8`** decode and speculative verify graphs are captured on demand across both GPU0 and GPU1 streams (using device-side `pos_ptr` and `cuStreamWaitValue32_v2` nodes) across dense and sparse QSA regimes, supporting **both greedy (`temp = 0`) and non-greedy (`temp > 0`) sampling** (`24/24` bit-exact parity vs eager).
 
 ---
 
@@ -74,9 +76,9 @@ Full `M=1` and `M=8` decode/verify graphs are captured across both GPU0 and GPU1
 
 - **Speculative Decoding (`crates/q4x-cuda/src/spec.rs`):**
   - **Prompt-Lookup Drafting:** Zero-cost (`0.00 ms`) n-gram continuation lookup from the request's own token history (verbatim/code edits).
-  - **RadixArk DFlash2 (`Qwen4-35B-A3B-Dflash2`):** 5-layer sliding-window block-size-8 drafter conditioned on target hidden states from layers `[19, 23, 27, 31, 35]`, paired with a **40,960-token calibrated draft vocabulary** (`draft_vocab_ids.json`, 99.86% held-out code/agent coverage).
-  - **Native MTP:** Built-in Qwen4 Layer-40 full-attention MoE drafter supported as `--spec mtp`.
-  - **Exact Lossless Verification:** Exact rejection sampling with `0.08–0.11 ms` rollback of GDN FP16 state, conv1d ring, QSA KV position, PLE conv1d ring, and indexer state.
+  - **RadixArk DFlash2 (`Qwen4-35B-A3B-Dflash2`):** 5-layer sliding-window block-size-8 drafter conditioned on target hidden states from layers `[19, 23, 27, 31, 35]`, with fused `Q+K+V` triple MMA, fused `gate+up+SwiGLU` MMA, 8/16-split block attention, and an INT8 Tensor-Core 40,960-token calibrated draft head (`draft_vocab_ids.json`, 99.86% held-out code/agent coverage; `~1.45 ms`/draft).
+  - **Native MTP (`--spec mtp`):** Built-in Qwen4 Layer-40 full-attention MoE drafter with fast KV-only prefill/accepted-token ingestion (`mtp_ingest_kv`) and `M = 5` CUDA Graphs.
+  - **Exact Lossless Verification:** Exact rejection sampling with `0.07–0.10 ms` rollback of GDN FP16 state, conv1d ring, QSA KV position, PLE conv1d ring, and indexer state.
 - **Serving & Hybrid Prefix Cache (`crates/q4x-server/`):**
   - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), Anthropic (`/v1/messages` with `thinking` + `tool_use`), and embedded llama.cpp WebUI (`/`, `/props`, `/slots`, SSE `timings`) compiled directly into the binary via `rust-embed`.
   - Exact `encoding_qwen4.py` segment tokenizer (`allow_special` anti-injection isolation, `reasoning_effort`: `xhigh|high|low|off|none`, `parse_assistant_response_ids`).
@@ -86,18 +88,27 @@ Full `M=1` and `M=8` decode/verify graphs are captured across both GPU0 and GPU1
 
 ## 5. Verified Hardware Benchmarks (2× RTX 3090, SM86, CUDA 13.5)
 
-Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 PCH, `--ctx 4096`, `DFlash2-Q8` with calibrated 40,960-token draft vocab, Dual-GPU CUDA Graphs enabled):
+Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 PCH, full **`--ctx 1048576 --kv-mode nvfp4`** 1M context, `qwen4-35b-a3b-amalgam.q4x`, Dual-GPU CUDA Graphs enabled):
 
-| Model & Topology | VRAM (GPU0 / GPU1) | Free VRAM | Prefill 512 | Prefill 4096 | M=1 Decode | DFlash2-Q8 (40K vocab) |
-|---|---:|---:|---:|---:|---:|---:|
-| `qwen4-best.q4x` / `amalgam` — **`expert-split`** (primary, `kv=int8`) | 12.39 / 10.46 GB | **~22 GB** | **676.3 tok/s** | **617.1 tok/s** | **105.1 tok/s** | **123.5–143.2 tok/s** (`22.5 ms/step`, `wait_gpu1=3.1 µs`) |
-| `qwen4-best.q4x` — **`expert-split`** (`kv=nvfp4`) | 12.39 / 10.46 GB | **~22 GB** | 656.2 tok/s | — | — | **117.6 tok/s** (`24/24` bit-exact tokens vs `M=1` `kv=int8`) |
-| `qwen4-best.q4x` — **`pp2`** (`kv=int8`) | 11.45 / 11.40 GB | **~22 GB** | 586.5 tok/s | — | **110.3 tok/s** | **132.2 tok/s** (`avg 3.12`, `23.6 ms/step`) |
-| `qwen4-best.q4x` — `single` (1× 3090 x16) | 22.85 / 0.00 GB | ~1 GB | 523.1 tok/s | OOM | 99.5 tok/s | OOM (`>24 GB` w/ DFlash2) |
-| `qwen4-q8.q4x` — `expert-split` | 17.73 / 18.00 GB | ~10 GB | 540.7 tok/s | — | 103.4 tok/s (`110.7` PP2) | 115.1 tok/s (`avg 2.98`, `25.8 ms/step`) |
+| Workload / Config | Topology | VRAM (GPU0 / GPU1 + 1M KV) | Prefill (`pp512` / `pp2048` / `pp8192`) | Decode Throughput |
+|---|---|---:|---:|---:|
+| **Raw `M=1` Decode** (`--spec none`) | `pp2` | 11.74 / 11.40 GB (+9.63 GB split) | 1,483 / 1,736 tok/s | **136.7 tok/s** (`7.31 ms/tok`) |
+| **Raw `M=1` Decode** (`--spec none`) | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,550 / 1,805 / 1,271 tok/s** | **127.7 tok/s** (`7.83 ms/tok`) |
+| **DFlash2-Q8 (`M=8`, math/code `seq 2`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 1,425–1,805 tok/s | **184.4 tok/s** (`3.15 tok/step`, `17.1 ms/step`) |
+| **Native MTP (`M=5`, `seq 1` / `seq 2`)** | `expert-split` (`0.40`) | 11.35 / 12.40 GB (+9.63 GB) | 1,655–1,684 tok/s | **147.6–152.0 tok/s** (`15.0 ms/step`) |
+| **Live Server API — Python Code (`temp=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 744 tok/s (`57` tok) | **161.7 tok/s** (`384` tok in `2.45 s`) |
+| **Live Server API — Rust Code (`temp=0.6`, non-greedy)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 681 tok/s (`53` tok) | **142.9 tok/s** (`384` tok in `2.76 s`) |
+| **Live Server API — Technical Prose (`temp=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 793 tok/s (`64` tok) | **122.0 tok/s** (`384` tok in `3.22 s`) |
+| **Live Server API — Long Context (`5,445` tok prompt)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,313.0 tok/s** (`4.15 s`) | 84.2 tok/s (`128` tok) |
 
-### Per-Stage `M=8` Verify Profile (`Q4X_PROFILE=1`, `qwen4-best.q4x`, `expert-split`)
-- **Stage-B optimized `M=8` forward (`20.8–20.9 ms`, down from `25.3 ms`):** `emb = 0.00 ms`, `ple = 0.15 ms` (down from `2.03 ms`), `hc = 4.56 ms`, `gdn = 4.60 ms` (down from `5.39 ms`), `qsa = 2.87 ms`, `moe = 8.08–8.46 ms` (`wait_gpu1 = 3.1 µs`), `head+df2 = 0.22 ms`; `draft = 1.99–2.13 ms` (`0.00 ms` on prompt-lookup hit), `rollback = 0.08–0.11 ms`.
+### Graphed `M=8` Verify `nsys` Breakdown (`qwen4-35b-a3b-amalgam.q4x`, `expert-split 0.48`)
+- **40-layer graphed `M=8` forward = `13.75 ms`** (down from `20.8 ms`, `97.3%` GPU0 utilization, `GPU0 wait_gpu1 = 0.09 ms` total across all 40 layers!):
+  - `moe_trellis_inner_mma_mul1`: `2.80 ms` (`1.77 ms` gate_up + `1.03 ms` down; GPU1 `2.40 ms` overlapped in parallel)
+  - `hc` BF16 MMA (`hc_down_inject_mma_t8` + `hc_up_mix_mma_t8`): `2.20 ms` (down from `4.56 ms`)
+  - `gdn`: `2.49 ms` (`gemv_q8r_dual_mma_t8`, `gdn_recurrent_f16`, `gemv_bf16_dual_k2048`, `gdn_conv1d_silu_l2norm`)
+  - `qsa`: `1.10 ms` (`gemv_q8r_triple_mma_t8`, `qsa_attn_splitkv`, `qsa_attn_reduce_gate`)
+  - `shared_expert` + `router` + `moe_combine_hc_and_norm`: `~1.6 ms`
+  - `lm_head` (`gemv_q8r_dp4a_t8` coalesced `int4`): `~0.75 ms`; `draft_dflash2`: `~1.45 ms`; `rollback`: `0.08 ms`.
 
 ---
 

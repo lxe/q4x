@@ -21,8 +21,8 @@ use anyhow::Result;
 
 /// Maximum tokens per batched decode / speculative verify exchange (`M = 1..=16`).
 pub const MAX_EXCHANGE_TOKENS: usize = 16;
-/// Maximum tokens per prefill chunk for PP2 inter-GPU stream handoff (`C = 64`).
-pub const MAX_PP_TOKENS: usize = 64;
+/// Maximum tokens per batched prefill chunk across both ExpertSplit & PP2 inter-GPU handoffs (`C = 256`).
+pub const MAX_PP_TOKENS: usize = 256;
 /// Qwen4-35B-A3B top-k routed experts per token.
 pub const MAX_TOPK: usize = 8;
 /// Qwen4-35B-A3B hidden dimension.
@@ -36,12 +36,12 @@ pub const OFF_FLAG_GPU1: usize = 64; // u32: GPU1 -> GPU0 (expert-split)
 pub const OFF_FLAG_PP_FWD: usize = 128; // u32: GPU0 -> GPU1 (pp2 forward)
 pub const OFF_FLAG_PP_BACK: usize = 192; // u32: GPU1 -> GPU0 (pp2 return)
 pub const OFF_NTOK: usize = 256; // i32: active token count M
-pub const OFF_SEL: usize = 512; // [MAX_EXCHANGE_TOKENS][MAX_TOPK] i32 (512 B)
-pub const OFF_WTS: usize = 1024; // [MAX_EXCHANGE_TOKENS][MAX_TOPK] f32 (512 B)
-pub const OFF_X_BF16: usize = 2048; // [MAX_EXCHANGE_TOKENS][HIDDEN_DIM] u16 bf16 (64 KB)
-pub const OFF_Y_GPU1: usize = 2048 + MAX_EXCHANGE_TOKENS * HIDDEN_DIM * 2; // [16][2048] f32 (128 KB)
-pub const OFF_PP_STREAMS: usize = OFF_Y_GPU1 + MAX_EXCHANGE_TOKENS * HIDDEN_DIM * 4; // [64][8192] f32 (2 MB)
-/// DFlash2 target-layer taps forwarded GPU1 -> GPU0 in PP2 mode (`[64][5][2048]` f32 = 2.5 MB).
+pub const OFF_SEL: usize = 512; // [MAX_PP_TOKENS][MAX_TOPK] i32 (8 KB)
+pub const OFF_WTS: usize = OFF_SEL + MAX_PP_TOKENS * MAX_TOPK * 4; // [MAX_PP_TOKENS][MAX_TOPK] f32 (8 KB)
+pub const OFF_X_BF16: usize = OFF_WTS + MAX_PP_TOKENS * MAX_TOPK * 4; // [MAX_PP_TOKENS][HIDDEN_DIM] u16 bf16 (1 MB)
+pub const OFF_Y_GPU1: usize = OFF_X_BF16 + MAX_PP_TOKENS * HIDDEN_DIM * 2; // [256][2048] f32 (2 MB)
+pub const OFF_PP_STREAMS: usize = OFF_Y_GPU1 + MAX_PP_TOKENS * HIDDEN_DIM * 4; // [256][8192] f32 (8 MB)
+/// DFlash2 target-layer taps forwarded GPU1 -> GPU0 in PP2 mode (`[256][5][2048]` f32 = 10 MB).
 pub const OFF_PP_DF2_TAPS: usize = OFF_PP_STREAMS + MAX_PP_TOKENS * HC_DIM * 4;
 /// Static per-layer flags for CUDA Graph capture (40 g_route + 40 g_gpu1 + g_pp_fwd + g_pp_back = 82 u32s).
 pub const MAX_GRAPH_LAYERS: usize = 40;

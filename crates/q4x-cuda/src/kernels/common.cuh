@@ -61,15 +61,15 @@ __device__ __forceinline__ uint16_t f32_to_f16(float x) {
 }
 
 __device__ __forceinline__ float sigmoidf(float x) {
-    return 1.0f / (1.0f + expf(-x));
+    return __fdividef(1.0f, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float siluf(float x) {
-    return x / (1.0f + expf(-x));
+    return __fdividef(x, 1.0f + __expf(-x));
 }
 
 __device__ __forceinline__ float softplusf(float x) {
-    return x > 20.0f ? x : log1pf(expf(x));
+    return x > 20.0f ? x : log1pf(__expf(x));
 }
 
 // Convert f32 [n] -> bf16 [n]

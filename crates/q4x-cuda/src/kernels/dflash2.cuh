@@ -80,7 +80,10 @@ extern "C" __global__ void df2_norm_rope(
     __syncthreads();
 
     const int pair = d & 63;
-    const double inv_f = pow((double)theta, -(double)(2 * pair) / (double)DF2_HD);
+    // Exact 1e7^(-2*pair/128) using QSA_INV_FREQ_1E7[pair>>1] * (pair&1 ? 10^(-7/64) : 1) — ZERO FP64 pow()!
+    const double inv_f = (theta == 1.0e7f)
+        ? (QSA_INV_FREQ_1E7[pair >> 1] * ((pair & 1) ? 0.77736503023877580 : 1.0))
+        : pow((double)theta, -(double)(2 * pair) / (double)DF2_HD);
     double ang = (double)(pos0 + r) * inv_f;
     const double two_pi = 6.283185307179586476925286766559;
     ang -= two_pi * rint(ang / two_pi);
@@ -197,10 +200,10 @@ extern "C" __global__ void __launch_bounds__(128) df2_block_attn(
         for (int g = 0; g < DF2_GQA; ++g) {
             const float score = sh[buf][g][0] + sh[buf][g][1] + sh[buf][g][2] + sh[buf][g][3];
             const float m_new = fmaxf(m_i[g], score);
-            const float alpha = (m_i[g] == -INFINITY) ? 0.0f : expf(m_i[g] - m_new);
-            const float p = expf(score - m_new);
-            l_i[g] = l_i[g] * alpha + p;
-            o_i[g] = o_i[g] * alpha + p * vv_val;
+            const float alpha = (m_i[g] == -INFINITY) ? 0.0f : __expf(m_i[g] - m_new);
+            const float p = __expf(score - m_new);
+            l_i[g] = fmaf(l_i[g], alpha, p);
+            o_i[g] = fmaf(o_i[g], alpha, p * vv_val);
             m_i[g] = m_new;
         }
     }

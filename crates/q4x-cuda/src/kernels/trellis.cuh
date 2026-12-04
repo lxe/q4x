@@ -112,27 +112,47 @@ __device__ __forceinline__ void exl3_dq8(
         w[2] = s;
         w[1] = s >> 4;
         w[0] = s >> 8;
-    } else {
-        // General integer KA (5.0 bpw -> k2=10, 6.0 bpw -> k2=12): two 4-weight groups.
-        // Fast branchless wrap (`i >= NWORDS ? i - NWORDS : i`, avoids slow % 40 / % 48)
-        // and single 64-bit shift per 4-weight group!
+    } else if constexpr (KA == 5) {
+        // Ultra-fast 5.0 bpw (k2 = 10, 2/3 of all Qwen4-best weights!): 3*5+16 = 31 <= 32 bits!
+        // Single 32-bit `__funnelshift_r` per 4-weight group (ZERO 64-bit arithmetic!).
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
-            int toff = t_offset + g * 4;
-            int b0 = (toff + 257) * KA - 16;
-            int b2 = b0 + 3 * KA + 16;
+            const int toff = t_offset + g * 4;
+            const int b0 = (toff + 257) * 5 - 16;
+            const int b2 = b0 + 31;
             int i0 = b0 >> 5;
             int i2 = (b2 - 1) >> 5;
-            int s2 = ((i2 + 1) << 5) - b2;
+            const int s2 = ((i2 + 1) << 5) - b2;
             if (i0 >= NWORDS) i0 -= NWORDS;
             if (i2 >= NWORDS) i2 -= NWORDS;
-            uint32_t a = ptr[i0];
-            uint32_t b = ptr[i2];
-            uint64_t v = ((((uint64_t)a << 32) | (uint64_t)b) >> s2);
-            w[g * 4 + 3] = (uint32_t)v;
-            w[g * 4 + 2] = (uint32_t)(v >> KA);
-            w[g * 4 + 1] = (uint32_t)(v >> (KA * 2));
-            w[g * 4 + 0] = (uint32_t)(v >> (KA * 3));
+            const uint32_t a = ptr[i0];
+            const uint32_t b = ptr[i2];
+            const uint32_t v = __funnelshift_r(b, a, s2);
+            w[g * 4 + 3] = v;
+            w[g * 4 + 2] = v >> 5;
+            w[g * 4 + 1] = v >> 10;
+            w[g * 4 + 0] = v >> 15;
+        }
+    } else {
+        // Fast 6.0 bpw (k2 = 12): two 32-bit `__funnelshift_r` (ZERO 64-bit registers!).
+#pragma unroll
+        for (int g = 0; g < 2; ++g) {
+            const int toff = t_offset + g * 4;
+            const int b0 = (toff + 257) * KA - 16;
+            const int b2 = b0 + 3 * KA + 16;
+            int i0 = b0 >> 5;
+            int i2 = (b2 - 1) >> 5;
+            const int s2 = ((i2 + 1) << 5) - b2;
+            if (i0 >= NWORDS) i0 -= NWORDS;
+            if (i2 >= NWORDS) i2 -= NWORDS;
+            const uint32_t a = ptr[i0];
+            const uint32_t b = ptr[i2];
+            const uint32_t v_lo = __funnelshift_r(b, a, s2);
+            const uint32_t v_hi = (s2 < 32 - KA * 3) ? __funnelshift_r(b, a, s2 + KA * 3) : (a >> (s2 + KA * 3 - 32));
+            w[g * 4 + 3] = v_lo;
+            w[g * 4 + 2] = v_lo >> KA;
+            w[g * 4 + 1] = v_lo >> (KA * 2);
+            w[g * 4 + 0] = v_hi;
         }
     }
 
@@ -462,9 +482,10 @@ __device__ __forceinline__ void trellis_splitk_grouped_impl(
             for (int c = 0; c < MT; ++c) {
                 if (c < cnt) {
                     const float* xt = in_had + (size_t)sl[c] * K + kbase;
-                    const float x0 = xt[r0], x1 = xt[r0 + 1], x8 = xt[r0 + 8], x9 = xt[r0 + 9];
-                    acc0[c] = fmaf(f0.x, x0, fmaf(f0.y, x1, fmaf(f1.x, x8, fmaf(f1.y, x9, acc0[c]))));
-                    acc1[c] = fmaf(f2.x, x0, fmaf(f2.y, x1, fmaf(f3.x, x8, fmaf(f3.y, x9, acc1[c]))));
+                    const float2 xa = __ldg(reinterpret_cast<const float2*>(xt + r0));
+                    const float2 xb = __ldg(reinterpret_cast<const float2*>(xt + r0 + 8));
+                    acc0[c] = fmaf(f0.x, xa.x, fmaf(f0.y, xa.y, fmaf(f1.x, xb.x, fmaf(f1.y, xb.y, acc0[c]))));
+                    acc1[c] = fmaf(f2.x, xa.x, fmaf(f2.y, xa.y, fmaf(f3.x, xb.x, fmaf(f3.y, xb.y, acc1[c]))));
                 }
             }
         }
@@ -494,6 +515,124 @@ __device__ __forceinline__ void trellis_splitk_grouped_impl(
                 __syncthreads();
             }
         }
+    }
+}
+
+// SM86 FP16 Tensor Core (`mma.sync.aligned.m16n8k16.f16`) 4-way Split-K EXL3 Trellis Grouped GEMM!
+//   `exl3_dq8` ALREADY decodes weights in exact `mma.sync.m16n8k16` B-fragment register layout!
+//   Computes up to `16` tokens x `16` output rows x `16` K-elements in ONLY 2 Tensor Core MMA
+//   instructions per tile — ZERO `__half22float2`, ZERO scalar FMA loops, ZERO warp shuffles,
+//   and supports arbitrary `cnt` (both M=8 speculative verify AND M=256 batched prefill!).
+template <int K2, int CB>
+__device__ __forceinline__ void trellis_splitk_mma_grouped_impl(
+    const uint32_t* __restrict__ packed,
+    const __half* __restrict__ in_had_f16, // [total_slots, K] f16
+    float* __restrict__ out_inner,         // [total_slots, N] f32
+    const int* __restrict__ slots_u,       // [cnt] flat slot indices
+    int cnt,
+    uint32_t (*s_tile)[2][48],             // [4][2][48] = 1.5 KB
+    float (*sh_red)[16][16],               // [4][16][16] = 4 KB
+    int N,
+    int K
+) {
+    constexpr int NWORDS = 4 * K2;
+    constexpr int N_VEC16 = NWORDS / 4;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;  // 0..3 (4-way Split-K!)
+    const int lane = tid & 31;  // 0..31
+    const int gid = lane >> 2;  // 0..7
+    const int tig = lane & 3;   // 0..3
+    const int nb = blockIdx.x;
+    const int n_tiles = N >> 4;
+    const int k_tiles = K >> 4;
+    if (nb >= n_tiles || k_tiles <= 0 || cnt <= 0) return;
+
+    auto issue_tile = [&](int kb, int stage) {
+        if (lane < N_VEC16) {
+            const uint32_t* src = packed + ((size_t)kb * n_tiles + nb) * NWORDS + lane * 4;
+            uint32_t smem_addr = __cvta_generic_to_shared(&s_tile[warp][stage][lane * 4]);
+            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(src));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    for (int m0 = 0; m0 < cnt; m0 += 16) {
+        const int m_rem = min(16, cnt - m0);
+        const int sl_lo = (gid < m_rem) ? slots_u[m0 + gid] : -1;
+        const int sl_hi = (gid + 8 < m_rem) ? slots_u[m0 + gid + 8] : -1;
+        const __half* x_lo = (sl_lo >= 0) ? (in_had_f16 + (size_t)sl_lo * K) : nullptr;
+        const __half* x_hi = (sl_hi >= 0) ? (in_had_f16 + (size_t)sl_hi * K) : nullptr;
+
+        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f; // n = 0..7
+        float e0 = 0.0f, e1 = 0.0f, e2 = 0.0f, e3 = 0.0f; // n = 8..15
+
+        if (warp < k_tiles) {
+            issue_tile(warp, 0);
+            int step = 0;
+            for (int kb = warp; kb < k_tiles; kb += 4, ++step) {
+                const int cur = step & 1;
+                const int nxt = cur ^ 1;
+                const int kb_next = kb + 4;
+                if (kb_next < k_tiles) {
+                    issue_tile(kb_next, nxt);
+                    asm volatile("cp.async.wait_group 1;\n");
+                } else {
+                    asm volatile("cp.async.wait_group 0;\n");
+                }
+                __syncwarp();
+
+                __half2 frag[4];
+                exl3_dq8<K2, CB>(s_tile[warp][cur], lane * 8, frag);
+                const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(&frag[0]);
+                const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(&frag[1]);
+                const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(&frag[2]);
+                const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(&frag[3]);
+
+                const int kbase = kb << 4;
+                const uint32_t a0 = x_lo ? *reinterpret_cast<const uint32_t*>(x_lo + kbase + tig * 2) : 0u;
+                const uint32_t a2 = x_lo ? *reinterpret_cast<const uint32_t*>(x_lo + kbase + 8 + tig * 2) : 0u;
+                const uint32_t a1 = x_hi ? *reinterpret_cast<const uint32_t*>(x_hi + kbase + tig * 2) : 0u;
+                const uint32_t a3 = x_hi ? *reinterpret_cast<const uint32_t*>(x_hi + kbase + 8 + tig * 2) : 0u;
+
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_lo), "r"(b1_lo)
+                );
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(e0), "+f"(e1), "+f"(e2), "+f"(e3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0_hi), "r"(b1_hi)
+                );
+            }
+        }
+
+        // Store all 4 Split-K warps' [m_rem, 16] partials into 4 KB smem and reduce in 1 barrier!
+        if (gid < m_rem) {
+            sh_red[warp][gid][tig * 2]          = d0;
+            sh_red[warp][gid][tig * 2 + 1]      = d1;
+            sh_red[warp][gid][8 + tig * 2]      = e0;
+            sh_red[warp][gid][8 + tig * 2 + 1]  = e1;
+        }
+        if (gid + 8 < m_rem) {
+            sh_red[warp][gid + 8][tig * 2]          = d2;
+            sh_red[warp][gid + 8][tig * 2 + 1]      = d3;
+            sh_red[warp][gid + 8][8 + tig * 2]      = e2;
+            sh_red[warp][gid + 8][8 + tig * 2 + 1]  = e3;
+        }
+        __syncthreads();
+
+        const int total_out = m_rem * 16;
+        for (int idx = tid; idx < total_out; idx += 128) {
+            const int ml = idx >> 4;
+            const int nl = idx & 15;
+            const float tot = sh_red[0][ml][nl] + sh_red[1][ml][nl]
+                            + sh_red[2][ml][nl] + sh_red[3][ml][nl];
+            out_inner[(size_t)slots_u[m0 + ml] * N + nb * 16 + nl] = tot;
+        }
+        if (m0 + 16 < cnt) __syncthreads();
     }
 }
 

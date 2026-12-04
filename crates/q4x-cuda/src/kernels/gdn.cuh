@@ -81,6 +81,66 @@ extern "C" __global__ void gdn_conv1d_silu(
     conv_hist[2 * GDN_CONV_CH + ch] = h2;
 }
 
+// Fused Step 1+2: Causal depthwise conv1d (k=4) + silu + per-head L2-norm on Q (heads 0..15, scaled 1/sqrt(128))
+// and K (heads 16..31), writing final `qkv_out[T, 8192]` ONCE (eliminates `gdn_l2norm_qk` launch + 4096*T HBM round-trip!).
+// grid (64 = 8192 / 128), block 128
+extern "C" __global__ void __launch_bounds__(128) gdn_conv1d_silu_l2norm(
+    const float* __restrict__ qkv_in,       // [T, 8192] f32
+    const uint16_t* __restrict__ conv_w,    // [8192, 4] bf16
+    float* __restrict__ conv_hist,          // [3, 8192] f32 (in/out)
+    float* __restrict__ qkv_out,            // [T, 8192] f32
+    float* __restrict__ conv_hsnap,         // [T, 3, 8192] f32 or nullptr
+    int T,
+    float eps
+) {
+    __shared__ float sh[2][4];
+    const int h = blockIdx.x;    // 0..15 = Q, 16..31 = K, 32..63 = V
+    const int d = threadIdx.x;   // 0..127
+    const int ch = h * GDN_HD + d;
+
+    const float w0 = bf16_to_f32(conv_w[(size_t)ch * 4 + 0]);
+    const float w1 = bf16_to_f32(conv_w[(size_t)ch * 4 + 1]);
+    const float w2 = bf16_to_f32(conv_w[(size_t)ch * 4 + 2]);
+    const float w3 = bf16_to_f32(conv_w[(size_t)ch * 4 + 3]);
+
+    float h0 = conv_hist[0 * GDN_CONV_CH + ch];
+    float h1 = conv_hist[1 * GDN_CONV_CH + ch];
+    float h2 = conv_hist[2 * GDN_CONV_CH + ch];
+
+    const bool is_qk = (h < 2 * GDN_NK);
+    const bool is_q = (h < GDN_NK);
+    const float q_scale = rsqrtf((float)GDN_HD);
+
+    for (int t = 0; t < T; ++t) {
+        const float x = qkv_in[(size_t)t * GDN_CONV_CH + ch];
+        const float sum = fmaf(w3, x, fmaf(w2, h2, fmaf(w1, h1, w0 * h0)));
+        float v = siluf(sum);
+        if (is_qk) {
+            const int b = t & 1;
+            float ss = warp_sum(v * v);
+            if ((d & 31) == 0) sh[b][d >> 5] = ss;
+            __syncthreads();
+            float scale = rsqrtf(sh[b][0] + sh[b][1] + sh[b][2] + sh[b][3] + eps);
+            if (is_q) scale *= q_scale;
+            v *= scale;
+        }
+        qkv_out[(size_t)t * GDN_CONV_CH + ch] = v;
+        h0 = h1;
+        h1 = h2;
+        h2 = x;
+        if (conv_hsnap && t + 1 < T) {
+            float* sn = conv_hsnap + (size_t)t * 3 * GDN_CONV_CH;
+            sn[0 * GDN_CONV_CH + ch] = h0;
+            sn[1 * GDN_CONV_CH + ch] = h1;
+            sn[2 * GDN_CONV_CH + ch] = h2;
+        }
+    }
+
+    conv_hist[0 * GDN_CONV_CH + ch] = h0;
+    conv_hist[1 * GDN_CONV_CH + ch] = h1;
+    conv_hist[2 * GDN_CONV_CH + ch] = h2;
+}
+
 // Step 2: Per-head L2-norm on Q (16 heads) and K (16 heads) in qkv_conv [T, 8192],
 // scaling Q by 1/sqrt(128). Done in-place on qkv_conv.
 // grid (T, 2 * GDN_NK = 32), block 128
@@ -228,14 +288,18 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
     }
 }
 
-// Step 5: Gated RMSNorm with `output_gate_type = "sigmoid"` and `constant_bias = 0.0`:
+// Step 5: Gated RMSNorm with `output_gate_type = "sigmoid"` and `constant_bias = 0.0`
+//   + Optional In-Place Q8 Activation Quantization (`Q8_INPLACE`, eliminates `quantize_f32_to_q8`
+//   launch and `gdn_y` FP32 HBM round-trip before `out_proj`!).
 //   y[t, hv, d] = rms_norm(o[t, hv, :], eps) * norm_w[d] * sigmoid(z[t, hv, d])
 // grid (T, GDN_NV = 32), block 128
-extern "C" __global__ void gdn_gated_rmsnorm_sigmoid(
+extern "C" __global__ void __launch_bounds__(128) gdn_gated_rmsnorm_sigmoid(
     const float* __restrict__ o_in,      // [T, 4096] f32
     const float* __restrict__ z_in,      // [T, 4096] f32
     const uint16_t* __restrict__ norm_w, // [128] bf16
-    float* __restrict__ y_out,           // [T, 4096] f32
+    float* __restrict__ y_out,           // [T, 4096] f32 (may be nullptr if y_q8 != nullptr)
+    int8_t* __restrict__ y_q8,           // [T, 4096] i8 or nullptr
+    float* __restrict__ y_d8,            // [T, 128] f32 or nullptr
     float eps
 ) {
     __shared__ float sh[4];
@@ -250,5 +314,17 @@ extern "C" __global__ void gdn_gated_rmsnorm_sigmoid(
     const float inv = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / (float)GDN_HD + eps);
     const float w = bf16_to_f32(norm_w[d]);
     const float gate = sigmoidf(z_in[off]);
-    y_out[off] = ov * inv * w * gate;
+    const float y = ov * inv * w * gate;
+    if (y_out) y_out[off] = y;
+    if (y_q8) {
+        const float amax = warp_max(fabsf(y));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv_sc = amax > 0.0f ? __fdividef(127.0f, amax) : 0.0f;
+        int q = __float2int_rn(y * inv_sc);
+        q = max(-127, min(127, q));
+        y_q8[off] = (int8_t)q;
+        if ((d & 31) == 0) {
+            y_d8[off >> 5] = sc;
+        }
+    }
 }
