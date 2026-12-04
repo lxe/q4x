@@ -1,0 +1,11 @@
+// Master CUDA translation unit for q4x-cuda (`q4x.fatbin`, target SM86 RTX 3090).
+#include "common.cuh"
+#include "hc.cuh"
+#include "ple.cuh"
+#include "gdn.cuh"
+#include "qsa.cuh"
+#include "gemv.cuh"
+#include "trellis.cuh"
+#include "moe.cuh"
+#include "sampler.cuh"
+#include "dflash2.cuh"

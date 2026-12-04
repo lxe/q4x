@@ -1,0 +1,471 @@
+//! Hybrid sequence state management:
+//! - 30 GDN layers: FP16 recurrent state `S[32, 128, 128]` (30 MB) + conv1d hist `[3, 8192]` (2.9 MB)
+//! - Layer 1 PLE: dilated conv1d hist `[8192, 9]` (288 KB)
+//! - 10 QSA layers: KV cache (`KvMode::Fp16` or `KvMode::Int8`) + Indexer raw/pooled K cache
+//! - Optional MTP QSA KV cache + DFlash2 sliding-window KV ring (`window = 2048`)
+//! - Speculative verify state snapshots & O(1) rollback on rejected draft tokens
+//! - Host-RAM `EngineSnapshot` serialization/restore for `@server-api`'s multi-session prefix cache!
+
+use crate::gpu::{Buf, Gpu};
+use crate::handoff::MAX_EXCHANGE_TOKENS;
+use anyhow::{bail, Result};
+use serde::{Deserialize, Serialize};
+
+pub const GDN_NV: usize = 32;
+pub const GDN_HD: usize = 128;
+pub const GDN_CONV_CH: usize = 8192;
+pub const GDN_CONV_HIST: usize = 3;
+pub const PLE_HCD: usize = 8192;
+pub const PLE_HIST: usize = 9;
+pub const QSA_NH: usize = 16;
+pub const QSA_NKV: usize = 2;
+pub const QSA_HD: usize = 256;
+pub const QSA_IDX_HD: usize = 128;
+pub const QSA_POOL: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KvMode {
+    Fp16,
+    Int8,
+}
+
+impl Default for KvMode {
+    fn default() -> Self {
+        Self::Int8
+    }
+}
+
+impl KvMode {
+    pub fn as_i32(self) -> i32 {
+        match self {
+            Self::Fp16 => 0,
+            Self::Int8 => 1,
+        }
+    }
+    pub fn elem_bytes(self) -> usize {
+        match self {
+            Self::Fp16 => 2,
+            Self::Int8 => 1,
+        }
+    }
+}
+
+/// Host-RAM hybrid state snapshot compatible with `q4x-server`'s `EngineSnapshot`.
+#[derive(Debug, Clone, Default)]
+pub struct EngineSnapshot {
+    pub pos: usize,
+    /// Serialized GDN FP16 recurrent + conv1d states + Layer-1 PLE conv history + token_history.
+    pub gdn_state: Vec<u8>,
+    /// Serialized QSA KV cache (up to `pos`) + Indexer raw/pooled K cache.
+    pub qsa_kv_state: Vec<u8>,
+    pub logits: Option<Vec<f32>>,
+}
+
+pub struct GdnLayerState {
+    pub gpu_idx: usize,
+    /// `[32, 128, 128]` FP16 (1,048,576 B)
+    pub s_f16: Buf,
+    /// `[3, 8192]` FP32 (98,304 B)
+    pub conv_hist: Buf,
+    /// Speculative snapshots: `[MAXT, 32, 128, 128]` FP16
+    pub snap_s: Buf,
+    /// Speculative snapshots: `[MAXT, 3, 8192]` FP32
+    pub snap_conv: Buf,
+}
+
+pub struct QsaLayerState {
+    pub gpu_idx: usize,
+    pub kv_mode: KvMode,
+    /// `[max_ctx, 2, 256]` f16 or i8
+    pub k_cache: Buf,
+    pub v_cache: Buf,
+    /// `[max_ctx, 2]` f16 (allocated in Int8 mode, dummy 16B in Fp16 mode)
+    pub k_scales: Buf,
+    pub v_scales: Buf,
+    /// Indexer raw K `[max_ctx, 128]` f16
+    pub idx_raw_k: Buf,
+    /// Indexer pooled K `[max_ctx / 4, 128]` f16
+    pub idx_pooled_k: Buf,
+}
+
+pub struct DFlash2State {
+    pub ring_cap: usize,
+    pub ctx_pos: usize,
+    /// Per-layer `[ring_cap, 2, 128]` f32 K/V ring
+    pub k_rings: Vec<Buf>,
+    pub v_rings: Vec<Buf>,
+}
+
+pub struct ModelState {
+    pub pos: usize,
+    pub max_ctx: usize,
+    pub kv_mode: KvMode,
+    pub token_history: Vec<u32>,
+    /// Layer-1 PLE dilated conv history `[8192, 9]` FP32 + spec snapshot `[MAXT, 8192, 9]`
+    pub ple_hist: Buf,
+    pub ple_hsnap: Buf,
+    /// Indexed by model layer `0..40` (Some for GDN layers)
+    pub gdn: Vec<Option<GdnLayerState>>,
+    /// Indexed by model layer `0..40` (Some for QSA layers)
+    pub qsa: Vec<Option<QsaLayerState>>,
+    /// Optional MTP layer QSA cache
+    pub mtp_qsa: Option<QsaLayerState>,
+    /// Optional DFlash2 sliding-window KV ring
+    pub dflash2: Option<DFlash2State>,
+    pub kv_vram_bytes: usize,
+}
+
+impl ModelState {
+    pub fn allocate(
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        layer_dense_gpu: &[usize],
+        is_full_attn: &[bool],
+        max_ctx: usize,
+        kv_mode: KvMode,
+        has_mtp: bool,
+        dflash2_layers: Option<(usize, usize)>, // (n_layers, window)
+    ) -> Result<Self> {
+        let pick_gpu = |idx: usize| -> &Gpu {
+            if idx == 1 {
+                gpu1.expect("gpu1 required for pp2 state")
+            } else {
+                gpu0
+            }
+        };
+
+        let ple_hist = gpu0.alloc_zeroed(PLE_HCD * PLE_HIST * 4)?;
+        let ple_hsnap = gpu0.alloc_zeroed(MAX_EXCHANGE_TOKENS * PLE_HCD * PLE_HIST * 4)?;
+
+        let mut gdn = Vec::with_capacity(layer_dense_gpu.len());
+        let mut qsa = Vec::with_capacity(layer_dense_gpu.len());
+        let mut kv_vram_bytes = ple_hist.bytes;
+
+        let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
+        let conv_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
+        let kv_bytes = max_ctx * QSA_NKV * QSA_HD * kv_mode.elem_bytes();
+        let sc_bytes = if kv_mode == KvMode::Int8 {
+            max_ctx * QSA_NKV * 2
+        } else {
+            16
+        };
+        let raw_k_bytes = max_ctx * QSA_IDX_HD * 2;
+        let pool_k_bytes = (max_ctx / QSA_POOL).max(1) * QSA_IDX_HD * 2;
+
+        for (l, (&gidx, &full)) in layer_dense_gpu.iter().zip(is_full_attn.iter()).enumerate() {
+            let g = pick_gpu(gidx);
+            if full {
+                let k_cache = g.alloc_zeroed(kv_bytes)?;
+                let v_cache = g.alloc_zeroed(kv_bytes)?;
+                let k_scales = g.alloc_zeroed(sc_bytes)?;
+                let v_scales = g.alloc_zeroed(sc_bytes)?;
+                let idx_raw_k = g.alloc_zeroed(raw_k_bytes)?;
+                let idx_pooled_k = g.alloc_zeroed(pool_k_bytes)?;
+                kv_vram_bytes += k_cache.bytes
+                    + v_cache.bytes
+                    + k_scales.bytes
+                    + v_scales.bytes
+                    + idx_raw_k.bytes
+                    + idx_pooled_k.bytes;
+                qsa.push(Some(QsaLayerState {
+                    gpu_idx: gidx,
+                    kv_mode,
+                    k_cache,
+                    v_cache,
+                    k_scales,
+                    v_scales,
+                    idx_raw_k,
+                    idx_pooled_k,
+                }));
+                gdn.push(None);
+            } else {
+                let s_f16 = g.alloc_zeroed(s_bytes)?;
+                let conv_hist = g.alloc_zeroed(conv_bytes)?;
+                let snap_s = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * s_bytes)?;
+                let snap_conv = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * conv_bytes)?;
+                kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
+                gdn.push(Some(GdnLayerState {
+                    gpu_idx: gidx,
+                    s_f16,
+                    conv_hist,
+                    snap_s,
+                    snap_conv,
+                }));
+                qsa.push(None);
+            }
+            let _ = l;
+        }
+
+        let mtp_qsa = if has_mtp {
+            Some(QsaLayerState {
+                gpu_idx: 0,
+                kv_mode,
+                k_cache: gpu0.alloc_zeroed(kv_bytes)?,
+                v_cache: gpu0.alloc_zeroed(kv_bytes)?,
+                k_scales: gpu0.alloc_zeroed(sc_bytes)?,
+                v_scales: gpu0.alloc_zeroed(sc_bytes)?,
+                idx_raw_k: gpu0.alloc_zeroed(raw_k_bytes)?,
+                idx_pooled_k: gpu0.alloc_zeroed(pool_k_bytes)?,
+            })
+        } else {
+            None
+        };
+
+        let dflash2 = if let Some((nl, win)) = dflash2_layers {
+            let cap = win.max(2048);
+            let ring_bytes = cap * 2 * 128 * 4;
+            let mut k_rings = Vec::with_capacity(nl);
+            let mut v_rings = Vec::with_capacity(nl);
+            for _ in 0..nl {
+                k_rings.push(gpu0.alloc_zeroed(ring_bytes)?);
+                v_rings.push(gpu0.alloc_zeroed(ring_bytes)?);
+            }
+            Some(DFlash2State {
+                ring_cap: cap,
+                ctx_pos: 0,
+                k_rings,
+                v_rings,
+            })
+        } else {
+            None
+        };
+
+        Ok(Self {
+            pos: 0,
+            max_ctx,
+            kv_mode,
+            token_history: Vec::with_capacity(4096),
+            ple_hist,
+            ple_hsnap,
+            gdn,
+            qsa,
+            mtp_qsa,
+            dflash2,
+            kv_vram_bytes,
+        })
+    }
+
+    pub fn reset(&mut self, gpu0: &Gpu, gpu1: Option<&Gpu>) -> Result<()> {
+        self.pos = 0;
+        self.token_history.clear();
+        gpu0.memset(self.ple_hist.ptr, self.ple_hist.bytes)?;
+        for st in self.gdn.iter().flatten() {
+            let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+            g.memset(st.s_f16.ptr, st.s_f16.bytes)?;
+            g.memset(st.conv_hist.ptr, st.conv_hist.bytes)?;
+        }
+        if let Some(df) = &mut self.dflash2 {
+            df.ctx_pos = 0;
+        }
+        gpu0.sync()?;
+        if let Some(g1) = gpu1 {
+            g1.sync()?;
+        }
+        Ok(())
+    }
+
+    /// O(1) rollback after speculative verification of `n_verify` tokens where only the first
+    /// `n_keep` (`1..=n_verify`) tokens were accepted! Restores GDN `S` + `conv_hist` and PLE
+    /// `ple_hist` directly on-device from `snap[n_keep - 1]`. QSA KV/Indexer simply rewinds `pos`!
+    pub fn rollback_spec(
+        &mut self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        pos_before: usize,
+        n_keep: usize,
+        n_verify: usize,
+    ) -> Result<()> {
+        debug_assert!(n_keep >= 1 && n_keep <= n_verify);
+        self.pos = pos_before + n_keep;
+        self.token_history.truncate(self.pos);
+        if n_keep < n_verify {
+            let snap_idx = n_keep - 1;
+            let ple_bytes = PLE_HCD * PLE_HIST * 4;
+            gpu0.dtod(
+                self.ple_hist.ptr,
+                self.ple_hsnap.ptr + (snap_idx * ple_bytes) as u64,
+                ple_bytes,
+            )?;
+            let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
+            let c_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
+            for st in self.gdn.iter().flatten() {
+                let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+                g.dtod(
+                    st.s_f16.ptr,
+                    st.snap_s.ptr + (snap_idx * s_bytes) as u64,
+                    s_bytes,
+                )?;
+                g.dtod(
+                    st.conv_hist.ptr,
+                    st.snap_conv.ptr + (snap_idx * c_bytes) as u64,
+                    c_bytes,
+                )?;
+            }
+        }
+        if let Some(df) = &mut self.dflash2 {
+            df.ctx_pos = df.ctx_pos.min(self.pos);
+        }
+        Ok(())
+    }
+
+    /// Snapshot full hybrid state (GDN FP16 + conv + PLE hist + token_history + QSA KV + Indexer K)
+    /// into host RAM for `@server-api`'s multi-session prefix cache.
+    pub fn snapshot_to_host(
+        &self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        logits: Option<Vec<f32>>,
+    ) -> Result<EngineSnapshot> {
+        gpu0.sync()?;
+        if let Some(g1) = gpu1 {
+            g1.sync()?;
+        }
+
+        // 1. Pack GDN + PLE + token_history
+        let mut gdn_buf = Vec::with_capacity(34 * 1024 * 1024);
+        // Header: token_history length (u64) + tokens
+        gdn_buf.extend_from_slice(&(self.token_history.len() as u64).to_le_bytes());
+        gdn_buf.extend_from_slice(bytemuck::cast_slice(&self.token_history));
+        // PLE history
+        let ple_bytes: Vec<u8> = gpu0.download(self.ple_hist.ptr, self.ple_hist.bytes)?;
+        gdn_buf.extend_from_slice(&ple_bytes);
+        // 30 GDN layers
+        for st in self.gdn.iter().flatten() {
+            let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+            let sb: Vec<u8> = g.download(st.s_f16.ptr, st.s_f16.bytes)?;
+            let cb: Vec<u8> = g.download(st.conv_hist.ptr, st.conv_hist.bytes)?;
+            gdn_buf.extend_from_slice(&sb);
+            gdn_buf.extend_from_slice(&cb);
+        }
+
+        // 2. Pack QSA KV + Indexer K up to `self.pos`
+        let pos = self.pos;
+        let n_blocks = pos / QSA_POOL;
+        let kv_slice_bytes = pos * QSA_NKV * QSA_HD * self.kv_mode.elem_bytes();
+        let sc_slice_bytes = if self.kv_mode == KvMode::Int8 {
+            pos * QSA_NKV * 2
+        } else {
+            0
+        };
+        let raw_k_slice = pos * QSA_IDX_HD * 2;
+        let pool_k_slice = n_blocks * QSA_IDX_HD * 2;
+
+        let mut qsa_buf =
+            Vec::with_capacity(10 * (2 * kv_slice_bytes + 2 * sc_slice_bytes + raw_k_slice + pool_k_slice) + 16);
+        qsa_buf.extend_from_slice(&(self.kv_mode.as_i32() as u32).to_le_bytes());
+        qsa_buf.extend_from_slice(&(pos as u64).to_le_bytes());
+        for st in self.qsa.iter().flatten() {
+            let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+            if kv_slice_bytes > 0 {
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.k_cache.ptr, kv_slice_bytes)?);
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.v_cache.ptr, kv_slice_bytes)?);
+            }
+            if sc_slice_bytes > 0 {
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.k_scales.ptr, sc_slice_bytes)?);
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.v_scales.ptr, sc_slice_bytes)?);
+            }
+            if raw_k_slice > 0 {
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.idx_raw_k.ptr, raw_k_slice)?);
+            }
+            if pool_k_slice > 0 {
+                qsa_buf.extend_from_slice(&g.download::<u8>(st.idx_pooled_k.ptr, pool_k_slice)?);
+            }
+        }
+
+        Ok(EngineSnapshot {
+            pos,
+            gdn_state: gdn_buf,
+            qsa_kv_state: qsa_buf,
+            logits,
+        })
+    }
+
+    pub fn restore_from_host(
+        &mut self,
+        gpu0: &Gpu,
+        gpu1: Option<&Gpu>,
+        snap: &EngineSnapshot,
+    ) -> Result<()> {
+        if snap.pos > self.max_ctx {
+            bail!("snapshot pos {} exceeds max_ctx {}", snap.pos, self.max_ctx);
+        }
+        // 1. Restore GDN + PLE + token_history
+        let mut cur = 0usize;
+        let g = &snap.gdn_state;
+        if g.len() < 8 {
+            bail!("corrupt gdn_state snapshot");
+        }
+        let hist_len = u64::from_le_bytes(g[cur..cur + 8].try_into().unwrap()) as usize;
+        cur += 8;
+        let hist_bytes = hist_len * 4;
+        self.token_history.clear();
+        self.token_history
+            .extend_from_slice(bytemuck::cast_slice(&g[cur..cur + hist_bytes]));
+        cur += hist_bytes;
+
+        let ple_n = self.ple_hist.bytes;
+        gpu0.htod_sync(self.ple_hist.ptr, &g[cur..cur + ple_n])?;
+        cur += ple_n;
+
+        for st in self.gdn.iter().flatten() {
+            let dev = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+            let sn = st.s_f16.bytes;
+            let cn = st.conv_hist.bytes;
+            dev.htod_sync(st.s_f16.ptr, &g[cur..cur + sn])?;
+            cur += sn;
+            dev.htod_sync(st.conv_hist.ptr, &g[cur..cur + cn])?;
+            cur += cn;
+        }
+
+        // 2. Restore QSA KV + Indexer K
+        let q = &snap.qsa_kv_state;
+        let mut qc = 0usize;
+        let mode_i = u32::from_le_bytes(q[qc..qc + 4].try_into().unwrap()) as i32;
+        qc += 4;
+        if mode_i != self.kv_mode.as_i32() {
+            bail!("snapshot kv_mode mismatch ({mode_i} vs {})", self.kv_mode.as_i32());
+        }
+        let pos = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+        qc += 8;
+        let n_blocks = pos / QSA_POOL;
+        let kv_slice_bytes = pos * QSA_NKV * QSA_HD * self.kv_mode.elem_bytes();
+        let sc_slice_bytes = if self.kv_mode == KvMode::Int8 {
+            pos * QSA_NKV * 2
+        } else {
+            0
+        };
+        let raw_k_slice = pos * QSA_IDX_HD * 2;
+        let pool_k_slice = n_blocks * QSA_IDX_HD * 2;
+
+        for st in self.qsa.iter().flatten() {
+            let dev = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
+            if kv_slice_bytes > 0 {
+                dev.htod_sync(st.k_cache.ptr, &q[qc..qc + kv_slice_bytes])?;
+                qc += kv_slice_bytes;
+                dev.htod_sync(st.v_cache.ptr, &q[qc..qc + kv_slice_bytes])?;
+                qc += kv_slice_bytes;
+            }
+            if sc_slice_bytes > 0 {
+                dev.htod_sync(st.k_scales.ptr, &q[qc..qc + sc_slice_bytes])?;
+                qc += sc_slice_bytes;
+                dev.htod_sync(st.v_scales.ptr, &q[qc..qc + sc_slice_bytes])?;
+                qc += sc_slice_bytes;
+            }
+            if raw_k_slice > 0 {
+                dev.htod_sync(st.idx_raw_k.ptr, &q[qc..qc + raw_k_slice])?;
+                qc += raw_k_slice;
+            }
+            if pool_k_slice > 0 {
+                dev.htod_sync(st.idx_pooled_k.ptr, &q[qc..qc + pool_k_slice])?;
+                qc += pool_k_slice;
+            }
+        }
+
+        self.pos = pos;
+        if let Some(df) = &mut self.dflash2 {
+            df.ctx_pos = 0; // conservative: refill DFlash2 ring on next draft step
+        }
+        Ok(())
+    }
+}

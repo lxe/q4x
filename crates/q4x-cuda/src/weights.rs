@@ -1,0 +1,1413 @@
+//! Model weight loading & GPU residency management for `q4x-cuda`.
+//!
+//! Loads from frozen `Q4X` v1 containers (`qwen4-q8.q4x`, `qwen4-best.q4x`, `qwen4-dflash2-q8.q4x`)
+//! OR directly from HF BF16 sharded safetensors (for exact BF16 golden parity testing),
+//! repacks `Q8_0` blocks to coalesced planar GPU layout on upload, distributes routed experts
+//! across GPU0 + GPU1 using `ExpertRank` with automatic VRAM headroom budgeting, and keeps the
+//! lossless 41 GB BF16 PLE N-gram table + 1 GB `embed_tokens` memory-mapped in host RAM with a
+//! persistent zero-spawn prefetch worker thread.
+
+use crate::gpu::{Arg, Buf, Gpu, Kernel};
+use crate::handoff::Topology;
+use anyhow::{bail, Context, Result};
+use q4x_core::config::{DFlash2Config, LayerType, Qwen4Config, Qwen4TextConfig};
+use q4x_core::format::{
+    DType, DraftVocabFile, ExpertRank, Q4xFile, TensorMeta, TrellisCodebook, TrellisMeta,
+};
+use q4x_core::safetensors::SafeTensors;
+use std::path::{Path, PathBuf};
+use std::sync::{mpsc, Arc};
+use std::thread::JoinHandle;
+
+/// Exact mirror of `struct ExpertSlot` in `src/kernels/moe.cuh` (64 bytes).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ExpertSlot {
+    pub gu_ptr: u64,
+    pub gu_aux1: u64,
+    pub gu_aux2: u64,
+    pub dn_ptr: u64,
+    pub dn_aux1: u64,
+    pub dn_aux2: u64,
+    pub gu_fmt: i32, // 0=Q8R, 1=TRELLIS, 2=INT4_G128, 3=BF16
+    pub dn_fmt: i32,
+    pub gu_k2: i32,
+    pub dn_k2: i32,
+    pub cb: i32, // 0=3inst, 1=mcg, 2=mul1
+    pub _pad: i32,
+}
+
+pub enum WeightMat {
+    Bf16 {
+        w: Buf,
+        rows: usize,
+        cols: usize,
+    },
+    /// Planar repacked Q8_0 (`qs: [rows, cols] i8`, `d: [rows, cols/32] f16`)
+    Q8R {
+        qs: Buf,
+        d: Buf,
+        rows: usize,
+        cols: usize,
+    },
+    /// EXL3 Trellis (`packed: [cols/16, rows/16, 16*k2] B`, `suh: [cols] f16`, `svh: [rows] f16`)
+    Trellis {
+        packed: Buf,
+        suh: Buf,
+        svh: Buf,
+        rows: usize,
+        cols: usize,
+        k2: i32,
+        cb: i32,
+    },
+    /// INT4_G128 (`qweight: [rows, cols/2] u8`, `scales: [rows, cols/128] f16`, optional `zeros`)
+    Int4G128 {
+        qweight: Buf,
+        scales: Buf,
+        zeros: Option<Buf>,
+        rows: usize,
+        cols: usize,
+    },
+}
+
+impl WeightMat {
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Bf16 { rows, .. }
+            | Self::Q8R { rows, .. }
+            | Self::Trellis { rows, .. }
+            | Self::Int4G128 { rows, .. } => *rows,
+        }
+    }
+    pub fn cols(&self) -> usize {
+        match self {
+            Self::Bf16 { cols, .. }
+            | Self::Q8R { cols, .. }
+            | Self::Trellis { cols, .. }
+            | Self::Int4G128 { cols, .. } => *cols,
+        }
+    }
+    pub fn vram_bytes(&self) -> usize {
+        match self {
+            Self::Bf16 { w, .. } => w.bytes,
+            Self::Q8R { qs, d, .. } => qs.bytes + d.bytes,
+            Self::Trellis {
+                packed, suh, svh, ..
+            } => packed.bytes + suh.bytes + svh.bytes,
+            Self::Int4G128 {
+                qweight,
+                scales,
+                zeros,
+                ..
+            } => qweight.bytes + scales.bytes + zeros.as_ref().map_or(0, |z| z.bytes),
+        }
+    }
+}
+
+pub struct HcWeights {
+    pub hc_norm: Buf,        // [HCD] bf16
+    pub down: WeightMat,     // [LR, HCD] bf16 or Q8_0
+    pub up: WeightMat,       // [HCD, LR] bf16 or Q8_0
+    pub inject: Option<Buf>, // [HC, HCD] bf16 (None for final mixer)
+}
+
+pub struct PleProjWeights {
+    pub key_proj: Buf,    // [HCD, D] bf16
+    pub value_proj: Buf,  // [D, D] bf16
+    pub conv1d: Buf,      // [HCD, 4] bf16
+    pub norm_key: Buf,    // [HCD] bf16
+    pub norm_query: Buf,  // [HCD] bf16
+    pub norm_conv: Buf,   // [HCD] bf16
+}
+
+pub struct GdnWeights {
+    pub in_proj_qkv: WeightMat, // [8192, 2048]
+    pub in_proj_z: WeightMat,   // [4096, 2048]
+    pub in_proj_a: Buf,         // [32, 2048] bf16
+    pub in_proj_b: Buf,         // [32, 2048] bf16
+    pub out_proj: WeightMat,    // [2048, 4096]
+    pub conv1d: Buf,            // [8192, 4] bf16
+    pub a_log: Buf,             // [32] bf16
+    pub dt_bias: Buf,           // [32] bf16
+    pub norm: Buf,              // [128] bf16
+}
+
+pub struct QsaWeights {
+    pub q_proj: WeightMat,      // [8192, 2048]
+    pub k_proj: WeightMat,      // [512, 2048]
+    pub v_proj: WeightMat,      // [512, 2048]
+    pub o_proj: WeightMat,      // [2048, 4096]
+    pub q_norm: Buf,            // [256] bf16
+    pub k_norm: Buf,            // [256] bf16
+    pub idx_qk_proj: Buf,       // [640, 2048] bf16
+    pub idx_q_ln: Buf,          // [128] bf16
+    pub idx_k_ln: Buf,          // [128] bf16
+}
+
+pub enum AttnWeights {
+    Gdn(GdnWeights),
+    Qsa(QsaWeights),
+}
+
+pub struct SharedExpertWeights {
+    pub gate_proj: WeightMat, // [512, 2048]
+    pub up_proj: WeightMat,   // [512, 2048]
+    pub down_proj: WeightMat, // [2048, 512]
+    pub gate_scalar: Buf,     // [1, 2048] bf16
+}
+
+/// GPU-resident expert arena for one layer on one GPU.
+pub struct LayerExpertPool {
+    /// Device residency table `[256] ExpertSlot`
+    pub slots_dev: Buf,
+    /// Single contiguous backing allocation for all resident experts in this layer (minimizes cuMemAlloc overhead!)
+    pub arena: Buf,
+    pub n_resident: usize,
+    pub has_trellis: bool,
+    pub has_q8: bool,
+    pub has_other_non_trellis: bool,
+}
+
+pub struct LayerWeights {
+    /// Which GPU owns this layer's dense weights (`0` for ExpertSplit/SingleGpu; `0` or `1` for Pp2)
+    pub dense_gpu: usize,
+    pub ple: Option<PleProjWeights>,
+    pub attn_hc: HcWeights,
+    pub attn: AttnWeights,
+    pub mlp_hc: HcWeights,
+    pub router_gate: Buf, // [256, 2048] bf16
+    pub shared: SharedExpertWeights,
+    pub experts_g0: LayerExpertPool,
+    pub experts_g1: Option<LayerExpertPool>,
+}
+
+pub struct MtpWeights {
+    pub pre_fc_norm_emb: Buf,    // [2048] bf16
+    pub pre_fc_norm_hid: Buf,    // [8192] bf16
+    pub fc_embedding: Buf,       // [2048, 2048] bf16
+    pub fc_hidden: Buf,          // [2048, 2048] bf16
+    pub layer: LayerWeights,
+    pub final_hc: HcWeights,
+}
+
+pub struct DFlash2LayerWeights {
+    pub input_ln: Buf,            // [2048] bf16
+    pub post_attn_ln: Buf,        // [2048] bf16
+    pub attn_conv_base: Buf,      // [2, 2, 2048] bf16 (pre=[0], post=[1])
+    pub attn_conv_proj: Buf,      // [512, 2048] bf16
+    pub mlp_conv_base: Buf,       // [2, 2, 2048] bf16
+    pub mlp_conv_proj: Buf,       // [512, 2048] bf16
+    pub q_proj: WeightMat,        // [2048, 2048]
+    pub k_proj: WeightMat,        // [256, 2048]
+    pub v_proj: WeightMat,        // [256, 2048]
+    pub o_proj: WeightMat,        // [2048, 2048]
+    pub q_norm: Buf,              // [128] bf16
+    pub k_norm: Buf,              // [128] bf16
+    pub gate_proj: WeightMat,     // [6144, 2048]
+    pub up_proj: WeightMat,       // [6144, 2048]
+    pub down_proj: WeightMat,     // [2048, 6144]
+}
+
+pub struct DFlash2Weights {
+    pub cfg: DFlash2Config,
+    pub fc: WeightMat,            // [2048, 10240]
+    pub hidden_norm: Buf,         // [2048] bf16
+    pub layers: Vec<DFlash2LayerWeights>,
+    pub norm: Buf,                // [2048] bf16
+}
+
+/// Host-RAM zero-copy PLE N-gram table (40.96 GB lossless BF16 across 128 shards)
+/// + `embed_tokens` (1.02 GB lossless BF16), plus persistent prefetch worker thread!
+pub struct HostEmbedPle {
+    pub st: Arc<SafeTensors>,
+    pub embed_name: String,
+    pub embed_dim: usize,
+    pub vocab_size: usize,
+    // PLE N-gram hash params (from Layer 1)
+    pub multipliers: Vec<u64>,     // [3]
+    pub head_offsets: Vec<u64>,    // [16]
+    pub head_vocab_sizes: Vec<u64>,// [16]
+    pub shard_rows: usize,         // 1_250_028
+    pub head_dim: usize,           // 128
+    pub ngram_size: usize,         // 3
+    pub heads_per_ngram: usize,    // 8
+    pub eos_token_id: u32,         // 248044
+    pub shard_names: Vec<String>,  // 128 shard tensor names
+}
+
+impl HostEmbedPle {
+    pub fn open(
+        source_dir: &Path,
+        cfg: &Qwen4TextConfig,
+        q4x: Option<&Q4xFile>,
+    ) -> Result<Self> {
+        // Open only embed_tokens + PLE shards (never mmap 64 GB of BF16 experts if using Q4X!)
+        let idx_path = source_dir.join("model.safetensors.index.json");
+        let idx_val: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(&idx_path)
+                .with_context(|| format!("read {}", idx_path.display()))?,
+        )?;
+        let wm = idx_val["weight_map"].as_object().context("weight_map")?;
+        let mut wanted: Vec<&str> = Vec::with_capacity(140);
+        for k in wm.keys() {
+            if k == "model.language_model.embed_tokens.weight"
+                || k.contains(".ple.ple_embedding.")
+            {
+                wanted.push(k.as_str());
+            }
+        }
+        let st = SafeTensors::open_selected(source_dir, &wanted)?;
+        st.advise_random();
+
+        let ple_pfx = "model.language_model.layers.1.ple.ple_embedding";
+        let read_i64_vec = |name: &str| -> Result<Vec<u64>> {
+            let bytes = if let Some(q) = q4x {
+                if q.contains(name) {
+                    q.tensor_bytes(name)?.1
+                } else {
+                    st.tensor_bytes(name)?.1
+                }
+            } else {
+                st.tensor_bytes(name)?.1
+            };
+            Ok(bytes
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u64)
+                .collect())
+        };
+
+        let multipliers = read_i64_vec(&format!("{ple_pfx}.layer_multipliers"))?;
+        let head_offsets = read_i64_vec(&format!("{ple_pfx}.ngram_heads_offsets"))?;
+        let head_vocab_sizes = read_i64_vec(&format!("{ple_pfx}.ngram_heads_vocab_sizes"))?;
+
+        let mut shard_names = Vec::with_capacity(128);
+        for s in 0..128 {
+            shard_names.push(format!("{ple_pfx}.ngram_embedding.shard_{s}.weight"));
+        }
+        let s0_meta = st.get(&shard_names[0])?;
+        let shard_rows = s0_meta.shape[0];
+        let head_dim = s0_meta.shape[1];
+
+        Ok(Self {
+            st: Arc::new(st),
+            embed_name: "model.language_model.embed_tokens.weight".to_string(),
+            embed_dim: cfg.hidden_size,
+            vocab_size: cfg.vocab_size,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            shard_rows,
+            head_dim,
+            ngram_size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            eos_token_id: cfg.eos_token_id,
+            shard_names,
+        })
+    }
+
+    /// Gather `[tokens.len(), 2048]` BF16 embeddings into `out_u16`.
+    pub fn gather_embed_bf16(&self, tokens: &[u32], out_u16: &mut Vec<u16>) -> Result<()> {
+        let (_, raw) = self.st.tensor_bytes(&self.embed_name)?;
+        let row_bytes = self.embed_dim * 2;
+        out_u16.clear();
+        out_u16.reserve(tokens.len() * self.embed_dim);
+        for &tok in tokens {
+            let tid = (tok as usize).min(self.vocab_size - 1);
+            let slice = &raw[tid * row_bytes..(tid + 1) * row_bytes];
+            let u16s: &[u16] = bytemuck::cast_slice(slice);
+            out_u16.extend_from_slice(u16s);
+        }
+        Ok(())
+    }
+
+    /// Compute exact Qwen4 Layer-1 PLE N-gram row indices `[tokens.len(), 16]` for tokens placed at
+    /// `history_before` followed by `tokens`. Matches `qwen4exp.cpp` & `golden_layers.safetensors`!
+    pub fn compute_ple_ids(&self, history_before: &[u32], tokens: &[u32]) -> Vec<u64> {
+        let n_heads = self.head_offsets.len(); // 16
+        let mut out = vec![0u64; tokens.len() * n_heads];
+        let eos = self.eos_token_id;
+        let n_hist = history_before.len();
+
+        let token_at = |global_idx: isize| -> Option<u32> {
+            if global_idx < 0 {
+                return None;
+            }
+            let g = global_idx as usize;
+            if g < n_hist {
+                Some(history_before[g])
+            } else {
+                tokens.get(g - n_hist).copied()
+            }
+        };
+
+        for (i, &cur_tok) in tokens.iter().enumerate() {
+            let gpos = (n_hist + i) as isize;
+            let mut ctx = [0u64; 4];
+            ctx[0] = cur_tok as u64;
+            let mut cut = false;
+            for s in 1..self.ngram_size {
+                let prev = if cut {
+                    None
+                } else {
+                    token_at(gpos - s as isize)
+                };
+                match prev {
+                    Some(t) if t != eos => ctx[s] = t as u64,
+                    _ => {
+                        cut = true;
+                        ctx[s] = eos as u64;
+                    }
+                }
+            }
+
+            for n in 2..=self.ngram_size {
+                let mut mixed = ctx[0].wrapping_mul(self.multipliers[0]);
+                for j in 1..n {
+                    mixed ^= ctx[j].wrapping_mul(self.multipliers[j]);
+                }
+                let base = (n - 2) * self.heads_per_ngram;
+                for g in 0..self.heads_per_ngram {
+                    let h = base + g;
+                    let row = (mixed % self.head_vocab_sizes[h]) + self.head_offsets[h];
+                    out[i * n_heads + h] = row;
+                }
+            }
+        }
+        out
+    }
+
+    /// Gather `[tokens.len(), 2048]` BF16 PLE lookup vectors from the 128 mmap'd shards in host RAM.
+    pub fn gather_ple_bf16(
+        &self,
+        history_before: &[u32],
+        tokens: &[u32],
+        out_u16: &mut Vec<u16>,
+    ) -> Result<Vec<u64>> {
+        let ids = self.compute_ple_ids(history_before, tokens);
+        self.gather_ple_from_ids(&ids, out_u16)?;
+        Ok(ids)
+    }
+
+    pub fn gather_ple_from_ids(&self, ids: &[u64], out_u16: &mut Vec<u16>) -> Result<()> {
+        let row_bytes = self.head_dim * 2;
+        out_u16.clear();
+        out_u16.reserve(ids.len() * self.head_dim);
+        for &row in ids {
+            let shard = (row as usize) / self.shard_rows;
+            let local = (row as usize) % self.shard_rows;
+            let (_, raw) = self.st.tensor_bytes(&self.shard_names[shard])?;
+            let slice = &raw[local * row_bytes..(local + 1) * row_bytes];
+            let u16s: &[u16] = bytemuck::cast_slice(slice);
+            out_u16.extend_from_slice(u16s);
+        }
+        Ok(())
+    }
+}
+
+/// Persistent zero-spawn PLE prefetch worker: gathers Layer-1 PLE rows in host RAM while GPU0
+/// executes Layer 0 so PLE adds ~0 ms latency to decode!
+pub struct PlePrefetcher {
+    tx: mpsc::Sender<Vec<u64>>,
+    rx: mpsc::Receiver<Result<Vec<u16>>>,
+    _handle: Option<JoinHandle<()>>,
+}
+
+impl PlePrefetcher {
+    pub fn spawn(host: Arc<HostEmbedPle>) -> Self {
+        let (tx, req_rx) = mpsc::channel::<Vec<u64>>();
+        let (res_tx, rx) = mpsc::channel::<Result<Vec<u16>>>();
+        let handle = std::thread::Builder::new()
+            .name("q4x-ple-prefetch".into())
+            .spawn(move || {
+                let mut buf = Vec::with_capacity(16 * 2048);
+                while let Ok(ids) = req_rx.recv() {
+                    let r = host.gather_ple_from_ids(&ids, &mut buf).map(|_| buf.clone());
+                    if res_tx.send(r).is_err() {
+                        break;
+                    }
+                }
+            })
+            .expect("spawn q4x-ple-prefetch");
+        Self {
+            tx,
+            rx,
+            _handle: Some(handle),
+        }
+    }
+
+    pub fn start(&self, ids: Vec<u64>) {
+        let _ = self.tx.send(ids);
+    }
+
+    pub fn wait(&self) -> Result<Vec<u16>> {
+        self.rx
+            .recv()
+            .context("PLE prefetch thread exited unexpectedly")?
+    }
+}
+
+/// Complete loaded GPU + host-RAM weights for `Qwen/Qwen4-35B-A3B`.
+pub struct ModelWeights {
+    pub cfg: Qwen4Config,
+    pub topology: Topology,
+    pub pp_split_layer: usize,
+    pub layers: Vec<LayerWeights>,
+    pub final_hc: HcWeights,
+    pub lm_head: WeightMat,
+    /// Optional calibrated 40K draft vocabulary token IDs uploaded to GPU0 (`[n_draft] i32`)
+    pub draft_vocab_ids: Option<Vec<u32>>,
+    pub draft_vocab_dev: Option<Buf>,
+    pub mtp: Option<MtpWeights>,
+    pub dflash2: Option<DFlash2Weights>,
+    pub host: Arc<HostEmbedPle>,
+    pub ple_prefetch: PlePrefetcher,
+    pub gpu0_weight_bytes: usize,
+    pub gpu1_weight_bytes: usize,
+}
+
+/// Unified tensor source: either a `Q4X` v1 file or a raw HF BF16 `SafeTensors` directory.
+enum WeightSource<'a> {
+    Q4x(&'a Q4xFile),
+    Bf16St(&'a SafeTensors),
+}
+
+impl<'a> WeightSource<'a> {
+    fn contains(&self, name: &str) -> bool {
+        match self {
+            Self::Q4x(f) => f.contains(name),
+            Self::Bf16St(st) => st.contains(name),
+        }
+    }
+
+    fn upload_bf16(&self, gpu: &Gpu, name: &str) -> Result<Buf> {
+        match self {
+            Self::Q4x(f) => {
+                let (tm, bytes) = f.tensor_bytes(name)?;
+                if tm.dtype != DType::BF16 {
+                    bail!("expected BF16 for {name}, got {:?}", tm.dtype);
+                }
+                gpu.upload(bytes)
+            }
+            Self::Bf16St(st) => {
+                let (_, bytes) = st.tensor_bytes(name)?;
+                gpu.upload(bytes)
+            }
+        }
+    }
+
+    fn upload_mat(&self, gpu: &Gpu, repack_k: Kernel, name: &str) -> Result<WeightMat> {
+        match self {
+            Self::Bf16St(st) => {
+                let (meta, bytes) = st.tensor_bytes(name)?;
+                let rows = meta.shape[0];
+                let cols = meta.shape[1];
+                let w = gpu.upload(bytes)?;
+                Ok(WeightMat::Bf16 { w, rows, cols })
+            }
+            Self::Q4x(f) => {
+                let (tm, bytes) = f.tensor_bytes(name)?;
+                let rows = tm.shape[0];
+                let cols = tm.shape[1];
+                upload_mat_bytes(gpu, repack_k, tm, bytes, rows, cols)
+            }
+        }
+    }
+}
+
+fn codebook_id(cb: TrellisCodebook) -> i32 {
+    match cb {
+        TrellisCodebook::ThreeInst => 0,
+        TrellisCodebook::Mcg | TrellisCodebook::T16 => 1,
+        TrellisCodebook::Mul1 => 2,
+    }
+}
+
+fn upload_mat_bytes(
+    gpu: &Gpu,
+    repack_k: Kernel,
+    tm: &TensorMeta,
+    bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<WeightMat> {
+    match tm.dtype {
+        DType::BF16 => Ok(WeightMat::Bf16 {
+            w: gpu.upload(bytes)?,
+            rows,
+            cols,
+        }),
+        DType::Q8_0 => {
+            let tmp = gpu.upload(bytes)?;
+            let qs = gpu.alloc(rows * cols)?;
+            let d = gpu.alloc(rows * (cols / 32) * 2)?;
+            let nblocks = rows * (cols / 32);
+            gpu.launch(
+                repack_k,
+                ((nblocks as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(tmp.ptr),
+                    Arg::P(qs.ptr),
+                    Arg::P(d.ptr),
+                    Arg::I(rows as i32),
+                    Arg::I(cols as i32),
+                ],
+            )?;
+            gpu.sync()?;
+            Ok(WeightMat::Q8R { qs, d, rows, cols })
+        }
+        DType::Q8_0Gpu => {
+            let qs_len = rows * cols;
+            let qs = gpu.upload(&bytes[..qs_len])?;
+            let d = gpu.upload(&bytes[qs_len..])?;
+            Ok(WeightMat::Q8R { qs, d, rows, cols })
+        }
+        DType::Trellis => {
+            let tmeta = tm.trellis_meta().context("missing TrellisMeta")?;
+            let packed_bytes = (cols / 16) * (rows / 16) * 16 * (tmeta.k2 as usize);
+            let suh_bytes = cols * 2;
+            let svh_bytes = rows * 2;
+            let packed = gpu.upload(&bytes[..packed_bytes])?;
+            let suh = gpu.upload(&bytes[packed_bytes..packed_bytes + suh_bytes])?;
+            let svh = gpu.upload(
+                &bytes[packed_bytes + suh_bytes..packed_bytes + suh_bytes + svh_bytes],
+            )?;
+            Ok(WeightMat::Trellis {
+                packed,
+                suh,
+                svh,
+                rows,
+                cols,
+                k2: tmeta.k2 as i32,
+                cb: codebook_id(tmeta.codebook),
+            })
+        }
+        DType::Int4G128 => {
+            let imeta = tm.int4_meta().context("missing Int4Meta")?;
+            let qw_bytes = rows * (cols / 2);
+            let sc_bytes = rows * (cols / imeta.group_size) * 2;
+            let qweight = gpu.upload(&bytes[..qw_bytes])?;
+            let scales = gpu.upload(&bytes[qw_bytes..qw_bytes + sc_bytes])?;
+            let zeros = if imeta.symmetric {
+                None
+            } else {
+                Some(gpu.upload(&bytes[qw_bytes + sc_bytes..qw_bytes + 2 * sc_bytes])?)
+            };
+            Ok(WeightMat::Int4G128 {
+                qweight,
+                scales,
+                zeros,
+                rows,
+                cols,
+            })
+        }
+        other => bail!("unsupported WeightMat dtype {other:?}"),
+    }
+}
+
+/// Repack a standard Q8_0 byte slice `[rows, cols]` on CPU into planar `(qs, d)` bytes.
+/// Used when packing 128+ routed experts into a single contiguous GPU arena with zero fragmentation!
+fn repack_q8_cpu(src: &[u8], rows: usize, cols: usize, qs_out: &mut [u8], d_out: &mut [u8]) {
+    let nb = rows * (cols / 32);
+    debug_assert_eq!(src.len(), nb * 34);
+    for b in 0..nb {
+        let s = &src[b * 34..(b + 1) * 34];
+        d_out[b * 2] = s[0];
+        d_out[b * 2 + 1] = s[1];
+        qs_out[b * 32..(b + 1) * 32].copy_from_slice(&s[2..34]);
+    }
+}
+
+#[inline]
+fn align64(x: usize) -> usize {
+    (x + 63) & !63
+}
+
+/// Build a single contiguous GPU expert arena + `[256] ExpertSlot` table for a given subset of experts.
+fn upload_expert_pool(
+    gpu: &Gpu,
+    src: &WeightSource<'_>,
+    layer_prefix: &str, // e.g. "model.language_model.layers.0" or "mtp.layers.0"
+    layer_idx: usize,
+    is_mtp: bool,
+    num_experts: usize,
+    resident_ids: &[usize],
+) -> Result<LayerExpertPool> {
+    if resident_ids.is_empty() {
+        let empty_slots = vec![ExpertSlot::default(); num_experts];
+        let slots_dev = gpu.upload(&empty_slots)?;
+        let arena = gpu.alloc(64)?;
+        return Ok(LayerExpertPool {
+            slots_dev,
+            arena,
+            n_resident: 0,
+            has_trellis: false,
+            has_q8: false,
+            has_other_non_trellis: false,
+        });
+    }
+
+    // Pass 1: stage packed bytes into one host vector and record relative offsets inside the arena.
+    struct RelSlot {
+        e: usize,
+        gu_off: usize,
+        gu_aux1_off: usize,
+        gu_aux2_off: usize,
+        dn_off: usize,
+        dn_aux1_off: usize,
+        dn_aux2_off: usize,
+        gu_fmt: i32,
+        dn_fmt: i32,
+        gu_k2: i32,
+        dn_k2: i32,
+        cb: i32,
+    }
+
+    let mut host_arena: Vec<u8> = Vec::new();
+    let mut rel_slots: Vec<RelSlot> = Vec::with_capacity(resident_ids.len());
+    let mut has_trellis = false;
+    let mut has_q8 = false;
+    let mut has_other_non_trellis = false;
+
+    let append_bytes = |arena: &mut Vec<u8>, data: &[u8]| -> usize {
+        let off = align64(arena.len());
+        arena.resize(off, 0);
+        arena.extend_from_slice(data);
+        off
+    };
+
+    let append_proj = |arena: &mut Vec<u8>,
+                       dtype: DType,
+                       rows: usize,
+                       cols: usize,
+                       data: &[u8],
+                       trellis: Option<&TrellisMeta>,
+                       int4: Option<&q4x_core::format::Int4Meta>|
+     -> Result<(usize, usize, usize, i32, i32, i32)> {
+        match dtype {
+            DType::Q8_0 => {
+                let qs_len = rows * cols;
+                let d_len = rows * (cols / 32) * 2;
+                let off_qs = align64(arena.len());
+                arena.resize(off_qs + qs_len, 0);
+                let off_d = align64(arena.len());
+                arena.resize(off_d + d_len, 0);
+                let (left, right) = arena.split_at_mut(off_d);
+                repack_q8_cpu(
+                    data,
+                    rows,
+                    cols,
+                    &mut left[off_qs..off_qs + qs_len],
+                    &mut right[..d_len],
+                );
+                Ok((off_qs, off_d, 0, 0, 0, 0))
+            }
+            DType::Q8_0Gpu => {
+                let qs_len = rows * cols;
+                let off_qs = append_bytes(arena, &data[..qs_len]);
+                let off_d = append_bytes(arena, &data[qs_len..]);
+                Ok((off_qs, off_d, 0, 0, 0, 0))
+            }
+            DType::Trellis => {
+                let tm = trellis.context("expert missing TrellisMeta")?;
+                let k2 = tm.k2 as usize;
+                let packed_len = (cols / 16) * (rows / 16) * 16 * k2;
+                let suh_len = cols * 2;
+                let svh_len = rows * 2;
+                let off_p = append_bytes(arena, &data[..packed_len]);
+                let off_suh = append_bytes(arena, &data[packed_len..packed_len + suh_len]);
+                let off_svh = append_bytes(
+                    arena,
+                    &data[packed_len + suh_len..packed_len + suh_len + svh_len],
+                );
+                Ok((off_p, off_suh, off_svh, 1, k2 as i32, codebook_id(tm.codebook)))
+            }
+            DType::Int4G128 => {
+                let im = int4.context("expert missing Int4Meta")?;
+                let qw_len = rows * (cols / 2);
+                let sc_len = rows * (cols / im.group_size) * 2;
+                let off_qw = append_bytes(arena, &data[..qw_len]);
+                let off_sc = append_bytes(arena, &data[qw_len..qw_len + sc_len]);
+                let off_zp = if im.symmetric {
+                    0
+                } else {
+                    append_bytes(arena, &data[qw_len + sc_len..qw_len + 2 * sc_len])
+                };
+                Ok((off_qw, off_sc, off_zp, 2, 0, 0))
+            }
+            DType::BF16 => {
+                let off_w = append_bytes(arena, data);
+                Ok((off_w, 0, 0, 3, 0, 0))
+            }
+            other => bail!("unsupported expert dtype {other:?}"),
+        }
+    };
+
+    for &e in resident_ids {
+        let (gu_res, dn_res) = match src {
+            WeightSource::Q4x(f) => {
+                let gu = if is_mtp {
+                    f.resolve_mtp_expert(layer_idx, e, "gate_up_proj")?
+                } else {
+                    f.resolve_expert(layer_idx, e, "gate_up_proj")?
+                };
+                let dn = if is_mtp {
+                    f.resolve_mtp_expert(layer_idx, e, "down_proj")?
+                } else {
+                    f.resolve_expert(layer_idx, e, "down_proj")?
+                };
+                let gu_tm = gu.trellis.as_ref().map(|t| {
+                    let mut c = t.clone();
+                    if let Some(k2) = gu.k2 {
+                        c.k2 = k2;
+                    }
+                    c
+                });
+                let dn_tm = dn.trellis.as_ref().map(|t| {
+                    let mut c = t.clone();
+                    if let Some(k2) = dn.k2 {
+                        c.k2 = k2;
+                    }
+                    c
+                });
+                let r_gu = append_proj(
+                    &mut host_arena,
+                    gu.dtype,
+                    gu.rows,
+                    gu.cols,
+                    gu.data,
+                    gu_tm.as_ref(),
+                    gu.int4.as_ref(),
+                )?;
+                let r_dn = append_proj(
+                    &mut host_arena,
+                    dn.dtype,
+                    dn.rows,
+                    dn.cols,
+                    dn.data,
+                    dn_tm.as_ref(),
+                    dn.int4.as_ref(),
+                )?;
+                (r_gu, r_dn)
+            }
+            WeightSource::Bf16St(st) => {
+                let gu_name = format!("{layer_prefix}.mlp.experts.gate_up_proj");
+                let dn_name = format!("{layer_prefix}.mlp.experts.down_proj");
+                let (gu_meta, gu_all) = st.tensor_bytes(&gu_name)?;
+                let (dn_meta, dn_all) = st.tensor_bytes(&dn_name)?;
+                let gu_rows = gu_meta.shape[1];
+                let gu_cols = gu_meta.shape[2];
+                let dn_rows = dn_meta.shape[1];
+                let dn_cols = dn_meta.shape[2];
+                let gu_eb = gu_rows * gu_cols * 2;
+                let dn_eb = dn_rows * dn_cols * 2;
+                let r_gu = append_proj(
+                    &mut host_arena,
+                    DType::BF16,
+                    gu_rows,
+                    gu_cols,
+                    &gu_all[e * gu_eb..(e + 1) * gu_eb],
+                    None,
+                    None,
+                )?;
+                let r_dn = append_proj(
+                    &mut host_arena,
+                    DType::BF16,
+                    dn_rows,
+                    dn_cols,
+                    &dn_all[e * dn_eb..(e + 1) * dn_eb],
+                    None,
+                    None,
+                )?;
+                (r_gu, r_dn)
+            }
+        };
+
+        if gu_res.3 == 1 || dn_res.3 == 1 {
+            has_trellis = true;
+        }
+        if gu_res.3 == 0 || dn_res.3 == 0 {
+            has_q8 = true;
+        }
+        if (gu_res.3 != 0 && gu_res.3 != 1) || (dn_res.3 != 0 && dn_res.3 != 1) {
+            has_other_non_trellis = true;
+        }
+        rel_slots.push(RelSlot {
+            e,
+            gu_off: gu_res.0,
+            gu_aux1_off: gu_res.1,
+            gu_aux2_off: gu_res.2,
+            dn_off: dn_res.0,
+            dn_aux1_off: dn_res.1,
+            dn_aux2_off: dn_res.2,
+            gu_fmt: gu_res.3,
+            dn_fmt: dn_res.3,
+            gu_k2: gu_res.4,
+            dn_k2: dn_res.4,
+            cb: gu_res.5.max(dn_res.5),
+        });
+    }
+
+    let arena = gpu.upload(&host_arena)?;
+    let base = arena.ptr;
+    let mut slots = vec![ExpertSlot::default(); num_experts];
+    for rs in rel_slots {
+        slots[rs.e] = ExpertSlot {
+            gu_ptr: base + rs.gu_off as u64,
+            gu_aux1: if rs.gu_aux1_off > 0 {
+                base + rs.gu_aux1_off as u64
+            } else {
+                0
+            },
+            gu_aux2: if rs.gu_aux2_off > 0 {
+                base + rs.gu_aux2_off as u64
+            } else {
+                0
+            },
+            dn_ptr: base + rs.dn_off as u64,
+            dn_aux1: if rs.dn_aux1_off > 0 {
+                base + rs.dn_aux1_off as u64
+            } else {
+                0
+            },
+            dn_aux2: if rs.dn_aux2_off > 0 {
+                base + rs.dn_aux2_off as u64
+            } else {
+                0
+            },
+            gu_fmt: rs.gu_fmt,
+            dn_fmt: rs.dn_fmt,
+            gu_k2: rs.gu_k2,
+            dn_k2: rs.dn_k2,
+            cb: rs.cb,
+            _pad: 0,
+        };
+    }
+    let slots_dev = gpu.upload(&slots)?;
+    Ok(LayerExpertPool {
+        slots_dev,
+        arena,
+        n_resident: resident_ids.len(),
+        has_trellis,
+        has_q8,
+        has_other_non_trellis,
+    })
+}
+
+fn load_hc(
+    gpu: &Gpu,
+    repack: Kernel,
+    src: &WeightSource<'_>,
+    pfx: &str,
+    with_inject: bool,
+) -> Result<HcWeights> {
+    Ok(HcWeights {
+        hc_norm: src.upload_bf16(gpu, &format!("{pfx}.hc_norm.weight"))?,
+        down: src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_down.weight"))?,
+        up: src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_up.weight"))?,
+        inject: if with_inject {
+            Some(src.upload_bf16(gpu, &format!("{pfx}.block_inject_weight.weight"))?)
+        } else {
+            None
+        },
+    })
+}
+
+fn load_layer(
+    gpu0: &Gpu,
+    gpu1: Option<&Gpu>,
+    repack0: Kernel,
+    repack1: Option<Kernel>,
+    src: &WeightSource<'_>,
+    cfg: &Qwen4TextConfig,
+    layer_prefix: &str,
+    layer_idx: usize,
+    is_mtp: bool,
+    is_full_attn: bool,
+    has_ple: bool,
+    dense_gpu: usize,
+    g0_experts: &[usize],
+    g1_experts: &[usize],
+) -> Result<LayerWeights> {
+    let dgpu = if dense_gpu == 1 {
+        gpu1.context("dense_gpu=1 requires gpu1")?
+    } else {
+        gpu0
+    };
+    let drepack = if dense_gpu == 1 {
+        repack1.context("dense_gpu=1 requires repack1")?
+    } else {
+        repack0
+    };
+
+    let ple = if has_ple {
+        Some(PleProjWeights {
+            key_proj: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.key_proj.weight"))?,
+            value_proj: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.value_proj.weight"))?,
+            conv1d: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.conv1d.weight"))?,
+            norm_key: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.norm_key.weight"))?,
+            norm_query: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.norm_query.weight"))?,
+            norm_conv: src.upload_bf16(dgpu, &format!("{layer_prefix}.ple.norm_conv.weight"))?,
+        })
+    } else {
+        None
+    };
+
+    let attn_hc = load_hc(dgpu, drepack, src, &format!("{layer_prefix}.attn_hyper_connection"), true)?;
+    let mlp_hc = load_hc(dgpu, drepack, src, &format!("{layer_prefix}.mlp_hyper_connection"), true)?;
+
+    let attn = if is_full_attn {
+        AttnWeights::Qsa(QsaWeights {
+            q_proj: src.upload_mat(dgpu, drepack, &format!("{layer_prefix}.self_attn.q_proj.weight"))?,
+            k_proj: src.upload_mat(dgpu, drepack, &format!("{layer_prefix}.self_attn.k_proj.weight"))?,
+            v_proj: src.upload_mat(dgpu, drepack, &format!("{layer_prefix}.self_attn.v_proj.weight"))?,
+            o_proj: src.upload_mat(dgpu, drepack, &format!("{layer_prefix}.self_attn.o_proj.weight"))?,
+            q_norm: src.upload_bf16(dgpu, &format!("{layer_prefix}.self_attn.q_norm.weight"))?,
+            k_norm: src.upload_bf16(dgpu, &format!("{layer_prefix}.self_attn.k_norm.weight"))?,
+            idx_qk_proj: src.upload_bf16(
+                dgpu,
+                &format!("{layer_prefix}.self_attn.indexer.index_qk_proj.weight"),
+            )?,
+            idx_q_ln: src.upload_bf16(
+                dgpu,
+                &format!("{layer_prefix}.self_attn.indexer.q_layernorm.weight"),
+            )?,
+            idx_k_ln: src.upload_bf16(
+                dgpu,
+                &format!("{layer_prefix}.self_attn.indexer.k_layernorm.weight"),
+            )?,
+        })
+    } else {
+        AttnWeights::Gdn(GdnWeights {
+            in_proj_qkv: src.upload_mat(
+                dgpu,
+                drepack,
+                &format!("{layer_prefix}.linear_attn.in_proj_qkv.weight"),
+            )?,
+            in_proj_z: src.upload_mat(
+                dgpu,
+                drepack,
+                &format!("{layer_prefix}.linear_attn.in_proj_z.weight"),
+            )?,
+            in_proj_a: src.upload_bf16(
+                dgpu,
+                &format!("{layer_prefix}.linear_attn.in_proj_a.weight"),
+            )?,
+            in_proj_b: src.upload_bf16(
+                dgpu,
+                &format!("{layer_prefix}.linear_attn.in_proj_b.weight"),
+            )?,
+            out_proj: src.upload_mat(
+                dgpu,
+                drepack,
+                &format!("{layer_prefix}.linear_attn.out_proj.weight"),
+            )?,
+            conv1d: src.upload_bf16(dgpu, &format!("{layer_prefix}.linear_attn.conv1d.weight"))?,
+            a_log: src.upload_bf16(dgpu, &format!("{layer_prefix}.linear_attn.A_log"))?,
+            dt_bias: src.upload_bf16(dgpu, &format!("{layer_prefix}.linear_attn.dt_bias"))?,
+            norm: src.upload_bf16(dgpu, &format!("{layer_prefix}.linear_attn.norm.weight"))?,
+        })
+    };
+
+    let router_gate = src.upload_bf16(dgpu, &format!("{layer_prefix}.mlp.gate.weight"))?;
+    let shared = SharedExpertWeights {
+        gate_proj: src.upload_mat(
+            dgpu,
+            drepack,
+            &format!("{layer_prefix}.mlp.shared_expert.gate_proj.weight"),
+        )?,
+        up_proj: src.upload_mat(
+            dgpu,
+            drepack,
+            &format!("{layer_prefix}.mlp.shared_expert.up_proj.weight"),
+        )?,
+        down_proj: src.upload_mat(
+            dgpu,
+            drepack,
+            &format!("{layer_prefix}.mlp.shared_expert.down_proj.weight"),
+        )?,
+        gate_scalar: src.upload_bf16(
+            dgpu,
+            &format!("{layer_prefix}.mlp.shared_expert_gate.weight"),
+        )?,
+    };
+
+    let experts_g0 = upload_expert_pool(
+        gpu0,
+        src,
+        layer_prefix,
+        layer_idx,
+        is_mtp,
+        cfg.num_experts,
+        g0_experts,
+    )?;
+    let experts_g1 = if let Some(g1) = gpu1 {
+        if !g1_experts.is_empty() {
+            Some(upload_expert_pool(
+                g1,
+                src,
+                layer_prefix,
+                layer_idx,
+                is_mtp,
+                cfg.num_experts,
+                g1_experts,
+            )?)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    Ok(LayerWeights {
+        dense_gpu,
+        ple,
+        attn_hc,
+        attn,
+        mlp_hc,
+        router_gate,
+        shared,
+        experts_g0,
+        experts_g1,
+    })
+}
+
+pub struct LoadOptions {
+    pub model_path: PathBuf,
+    pub source_dir: Option<PathBuf>,
+    pub dflash2_path: Option<PathBuf>,
+    pub dflash2_config_dir: Option<PathBuf>,
+    pub draft_vocab_path: Option<PathBuf>,
+    pub expert_rank_path: Option<PathBuf>,
+    pub topology: Topology,
+    pub load_mtp: bool,
+    pub gpu0_expert_frac: Option<f32>,
+}
+
+impl ModelWeights {
+    pub fn load(gpu0: &Gpu, gpu1: Option<&Gpu>, opts: &LoadOptions) -> Result<Self> {
+        let is_q4x = opts.model_path.is_file()
+            && opts
+                .model_path
+                .extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("q4x"))
+                .unwrap_or(false);
+
+        let q4x_holder = if is_q4x {
+            Some(Q4xFile::open(&opts.model_path)?)
+        } else {
+            None
+        };
+
+        // Resolve HF source directory for config.json + external BF16 PLE/embed_tokens
+        let source_dir = if let Some(d) = &opts.source_dir {
+            d.clone()
+        } else if let Some(q) = &q4x_holder {
+            q.header
+                .external_assets
+                .as_ref()
+                .and_then(|e| e.source_dir.as_ref())
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B"))
+        } else {
+            opts.model_path.clone()
+        };
+
+        let cfg = Qwen4Config::from_dir(&source_dir)?;
+        let tc = &cfg.text_config;
+
+        // Open full safetensors only if loading raw BF16 directory (otherwise Q4X + external PLE/embed)
+        let bf16_st_holder = if !is_q4x {
+            Some(SafeTensors::open_dir(&opts.model_path)?)
+        } else {
+            None
+        };
+
+        let src = if let Some(q) = &q4x_holder {
+            WeightSource::Q4x(q)
+        } else {
+            WeightSource::Bf16St(bf16_st_holder.as_ref().unwrap())
+        };
+
+        let repack0 = gpu0.kernel("repack_q8_0_to_planar")?;
+        let repack1 = match gpu1 {
+            Some(g1) => Some(g1.kernel("repack_q8_0_to_planar")?),
+            None => None,
+        };
+
+        // Determine expert split fraction dynamically based on total expert size & GPU1 VRAM!
+        let rank = match &opts.expert_rank_path {
+            Some(p) if p.exists() => Some(ExpertRank::from_file(p)?),
+            _ => None,
+        };
+
+        let est_total_expert_bytes: usize = if let Some(q) = &q4x_holder {
+            q.header
+                .tensors
+                .iter()
+                .filter(|(k, _)| k.contains(".mlp.experts.") && !k.starts_with("mtp."))
+                .map(|(_, m)| m.nbytes as usize)
+                .sum()
+        } else {
+            64_425_000_000
+        };
+
+        let env_frac = std::env::var("Q4X_GPU0_EXPERT_FRAC")
+            .ok()
+            .and_then(|s| s.parse::<f32>().ok());
+        let gpu0_frac = opts.gpu0_expert_frac.or(env_frac).unwrap_or_else(|| {
+            if gpu1.is_none() || opts.topology == Topology::SingleGpu {
+                1.0
+            } else if est_total_expert_bytes > 28_000_000_000 {
+                // Profile A Q8_0 (~34.2 GB experts): 45/55 split balances GPU0 (routed+shared) & GPU1 while keeping ~6 GB free on both!
+                0.45
+            } else {
+                // Profile C Trellis (~20-24 GB experts): near-50/50 split (~48% GPU0 / 52% GPU1)
+                0.48
+            }
+        });
+
+        let pp_split_layer = if opts.topology == Topology::Pp2 && gpu1.is_some() {
+            // Balance 20 layers on GPU0, 20 layers on GPU1 (~17.5 GB each) so cuBLAS workspace fits cleanly!
+            20
+        } else {
+            tc.num_hidden_layers
+        };
+
+        let (free0_before, _) = gpu0.mem_info()?;
+        let free1_before = match gpu1 {
+            Some(g1) => g1.mem_info()?.0,
+            None => 0,
+        };
+
+        let mut layers = Vec::with_capacity(tc.num_hidden_layers);
+        for l in 0..tc.num_hidden_layers {
+            let is_full_attn = tc.layer_types.get(l).copied() == Some(LayerType::FullAttention)
+                || (tc.layer_types.is_empty() && (l + 1) % tc.full_attention_interval == 0);
+            let has_ple = tc.ple_layer_ids.contains(&(l + 1)); // 1-based -> 0-based!
+
+            let (dense_gpu, g0_exps, g1_exps) = match opts.topology {
+                Topology::SingleGpu => (0, (0..tc.num_experts).collect::<Vec<_>>(), vec![]),
+                Topology::Pp2 if gpu1.is_some() => {
+                    if l < pp_split_layer {
+                        (0, (0..tc.num_experts).collect::<Vec<_>>(), vec![])
+                    } else {
+                        (1, vec![], (0..tc.num_experts).collect::<Vec<_>>())
+                    }
+                }
+                _ => {
+                    if gpu1.is_none() {
+                        (0, (0..tc.num_experts).collect::<Vec<_>>(), vec![])
+                    } else if let Some(rk) = &rank {
+                        let (a, b) = rk.balanced_split(l, tc.num_experts, gpu0_frac);
+                        (0, a, b)
+                    } else {
+                        let n0 = ((tc.num_experts as f32) * gpu0_frac).round() as usize;
+                        (
+                            0,
+                            (0..n0).collect::<Vec<_>>(),
+                            (n0..tc.num_experts).collect::<Vec<_>>(),
+                        )
+                    }
+                }
+            };
+
+            let pfx = format!("model.language_model.layers.{l}");
+            layers.push(load_layer(
+                gpu0,
+                gpu1,
+                repack0,
+                repack1,
+                &src,
+                tc,
+                &pfx,
+                l,
+                false,
+                is_full_attn,
+                has_ple,
+                dense_gpu,
+                &g0_exps,
+                &g1_exps,
+            )?);
+        }
+
+        let final_hc = load_hc(
+            gpu0,
+            repack0,
+            &src,
+            "model.language_model.hyper_connection_mixer",
+            false,
+        )?;
+        let lm_head = src.upload_mat(gpu0, repack0, "lm_head.weight")?;
+
+        // Optional calibrated 40K draft vocabulary
+        let (draft_vocab_ids, draft_vocab_dev) = match &opts.draft_vocab_path {
+            Some(p) if p.exists() => {
+                let ids = DraftVocabFile::from_file(p)?;
+                let ids_i32: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+                let dev = gpu0.upload(&ids_i32)?;
+                (Some(ids), Some(dev))
+            }
+            _ => (None, None),
+        };
+
+        // Optional native Qwen4 MTP layer
+        let mtp = if opts.load_mtp && src.contains("mtp.fc_embedding.weight") {
+            let (g0_exps, g1_exps): (Vec<usize>, Vec<usize>) =
+                if gpu1.is_some() && opts.topology == Topology::ExpertSplit {
+                    let n0 = ((tc.num_experts as f32) * gpu0_frac).round() as usize;
+                    ((0..n0).collect(), (n0..tc.num_experts).collect())
+                } else {
+                    ((0..tc.num_experts).collect(), vec![])
+                };
+            let mtp_layer = load_layer(
+                gpu0,
+                gpu1,
+                repack0,
+                repack1,
+                &src,
+                tc,
+                "mtp.layers.0",
+                0,
+                true,
+                true,
+                false,
+                0,
+                &g0_exps,
+                &g1_exps,
+            )?;
+            Some(MtpWeights {
+                pre_fc_norm_emb: src.upload_bf16(gpu0, "mtp.pre_fc_norm_embedding.weight")?,
+                pre_fc_norm_hid: src.upload_bf16(gpu0, "mtp.pre_fc_norm_hidden.weight")?,
+                fc_embedding: src.upload_bf16(gpu0, "mtp.fc_embedding.weight")?,
+                fc_hidden: src.upload_bf16(gpu0, "mtp.fc_hidden.weight")?,
+                layer: mtp_layer,
+                final_hc: load_hc(gpu0, repack0, &src, "mtp.hyper_connection_mixer", false)?,
+            })
+        } else {
+            None
+        };
+
+        // Optional RadixArk DFlash2 drafter (0.55 GB Q8_0 or 0.79 GB BF16 on GPU0)
+        let dflash2 = match &opts.dflash2_path {
+            Some(p) if p.exists() => Some(load_dflash2(
+                gpu0,
+                repack0,
+                p,
+                opts.dflash2_config_dir.as_deref(),
+            )?),
+            _ => None,
+        };
+
+        let host = Arc::new(HostEmbedPle::open(&source_dir, tc, q4x_holder.as_ref())?);
+        let ple_prefetch = PlePrefetcher::spawn(Arc::clone(&host));
+
+        let (free0_after, _) = gpu0.mem_info()?;
+        let free1_after = match gpu1 {
+            Some(g1) => g1.mem_info()?.0,
+            None => 0,
+        };
+
+        Ok(Self {
+            cfg,
+            topology: opts.topology,
+            pp_split_layer,
+            layers,
+            final_hc,
+            lm_head,
+            draft_vocab_ids,
+            draft_vocab_dev,
+            mtp,
+            dflash2,
+            host,
+            ple_prefetch,
+            gpu0_weight_bytes: free0_before.saturating_sub(free0_after),
+            gpu1_weight_bytes: free1_before.saturating_sub(free1_after),
+        })
+    }
+}
+
+fn load_dflash2(
+    gpu0: &Gpu,
+    repack0: Kernel,
+    path: &Path,
+    cfg_dir: Option<&Path>,
+) -> Result<DFlash2Weights> {
+    let is_q4x = path.is_file()
+        && path
+            .extension()
+            .and_then(|s| s.to_str())
+            .map(|s| s.eq_ignore_ascii_case("q4x"))
+            .unwrap_or(false);
+
+    let q4x_holder = if is_q4x {
+        Some(Q4xFile::open(path)?)
+    } else {
+        None
+    };
+    let st_holder = if !is_q4x {
+        if path.is_dir() {
+            Some(SafeTensors::open_dir(path)?)
+        } else {
+            Some(SafeTensors::open_file(path)?)
+        }
+    } else {
+        None
+    };
+    let src = if let Some(q) = &q4x_holder {
+        WeightSource::Q4x(q)
+    } else {
+        WeightSource::Bf16St(st_holder.as_ref().unwrap())
+    };
+
+    let cfg_path = if let Some(d) = cfg_dir {
+        d.join("config.json")
+    } else if path.is_dir() {
+        path.join("config.json")
+    } else {
+        PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2/config.json")
+    };
+    let cfg = DFlash2Config::from_file(&cfg_path)?;
+
+    let fc = src.upload_mat(gpu0, repack0, "fc.weight")?;
+    let hidden_norm = src.upload_bf16(gpu0, "hidden_norm.weight")?;
+    let norm = src.upload_bf16(gpu0, "norm.weight")?;
+
+    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("layers.{l}");
+        layers.push(DFlash2LayerWeights {
+            input_ln: src.upload_bf16(gpu0, &format!("{p}.input_layernorm.weight"))?,
+            post_attn_ln: src.upload_bf16(gpu0, &format!("{p}.post_attention_layernorm.weight"))?,
+            attn_conv_base: src.upload_bf16(gpu0, &format!("{p}.attention_conv.base_kernel"))?,
+            attn_conv_proj: src.upload_bf16(
+                gpu0,
+                &format!("{p}.attention_conv.kernel_projection.weight"),
+            )?,
+            mlp_conv_base: src.upload_bf16(gpu0, &format!("{p}.mlp_conv.base_kernel"))?,
+            mlp_conv_proj: src.upload_bf16(
+                gpu0,
+                &format!("{p}.mlp_conv.kernel_projection.weight"),
+            )?,
+            q_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.q_proj.weight"))?,
+            k_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.k_proj.weight"))?,
+            v_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.v_proj.weight"))?,
+            o_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.o_proj.weight"))?,
+            q_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.q_norm.weight"))?,
+            k_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.k_norm.weight"))?,
+            gate_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.gate_proj.weight"))?,
+            up_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.up_proj.weight"))?,
+            down_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.down_proj.weight"))?,
+        });
+    }
+
+    Ok(DFlash2Weights {
+        cfg,
+        fc,
+        hidden_norm,
+        layers,
+        norm,
+    })
+}

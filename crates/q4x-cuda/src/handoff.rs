@@ -1,0 +1,239 @@
+//! Lock-free asymmetric Dual-GPU exchange (`GPU0 PCIe 4.0 x16` <-> `GPU1 PCIe 3.0 x4 PCH`).
+//!
+//! Uses `CU_MEMHOSTALLOC_PORTABLE | DEVICEMAP | WRITECOMBINED` mapped host memory with
+//! zero-copy kernel stores/loads and `cuStreamWaitValue32_v2` / `cuStreamWriteValue32_v2`.
+//! Measured on `.102`: 24.2 us/hop at 4 KB (`M=1`) and 37.5 us/hop at 32 KB (`M=8`).
+//!
+//! Supports:
+//! - `Topology::ExpertSplit` (default): GPU0 holds dense backbone + KV/GDN + drafter + ~48%
+//!   balanced routed experts; GPU1 holds the complementary ~52% routed experts permanently pinned
+//!   in VRAM (zero weight streaming, zero CPU expert worker).
+//! - `Topology::Pp2`: Pipeline-parallel split (GPU0 runs layers `0..split`, GPU1 runs `split..40`)
+//!   for empirical A/B comparison on raw `M=1` decode.
+//! - `Topology::SingleGpu`: GPU0 only (unit tests / BF16 parity / single-card debugging).
+
+use serde::{Deserialize, Serialize};
+
+#[cfg(feature = "cuda")]
+use crate::gpu::{Gpu, HostBuf};
+#[cfg(feature = "cuda")]
+use anyhow::Result;
+
+/// Maximum tokens per batched decode / speculative verify exchange (`M = 1..=16`).
+pub const MAX_EXCHANGE_TOKENS: usize = 16;
+/// Maximum tokens per prefill chunk for PP2 inter-GPU stream handoff (`C = 64`).
+pub const MAX_PP_TOKENS: usize = 64;
+/// Qwen4-35B-A3B top-k routed experts per token.
+pub const MAX_TOPK: usize = 8;
+/// Qwen4-35B-A3B hidden dimension.
+pub const HIDDEN_DIM: usize = 2048;
+/// Qwen4-35B-A3B hyper-connection stream width (`hc_count * hidden_size`).
+pub const HC_DIM: usize = 4 * HIDDEN_DIM;
+
+// Cache-line-separated offsets inside the mapped WC exchange buffer.
+pub const OFF_FLAG_ROUTE: usize = 0; // u32: GPU0 -> GPU1 (expert-split)
+pub const OFF_FLAG_GPU1: usize = 64; // u32: GPU1 -> GPU0 (expert-split)
+pub const OFF_FLAG_PP_FWD: usize = 128; // u32: GPU0 -> GPU1 (pp2 forward)
+pub const OFF_FLAG_PP_BACK: usize = 192; // u32: GPU1 -> GPU0 (pp2 return)
+pub const OFF_NTOK: usize = 256; // i32: active token count M
+pub const OFF_SEL: usize = 512; // [MAX_EXCHANGE_TOKENS][MAX_TOPK] i32 (512 B)
+pub const OFF_WTS: usize = 1024; // [MAX_EXCHANGE_TOKENS][MAX_TOPK] f32 (512 B)
+pub const OFF_X_BF16: usize = 2048; // [MAX_EXCHANGE_TOKENS][HIDDEN_DIM] u16 bf16 (64 KB)
+pub const OFF_Y_GPU1: usize = 2048 + MAX_EXCHANGE_TOKENS * HIDDEN_DIM * 2; // [16][2048] f32 (128 KB)
+pub const OFF_PP_STREAMS: usize = OFF_Y_GPU1 + MAX_EXCHANGE_TOKENS * HIDDEN_DIM * 4; // [64][8192] f32 (2 MB)
+/// DFlash2 target-layer taps forwarded GPU1 -> GPU0 in PP2 mode (`[64][5][2048]` f32 = 2.5 MB).
+pub const OFF_PP_DF2_TAPS: usize = OFF_PP_STREAMS + MAX_PP_TOKENS * HC_DIM * 4;
+/// Static per-layer flags for CUDA Graph capture (40 g_route + 40 g_gpu1 + g_pp_fwd + g_pp_back = 82 u32s).
+pub const MAX_GRAPH_LAYERS: usize = 40;
+pub const NUM_GRAPH_FLAGS: usize = 2 * MAX_GRAPH_LAYERS + 4;
+pub const OFF_G_FLAGS: usize = OFF_PP_DF2_TAPS + MAX_PP_TOKENS * 5 * HIDDEN_DIM * 4;
+pub const EXCHANGE_TOTAL_BYTES: usize = OFF_G_FLAGS + NUM_GRAPH_FLAGS * 4 + 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Topology {
+    /// Asymmetric Expert-Split: GPU0 = dense + KV/GDN + drafter + ~48% experts, GPU1 = ~52% experts.
+    ExpertSplit,
+    /// Pipeline Parallel 2-way: GPU0 = layers 0..split, GPU1 = layers split..40.
+    Pp2,
+    /// Single GPU0 only (all layers & experts on GPU0).
+    SingleGpu,
+}
+
+impl Default for Topology {
+    fn default() -> Self {
+        Self::ExpertSplit
+    }
+}
+
+impl Topology {
+    pub fn from_str_opt(s: &str) -> Option<Self> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "expert-split" | "expertsplit" | "expert_split" | "es" => Some(Self::ExpertSplit),
+            "pp2" | "pp" | "pipeline" => Some(Self::Pp2),
+            "single" | "single-gpu" | "single_gpu" | "gpu0" => Some(Self::SingleGpu),
+            _ => None,
+        }
+    }
+
+    pub fn from_env_or(default: Self) -> Self {
+        std::env::var("Q4X_TOPOLOGY")
+            .ok()
+            .and_then(|s| Self::from_str_opt(&s))
+            .unwrap_or(default)
+    }
+}
+
+#[cfg(feature = "cuda")]
+pub struct ExchangeBuf {
+    pub buf: HostBuf,
+    /// Monotonic sequence number for `ROUTE` / `GPU1` expert-split handoffs.
+    pub seq_moe: u32,
+    /// Monotonic sequence number for `PP_FWD` / `PP_BACK` pipeline handoffs.
+    pub seq_pp: u32,
+}
+
+#[cfg(feature = "cuda")]
+impl ExchangeBuf {
+    pub fn new() -> Result<Self> {
+        let buf = HostBuf::new(EXCHANGE_TOTAL_BYTES, true)?;
+        Ok(Self {
+            buf,
+            seq_moe: 0,
+            seq_pp: 0,
+        })
+    }
+
+    #[inline]
+    pub fn dev_ptr(&self, offset: usize) -> u64 {
+        self.buf.dev_ptr + offset as u64
+    }
+
+    #[inline]
+    pub fn flag_route_dev(&self) -> u64 {
+        self.dev_ptr(OFF_FLAG_ROUTE)
+    }
+    #[inline]
+    pub fn flag_gpu1_dev(&self) -> u64 {
+        self.dev_ptr(OFF_FLAG_GPU1)
+    }
+    #[inline]
+    pub fn flag_pp_fwd_dev(&self) -> u64 {
+        self.dev_ptr(OFF_FLAG_PP_FWD)
+    }
+    #[inline]
+    pub fn flag_pp_back_dev(&self) -> u64 {
+        self.dev_ptr(OFF_FLAG_PP_BACK)
+    }
+    #[inline]
+    pub fn ntok_dev(&self) -> u64 {
+        self.dev_ptr(OFF_NTOK)
+    }
+    #[inline]
+    pub fn sel_dev(&self) -> u64 {
+        self.dev_ptr(OFF_SEL)
+    }
+    #[inline]
+    pub fn wts_dev(&self) -> u64 {
+        self.dev_ptr(OFF_WTS)
+    }
+    #[inline]
+    pub fn x_bf16_dev(&self) -> u64 {
+        self.dev_ptr(OFF_X_BF16)
+    }
+    #[inline]
+    pub fn y_gpu1_dev(&self) -> u64 {
+        self.dev_ptr(OFF_Y_GPU1)
+    }
+    #[inline]
+    pub fn pp_streams_dev(&self) -> u64 {
+        self.dev_ptr(OFF_PP_STREAMS)
+    }
+    #[inline]
+    pub fn pp_df2_taps_dev(&self) -> u64 {
+        self.dev_ptr(OFF_PP_DF2_TAPS)
+    }
+    #[inline]
+    pub fn g_flags_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS)
+    }
+    #[inline]
+    pub fn g_route_dev(&self, l: usize) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + l * 4)
+    }
+    #[inline]
+    pub fn g_gpu1_dev(&self, l: usize) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (MAX_GRAPH_LAYERS + l) * 4)
+    }
+    #[inline]
+    pub fn g_pp_fwd_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS) * 4)
+    }
+    #[inline]
+    pub fn g_pp_back_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS + 1) * 4)
+    }
+    pub fn zero_graph_flags(&self) {
+        unsafe {
+            let p = self.buf.host_ptr().add(OFF_G_FLAGS) as *mut u32;
+            for i in 0..NUM_GRAPH_FLAGS {
+                std::ptr::write_volatile(p.add(i), 0);
+            }
+        }
+    }
+
+    /// Advance and return the next MoE handoff sequence number.
+    /// Safely wraps around if approaching `u32::MAX / 2` by synchronizing both GPUs and zeroing flags.
+    pub fn next_moe_seq(&mut self, gpu0: &Gpu, gpu1: &Gpu) -> Result<u32> {
+        if self.seq_moe >= (u32::MAX / 2) {
+            gpu0.sync()?;
+            gpu1.sync()?;
+            unsafe {
+                std::ptr::write_volatile(self.buf.host_ptr().add(OFF_FLAG_ROUTE) as *mut u32, 0);
+                std::ptr::write_volatile(self.buf.host_ptr().add(OFF_FLAG_GPU1) as *mut u32, 0);
+            }
+            self.seq_moe = 0;
+        }
+        self.seq_moe += 1;
+        Ok(self.seq_moe)
+    }
+
+    /// Advance and return the next PP2 handoff sequence number.
+    pub fn next_pp_seq(&mut self, gpu0: &Gpu, gpu1: &Gpu) -> Result<u32> {
+        if self.seq_pp >= (u32::MAX / 2) {
+            gpu0.sync()?;
+            gpu1.sync()?;
+            unsafe {
+                std::ptr::write_volatile(self.buf.host_ptr().add(OFF_FLAG_PP_FWD) as *mut u32, 0);
+                std::ptr::write_volatile(self.buf.host_ptr().add(OFF_FLAG_PP_BACK) as *mut u32, 0);
+            }
+            self.seq_pp = 0;
+        }
+        self.seq_pp += 1;
+        Ok(self.seq_pp)
+    }
+
+    /// Enqueue GPU0 signal `ROUTE = seq`.
+    #[inline]
+    pub fn gpu0_signal_route(&self, gpu0: &Gpu, seq: u32) -> Result<()> {
+        gpu0.write_value(self.flag_route_dev(), seq)
+    }
+
+    /// Enqueue GPU1 wait on `ROUTE >= seq`.
+    #[inline]
+    pub fn gpu1_wait_route(&self, gpu1: &Gpu, seq: u32) -> Result<()> {
+        gpu1.wait_value(self.flag_route_dev(), seq)
+    }
+
+    /// Enqueue GPU1 signal `GPU1 = seq`.
+    #[inline]
+    pub fn gpu1_signal_done(&self, gpu1: &Gpu, seq: u32) -> Result<()> {
+        gpu1.write_value(self.flag_gpu1_dev(), seq)
+    }
+
+    /// Enqueue GPU0 wait on `GPU1 >= seq`.
+    #[inline]
+    pub fn gpu0_wait_gpu1(&self, gpu0: &Gpu, seq: u32) -> Result<()> {
+        gpu0.wait_value(self.flag_gpu1_dev(), seq)
+    }
+}

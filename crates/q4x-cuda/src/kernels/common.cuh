@@ -1,0 +1,135 @@
+// Shared device helpers and constants for Qwen4-35B-A3B SM86 CUDA kernels.
+#pragma once
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <stdint.h>
+#include <math.h>
+
+constexpr int Q4X_MAXT = 16;   // Max batched decode / verify tokens per step
+constexpr int Q4X_D = 2048;    // Hidden size
+constexpr int Q4X_HC = 4;      // Hyper-connection stream count
+constexpr int Q4X_HCD = 8192;  // 4 * 2048
+constexpr int Q4X_LR = 256;    // HC low-rank dimension
+
+__device__ __forceinline__ float warp_sum(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v += __shfl_xor_sync(0xffffffffu, v, off);
+    }
+    return v;
+}
+
+__device__ __forceinline__ float warp_max(float v) {
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        v = fmaxf(v, __shfl_xor_sync(0xffffffffu, v, off));
+    }
+    return v;
+}
+
+__device__ __forceinline__ float block_sum(float v, float* sh) {
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int nwarps = (blockDim.x + 31) >> 5;
+    v = warp_sum(v);
+    if (lane == 0) sh[warp] = v;
+    __syncthreads();
+    v = (threadIdx.x < nwarps) ? sh[threadIdx.x] : 0.0f;
+    if (warp == 0) v = warp_sum(v);
+    if (threadIdx.x == 0) sh[0] = v;
+    __syncthreads();
+    const float out = sh[0];
+    __syncthreads();
+    return out;
+}
+
+__device__ __forceinline__ float bf16_to_f32(uint16_t bits) {
+    return __bfloat162float(__ushort_as_bfloat16(bits));
+}
+
+__device__ __forceinline__ uint16_t f32_to_bf16(float x) {
+    return __bfloat16_as_ushort(__float2bfloat16_rn(x));
+}
+
+__device__ __forceinline__ float f16_to_f32(uint16_t bits) {
+    return __half2float(__ushort_as_half(bits));
+}
+
+__device__ __forceinline__ uint16_t f32_to_f16(float x) {
+    return __half_as_ushort(__float2half_rn(x));
+}
+
+__device__ __forceinline__ float sigmoidf(float x) {
+    return 1.0f / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float siluf(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float softplusf(float x) {
+    return x > 20.0f ? x : log1pf(expf(x));
+}
+
+// Convert f32 [n] -> bf16 [n]
+extern "C" __global__ void f32_to_bf16_vec(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = f32_to_bf16(src[i]);
+}
+
+// Convert f32 [n] -> f16 [n]
+extern "C" __global__ void f32_to_f16_vec(const float* __restrict__ src, __half* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = __float2half_rn(src[i]);
+}
+
+// Convert bf16 [n] -> f32 [n]
+extern "C" __global__ void bf16_to_f32_vec(const uint16_t* __restrict__ src, float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = bf16_to_f32(src[i]);
+}
+
+// Generic row-wise RMSNorm: out[t, d] = x[t, d] * rsqrt(mean(x^2) + eps) * (bias + w[d])
+// grid (T), block 256
+extern "C" __global__ void rmsnorm_f32_bf16w(
+    const float* __restrict__ x,
+    const uint16_t* __restrict__ w,
+    float* __restrict__ out,
+    int dim,
+    float eps,
+    float weight_bias
+) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    const float* xt = x + (size_t)t * dim;
+    float* ot = out + (size_t)t * dim;
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        float v = xt[i];
+        ss += v * v;
+    }
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss / (float)dim + eps);
+    for (int i = threadIdx.x; i < dim; i += blockDim.x) {
+        ot[i] = xt[i] * inv * (weight_bias + bf16_to_f32(w[i]));
+    }
+}
+
+// Elementwise add: dst[i] += src[i]
+extern "C" __global__ void add_inplace_f32(float* __restrict__ dst, const float* __restrict__ src, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] += src[i];
+}
+
+// Copy [n] f32 across device or mapped buffers
+extern "C" __global__ void copy_f32(const float* __restrict__ src, float* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = src[i];
+}
+
+// Zero [n] u32 flags (used inside CUDA Graph to reset static dual-GPU flags after Layer 39)
+extern "C" __global__ void zero_u32_buf(unsigned int* __restrict__ dst, int n) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) dst[i] = 0u;
+}

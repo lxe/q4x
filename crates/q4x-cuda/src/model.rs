@@ -1,0 +1,4413 @@
+//! Core Qwen4-35B-A3B Inference Engine (`Q4xEngine`) on Dual Asymmetric RTX 3090s.
+//!
+//! Features:
+//! - Lock-free Asymmetric Expert-Split (`Topology::ExpertSplit`, default) & `--topology pp2` A/B mode
+//! - Exact Qwen4-35B-A3B forward graph: 4-branch HC, Layer-1 host-RAM PLE + dilated conv1d,
+//!   30 GDN layers with FP16 recurrent state, 10 QSA layers with 4-head MQA Indexer & split-KV,
+//!   256-expert top-8 MoE (Q8_0, EXL3 Trellis 4-6 bpw, INT4_G128, BF16) + shared expert
+//! - Speculative decoding: RadixArk DFlash2 (with 40K draft vocab) + HyperQwen Prompt-Lookup +
+//!   Native Qwen4 MTP + exact lossless rejection sampling + O(1) GDN/PLE/KV rollback
+//! - Hybrid prefix-cache snapshot/restore, streaming `eval_logits_cb`, and `forward_debug_layers`
+//!   for bit-accurate parity checking against `golden_layers.safetensors`.
+
+use crate::gpu::{Arg, Buf, Gpu, GraphExec, HostBuf, Kernel};
+use crate::handoff::{
+    ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_EXCHANGE_TOKENS, MAX_TOPK, NUM_GRAPH_FLAGS,
+};
+use crate::spec::{lossless_verify, prompt_lookup_draft, SamplerParams, SpecMode, SpecStepOut};
+use crate::state::{
+    EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
+    QSA_NKV, QSA_POOL,
+};
+use crate::weights::{
+    AttnWeights, GdnWeights, HcWeights, LayerExpertPool, LayerWeights, LoadOptions, ModelWeights,
+    QsaWeights, WeightMat,
+};
+use anyhow::{bail, Result};
+use half::bf16;
+use serde::{Deserialize, Serialize};
+use std::path::PathBuf;
+use std::time::Instant;
+
+/// Max tokens per prefill chunk (fits comfortably in ~80 MB scratch and saturates SM86 tensor cores).
+pub const PREFILL_CHUNK: usize = 64;
+/// QSA split-KV split count (saturates 82 SMs on RTX 3090 even at M=1..8).
+pub const QSA_MAX_SPLITS: usize = 16;
+
+#[derive(Debug, Clone)]
+pub struct ImageInput {
+    pub bytes: Vec<u8>,
+    pub mime_type: String,
+    pub token_offset: Option<usize>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct EngineStats {
+    pub kv_pos: usize,
+    pub max_ctx: usize,
+    pub topology: Topology,
+    pub spec_mode: SpecMode,
+    pub kv_mode: KvMode,
+    pub gpu0_weight_mb: f64,
+    pub gpu1_weight_mb: f64,
+    pub kv_vram_mb: f64,
+    pub total_prefill_tokens: u64,
+    pub total_decode_tokens: u64,
+    pub total_prefill_ms: f64,
+    pub total_decode_ms: f64,
+    pub spec_steps: u64,
+    pub spec_drafted: u64,
+    pub spec_accepted: u64,
+    pub last_gpu0_wait_us: f64,
+    pub last_gpu1_wait_us: f64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Q4xEngineConfig {
+    pub model_path: PathBuf,
+    pub source_dir: Option<PathBuf>,
+    pub dflash2_path: Option<PathBuf>,
+    pub dflash2_config_dir: Option<PathBuf>,
+    pub draft_vocab_path: Option<PathBuf>,
+    pub expert_rank_path: Option<PathBuf>,
+    pub topology: Topology,
+    pub spec_mode: SpecMode,
+    pub kv_mode: KvMode,
+    pub max_ctx: usize,
+    pub load_mtp: bool,
+    pub gpu0_expert_frac: Option<f32>,
+}
+
+impl Default for Q4xEngineConfig {
+    fn default() -> Self {
+        Self {
+            model_path: PathBuf::from("/home/lxe/ai/qwen4/quants/qwen4-q8.q4x"),
+            source_dir: None,
+            dflash2_path: None,
+            dflash2_config_dir: None,
+            draft_vocab_path: None,
+            expert_rank_path: None,
+            topology: Topology::ExpertSplit,
+            spec_mode: SpecMode::None,
+            kv_mode: KvMode::Int8,
+            max_ctx: 65536,
+            load_mtp: false,
+            gpu0_expert_frac: None,
+        }
+    }
+}
+
+/// Intermediate layer outputs matching `~/ai/qwen4/fixtures/golden_layers.safetensors`.
+#[derive(Debug, Clone)]
+pub struct DebugLayerDump {
+    pub embed_out: Vec<f32>,
+    pub layer0_attn_in: Vec<f32>,
+    pub layer0_gdn_out: Vec<f32>,
+    pub layer0_out: Vec<f32>,
+    pub layer1_ple_ids: Vec<u64>,
+    pub layer1_ple_lookup: Vec<f32>,
+    pub layer1_ple_out: Vec<f32>,
+    pub layer1_out: Vec<f32>,
+    pub layer3_qsa_in: Vec<f32>,
+    pub layer3_qsa_out: Vec<f32>,
+    pub layer3_out: Vec<f32>,
+    pub layer39_out: Vec<f32>,
+    pub final_mixed: Vec<f32>,
+    pub logits: Vec<f32>,
+}
+
+struct Kernels {
+    f32_to_bf16_vec: Kernel,
+    f32_to_f16_vec: Kernel,
+    bf16_to_f32_vec: Kernel,
+    rmsnorm_f32_bf16w: Kernel,
+    copy_f32: Kernel,
+    zero_u32_buf: Kernel,
+    hc_expand_streams_bf16: Kernel,
+    hc_grouped_norm: Kernel,
+    hc_down_inject_decode: Kernel,
+    hc_up_mix_decode: Kernel,
+    hc_silu_div_bf16: Kernel,
+    hc_silu_div_f32: Kernel,
+    hc_post_act_inplace: Kernel,
+    hc_apply_up_mix: Kernel,
+    hc_combine: Kernel,
+    mtp_add_emb_to_streams: Kernel,
+    ple_gate_and_norm: Kernel,
+    ple_dilated_conv_residual: Kernel,
+    ple_history_advance: Kernel,
+    gdn_conv1d_silu: Kernel,
+    gdn_l2norm_qk: Kernel,
+    gdn_recurrent_f16: Kernel,
+    gdn_gated_rmsnorm_sigmoid: Kernel,
+    qsa_prep_q: Kernel,
+    qsa_append_kv: Kernel,
+    qsa_indexer_prep_qk: Kernel,
+    qsa_indexer_pool_blocks: Kernel,
+    qsa_indexer_score: Kernel,
+    qsa_indexer_select: Kernel,
+    qsa_attn_splitkv: Kernel,
+    qsa_attn_reduce_gate: Kernel,
+    quantize_f32_to_q8: Kernel,
+    gemv_q8r_dp4a_t1: Kernel,
+    gemv_q8r_dp4a_t8: Kernel,
+    gemv_q8r_dp4a_t16: Kernel,
+    gemv_q8r_subset_dp4a: Kernel,
+    gemv_bf16: Kernel,
+    gemv_int4_g128: Kernel,
+    dequant_q8r_f16: Kernel,
+    dequant_int4_g128_f16: Kernel,
+    had128_f32: Kernel,
+    trellis_dequant_nk_f16: Kernel,
+    trellis_gemv_inner: Kernel,
+    router_topk8_publish: Kernel,
+    moe_unpack_x_bf16: Kernel,
+    moe_unpack_x_bf16_to_q8: Kernel,
+    moe_gu_q8_dp4a: Kernel,
+    moe_gu_q8_dp4a_grouped: Kernel,
+    moe_down_q8_dp4a: Kernel,
+    moe_gu_dense_or_q8: Kernel,
+    moe_down_dense_or_q8: Kernel,
+    moe_group_unique_experts: Kernel,
+    moe_trellis_prep_x: Kernel,
+    moe_trellis_inner_m1: Kernel,
+    moe_trellis_inner_grouped: Kernel,
+    moe_trellis_swiglu_prep_dn: Kernel,
+    moe_trellis_down_reduce: Kernel,
+    swiglu_f32: Kernel,
+    moe_combine_hc: Kernel,
+    sampler_argmax_p1: Kernel,
+    sampler_argmax_p2: Kernel,
+    df2_dyn_conv: Kernel,
+    df2_norm_rope: Kernel,
+    df2_store_v_ring: Kernel,
+    df2_block_attn: Kernel,
+    df2_tap_streams_mean: Kernel,
+}
+
+impl Kernels {
+    fn load(g: &Gpu) -> Result<Self> {
+        Ok(Self {
+            f32_to_bf16_vec: g.kernel("f32_to_bf16_vec")?,
+            f32_to_f16_vec: g.kernel("f32_to_f16_vec")?,
+            bf16_to_f32_vec: g.kernel("bf16_to_f32_vec")?,
+            rmsnorm_f32_bf16w: g.kernel("rmsnorm_f32_bf16w")?,
+            copy_f32: g.kernel("copy_f32")?,
+            zero_u32_buf: g.kernel("zero_u32_buf")?,
+            hc_expand_streams_bf16: g.kernel("hc_expand_streams_bf16")?,
+            hc_grouped_norm: g.kernel("hc_grouped_norm")?,
+            hc_down_inject_decode: g.kernel("hc_down_inject_decode")?,
+            hc_up_mix_decode: g.kernel("hc_up_mix_decode")?,
+            hc_silu_div_bf16: g.kernel("hc_silu_div_bf16")?,
+            hc_silu_div_f32: g.kernel("hc_silu_div_f32")?,
+            hc_post_act_inplace: g.kernel("hc_post_act_inplace")?,
+            hc_apply_up_mix: g.kernel("hc_apply_up_mix")?,
+            hc_combine: g.kernel("hc_combine")?,
+            mtp_add_emb_to_streams: g.kernel("mtp_add_emb_to_streams")?,
+            ple_gate_and_norm: g.kernel("ple_gate_and_norm")?,
+            ple_dilated_conv_residual: g.kernel("ple_dilated_conv_residual")?,
+            ple_history_advance: g.kernel("ple_history_advance")?,
+            gdn_conv1d_silu: g.kernel("gdn_conv1d_silu")?,
+            gdn_l2norm_qk: g.kernel("gdn_l2norm_qk")?,
+            gdn_recurrent_f16: g.kernel("gdn_recurrent_f16")?,
+            gdn_gated_rmsnorm_sigmoid: g.kernel("gdn_gated_rmsnorm_sigmoid")?,
+            qsa_prep_q: g.kernel("qsa_prep_q")?,
+            qsa_append_kv: g.kernel("qsa_append_kv")?,
+            qsa_indexer_prep_qk: g.kernel("qsa_indexer_prep_qk")?,
+            qsa_indexer_pool_blocks: g.kernel("qsa_indexer_pool_blocks")?,
+            qsa_indexer_score: g.kernel("qsa_indexer_score")?,
+            qsa_indexer_select: g.kernel("qsa_indexer_select")?,
+            qsa_attn_splitkv: g.kernel("qsa_attn_splitkv")?,
+            qsa_attn_reduce_gate: g.kernel("qsa_attn_reduce_gate")?,
+            quantize_f32_to_q8: g.kernel("quantize_f32_to_q8")?,
+            gemv_q8r_dp4a_t1: g.kernel("gemv_q8r_dp4a_t1")?,
+            gemv_q8r_dp4a_t8: g.kernel("gemv_q8r_dp4a_t8")?,
+            gemv_q8r_dp4a_t16: g.kernel("gemv_q8r_dp4a_t16")?,
+            gemv_q8r_subset_dp4a: g.kernel("gemv_q8r_subset_dp4a")?,
+            gemv_bf16: g.kernel("gemv_bf16")?,
+            gemv_int4_g128: g.kernel("gemv_int4_g128")?,
+            dequant_q8r_f16: g.kernel("dequant_q8r_f16")?,
+            dequant_int4_g128_f16: g.kernel("dequant_int4_g128_f16")?,
+            had128_f32: g.kernel("had128_f32")?,
+            trellis_dequant_nk_f16: g.kernel("trellis_dequant_nk_f16")?,
+            trellis_gemv_inner: g.kernel("trellis_gemv_inner")?,
+            router_topk8_publish: g.kernel("router_topk8_publish")?,
+            moe_unpack_x_bf16: g.kernel("moe_unpack_x_bf16")?,
+            moe_unpack_x_bf16_to_q8: g.kernel("moe_unpack_x_bf16_to_q8")?,
+            moe_gu_q8_dp4a: g.kernel("moe_gu_q8_dp4a")?,
+            moe_gu_q8_dp4a_grouped: g.kernel("moe_gu_q8_dp4a_grouped")?,
+            moe_down_q8_dp4a: g.kernel("moe_down_q8_dp4a")?,
+            moe_gu_dense_or_q8: g.kernel("moe_gu_dense_or_q8")?,
+            moe_down_dense_or_q8: g.kernel("moe_down_dense_or_q8")?,
+            moe_group_unique_experts: g.kernel("moe_group_unique_experts")?,
+            moe_trellis_prep_x: g.kernel("moe_trellis_prep_x")?,
+            moe_trellis_inner_m1: g.kernel("moe_trellis_inner_m1")?,
+            moe_trellis_inner_grouped: g.kernel("moe_trellis_inner_grouped")?,
+            moe_trellis_swiglu_prep_dn: g.kernel("moe_trellis_swiglu_prep_dn")?,
+            moe_trellis_down_reduce: g.kernel("moe_trellis_down_reduce")?,
+            swiglu_f32: g.kernel("swiglu_f32")?,
+            moe_combine_hc: g.kernel("moe_combine_hc")?,
+            sampler_argmax_p1: g.kernel("sampler_argmax_p1")?,
+            sampler_argmax_p2: g.kernel("sampler_argmax_p2")?,
+            df2_dyn_conv: g.kernel("df2_dyn_conv")?,
+            df2_norm_rope: g.kernel("df2_norm_rope")?,
+            df2_store_v_ring: g.kernel("df2_store_v_ring")?,
+            df2_block_attn: g.kernel("df2_block_attn")?,
+            df2_tap_streams_mean: g.kernel("df2_tap_streams_mean")?,
+        })
+    }
+}
+
+/// Reusable pre-allocated GPU activation & temporary buffers (zero per-step `cuMemAlloc`!).
+struct Scratch {
+    pos_dev: Buf,       // [1] i32 (device pos0 for CUDA Graph replay)
+    embed_bf16: Buf,    // [C, 2048] bf16
+    streams: Buf,       // [C, 8192] f32
+    hc_normed: Buf,     // [C, 8192] f32
+    hc_normed_bf16: Buf,// [C, 8192] bf16 (prefill cuBLAS)
+    hc_lo: Buf,         // [C, 256] f32
+    hc_lo_bf16: Buf,    // [C, 256] bf16 (prefill cuBLAS)
+    hc_up_out: Buf,     // [C, 8192] f32 (prefill)
+    hc_post: Buf,       // [C, 4] f32
+    mixed: Buf,         // [C, 2048] f32
+    act_q8: Buf,        // [C, 10240] i8 (dp4a quantized activations)
+    act_d8: Buf,        // [C, 320] f32 (dp4a block scales)
+    moe_hq: Buf,        // [C, 8, 512] i8
+    moe_hd: Buf,        // [C, 8, 16] f32
+    mixed_f16: Buf,     // [C, 8192] f16 (prefill cuBLAS input / dequant scratch)
+    mixed_bf16: Buf,    // [C, 8192] bf16 (prefill cuBLAS input)
+    w_dequant_f16: Buf, // max dense matrix [8192, 2048] f16 = 32 MB for cuBLAS prefill
+    sub_out: Buf,       // [C, 2048] f32
+    // PLE
+    ple_emb_bf16: Buf,  // [C, 2048] bf16
+    ple_emb_f32: Buf,   // [C, 2048] f32
+    ple_key: Buf,       // [C, 8192] f32
+    ple_val: Buf,       // [C, 2048] f32
+    ple_gated: Buf,     // [C, 8192] f32
+    ple_conv_in: Buf,   // [C, 8192] f32
+    // GDN
+    gdn_qkv: Buf,       // [C, 8192] f32
+    gdn_qkv_conv: Buf,  // [C, 8192] f32
+    gdn_z: Buf,         // [C, 4096] f32
+    gdn_a: Buf,         // [C, 32] f32
+    gdn_b: Buf,         // [C, 32] f32
+    gdn_o: Buf,         // [C, 4096] f32
+    gdn_y: Buf,         // [C, 4096] f32
+    // QSA
+    qsa_q_full: Buf,    // [C, 8192] f32
+    qsa_q: Buf,         // [C, 4096] f32
+    qsa_k: Buf,         // [C, 512] f32
+    qsa_v: Buf,         // [C, 512] f32
+    qsa_idx_qk: Buf,    // [C, 640] f32
+    qsa_idx_q: Buf,     // [C, 512] f32
+    qsa_scores: Buf,    // [C, max_blocks] f32
+    qsa_sel_pos: Buf,   // [C, 2052] i32
+    qsa_n_sel: Buf,     // [C] i32
+    qsa_part_o: Buf,    // [C, 16, QSA_MAX_SPLITS, 256] f32
+    qsa_part_m: Buf,    // [C, 16, QSA_MAX_SPLITS] f32
+    qsa_part_l: Buf,    // [C, 16, QSA_MAX_SPLITS] f32
+    qsa_attn_out: Buf,  // [C, 4096] f32
+    // MoE
+    router_logits: Buf, // [C, 256] f32
+    moe_sel: Buf,       // [C, 8] i32
+    moe_wts: Buf,       // [C, 8] f32
+    moe_h: Buf,         // [C, 8, 512] f32
+    moe_y: Buf,         // [C, 2048] f32
+    // Trellis & Unique-Expert Batching MoE scratch
+    moe_x_had: Buf,      // [C, 8, 2048] f32
+    moe_gu_inner: Buf,   // [C, 8, 1024] f32
+    moe_dn_inner: Buf,   // [C, 8, 2048] f32
+    moe_n_uniq: Buf,     // [1] i32
+    moe_uniq_e: Buf,     // [128] i32
+    moe_uniq_cnt: Buf,   // [128] i32
+    moe_uniq_slots: Buf, // [128 * 16] i32
+    // Shared expert
+    sh_gate: Buf,       // [C, 512] f32
+    sh_up: Buf,         // [C, 512] f32
+    sh_h: Buf,          // [C, 512] f32
+    sh_out: Buf,        // [C, 2048] f32
+    sh_scalar: Buf,     // [C] f32
+    // Logits & sampler (GPU0 only, dummy on GPU1)
+    logits: Buf,        // [MAXT, 248320] f32
+    samp_bv: Buf,       // [MAXT, 128] f32
+    samp_bi: Buf,       // [MAXT, 128] i32
+    samp_tok: Buf,      // [MAXT] i32
+    // DFlash2 taps & scratch (GPU0 only)
+    df2_taps: Buf,      // [C, 10240] f32
+    df2_ctx: Buf,       // [C, 2048] f32
+    df2_h: Buf,         // [8, 2048] f32
+    df2_norm: Buf,      // [8, 2048] f32
+    df2_conv_dyn: Buf,  // [8, 512] f32
+    df2_conv_tmp: Buf,  // [8, 2048] f32
+    df2_q: Buf,         // [8, 2048] f32
+    df2_k: Buf,         // [8, 256] f32
+    df2_v: Buf,         // [8, 256] f32
+    df2_attn: Buf,      // [8, 2048] f32
+    df2_o: Buf,         // [8, 2048] f32
+    df2_gate: Buf,      // [8, 6144] f32
+    df2_up: Buf,        // [8, 6144] f32
+    df2_mlp: Buf,       // [8, 2048] f32
+    df2_draft_logits: Buf, // [8, 248320] f32 (or 40960)
+}
+
+impl Scratch {
+    fn alloc(g: &Gpu, max_ctx: usize, vocab_size: usize, is_gpu0: bool) -> Result<Self> {
+        let c = PREFILL_CHUNK;
+        let max_blocks = (max_ctx / QSA_POOL).max(16);
+        let logit_elems = if is_gpu0 { MAX_EXCHANGE_TOKENS * vocab_size } else { 16 };
+        let df2_elems = if is_gpu0 { 8 * vocab_size } else { 16 };
+        Ok(Self {
+            pos_dev: g.alloc_zeroed(4)?,
+            embed_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
+            streams: g.alloc(c * HC_DIM * 4)?,
+            hc_normed: g.alloc(c * HC_DIM * 4)?,
+            hc_normed_bf16: g.alloc(c * HC_DIM * 2)?,
+            hc_lo: g.alloc(c * 256 * 4)?,
+            hc_lo_bf16: g.alloc(c * 256 * 2)?,
+            hc_up_out: g.alloc(c * HC_DIM * 4)?,
+            hc_post: g.alloc(c * 4 * 4)?,
+            mixed: g.alloc(c * HIDDEN_DIM * 4)?,
+            act_q8: g.alloc(c * 10240)?,
+            act_d8: g.alloc(c * 320 * 4)?,
+            moe_hq: g.alloc(c * MAX_TOPK * 512)?,
+            moe_hd: g.alloc(c * MAX_TOPK * 16 * 4)?,
+            mixed_f16: g.alloc(c * HC_DIM * 2)?,
+            mixed_bf16: g.alloc(c * HC_DIM * 2)?,
+            w_dequant_f16: g.alloc(8192 * 2048 * 2)?, // 32 MB reusable cuBLAS weight buffer
+            sub_out: g.alloc(c * HIDDEN_DIM * 4)?,
+            ple_emb_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
+            ple_emb_f32: g.alloc(c * HIDDEN_DIM * 4)?,
+            ple_key: g.alloc(c * HC_DIM * 4)?,
+            ple_val: g.alloc(c * HIDDEN_DIM * 4)?,
+            ple_gated: g.alloc(c * HC_DIM * 4)?,
+            ple_conv_in: g.alloc(c * HC_DIM * 4)?,
+            gdn_qkv: g.alloc(c * GDN_CONV_CH * 4)?,
+            gdn_qkv_conv: g.alloc(c * GDN_CONV_CH * 4)?,
+            gdn_z: g.alloc(c * 4096 * 4)?,
+            gdn_a: g.alloc(c * GDN_NV * 4)?,
+            gdn_b: g.alloc(c * GDN_NV * 4)?,
+            gdn_o: g.alloc(c * 4096 * 4)?,
+            gdn_y: g.alloc(c * 4096 * 4)?,
+            qsa_q_full: g.alloc(c * 8192 * 4)?,
+            qsa_q: g.alloc(c * 4096 * 4)?,
+            qsa_k: g.alloc(c * 512 * 4)?,
+            qsa_v: g.alloc(c * 512 * 4)?,
+            qsa_idx_qk: g.alloc(c * 640 * 4)?,
+            qsa_idx_q: g.alloc(c * 512 * 4)?,
+            qsa_scores: g.alloc(c * max_blocks * 4)?,
+            qsa_sel_pos: g.alloc(c * 2052 * 4)?,
+            qsa_n_sel: g.alloc(c * 4)?,
+            qsa_part_o: g.alloc(c * QSA_NH * QSA_MAX_SPLITS * QSA_HD * 4)?,
+            qsa_part_m: g.alloc(c * QSA_NH * QSA_MAX_SPLITS * 4)?,
+            qsa_part_l: g.alloc(c * QSA_NH * QSA_MAX_SPLITS * 4)?,
+            qsa_attn_out: g.alloc(c * 4096 * 4)?,
+            router_logits: g.alloc(c * 256 * 4)?,
+            moe_sel: g.alloc(c * MAX_TOPK * 4)?,
+            moe_wts: g.alloc(c * MAX_TOPK * 4)?,
+            moe_h: g.alloc(c * MAX_TOPK * 512 * 4)?,
+            moe_y: g.alloc(c * HIDDEN_DIM * 4)?,
+            moe_x_had: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
+            moe_gu_inner: g.alloc(c * MAX_TOPK * 1024 * 4)?,
+            moe_dn_inner: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
+            moe_n_uniq: g.alloc_zeroed(4)?,
+            moe_uniq_e: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 4)?,
+            moe_uniq_cnt: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 4)?,
+            moe_uniq_slots: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS * 4)?,
+            sh_gate: g.alloc(c * 512 * 4)?,
+            sh_up: g.alloc(c * 512 * 4)?,
+            sh_h: g.alloc(c * 512 * 4)?,
+            sh_out: g.alloc(c * HIDDEN_DIM * 4)?,
+            sh_scalar: g.alloc(c * 4)?,
+            logits: g.alloc(logit_elems * 4)?,
+            samp_bv: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
+            samp_bi: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
+            samp_tok: g.alloc(MAX_EXCHANGE_TOKENS * 4)?,
+            df2_taps: g.alloc(c * 5 * HIDDEN_DIM * 4)?,
+            df2_ctx: g.alloc(c * HIDDEN_DIM * 4)?,
+            df2_h: g.alloc(8 * HIDDEN_DIM * 4)?,
+            df2_norm: g.alloc(8 * HIDDEN_DIM * 4)?,
+            df2_conv_dyn: g.alloc(8 * 512 * 4)?,
+            df2_conv_tmp: g.alloc(8 * HIDDEN_DIM * 4)?,
+            df2_q: g.alloc(8 * 2048 * 4)?,
+            df2_k: g.alloc(8 * 256 * 4)?,
+            df2_v: g.alloc(8 * 256 * 4)?,
+            df2_attn: g.alloc(8 * 2048 * 4)?,
+            df2_o: g.alloc(8 * 2048 * 4)?,
+            df2_gate: g.alloc(8 * 6144 * 4)?,
+            df2_up: g.alloc(8 * 6144 * 4)?,
+            df2_mlp: g.alloc(8 * 2048 * 4)?,
+            df2_draft_logits: g.alloc(df2_elems * 4)?,
+        })
+    }
+}
+
+/// GPU1 minimal MoE scratch for `Topology::ExpertSplit` (only ~50 MB!)
+struct AuxMoeScratch {
+    x_f32: Buf,
+    xq: Buf,
+    xd: Buf,
+    h: Buf,
+    hq: Buf,
+    hd: Buf,
+    x_had: Buf,
+    gu_inner: Buf,
+    dn_inner: Buf,
+    n_uniq: Buf,
+    uniq_e: Buf,
+    uniq_cnt: Buf,
+    uniq_slots: Buf,
+}
+
+impl AuxMoeScratch {
+    fn alloc(g: &Gpu) -> Result<Self> {
+        let c = PREFILL_CHUNK;
+        Ok(Self {
+            x_f32: g.alloc(c * HIDDEN_DIM * 4)?,
+            xq: g.alloc(c * HIDDEN_DIM)?,
+            xd: g.alloc(c * (HIDDEN_DIM / 32) * 4)?,
+            h: g.alloc(c * MAX_TOPK * 512 * 4)?,
+            hq: g.alloc(c * MAX_TOPK * 512)?,
+            hd: g.alloc(c * MAX_TOPK * 16 * 4)?,
+            x_had: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
+            gu_inner: g.alloc(c * MAX_TOPK * 1024 * 4)?,
+            dn_inner: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
+            n_uniq: g.alloc_zeroed(4)?,
+            uniq_e: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 4)?,
+            uniq_cnt: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 4)?,
+            uniq_slots: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS * 4)?,
+        })
+    }
+}
+
+struct DualGraph {
+    g0: GraphExec,
+    g1: Option<GraphExec>,
+}
+
+pub struct Q4xEngine {
+    pub cfg: Q4xEngineConfig,
+    gpu0: Gpu,
+    gpu1: Option<Gpu>,
+    k0: Kernels,
+    k1: Option<Kernels>,
+    xch: Option<ExchangeBuf>,
+    pub weights: ModelWeights,
+    pub state: ModelState,
+    s0: Scratch,
+    s1_full: Option<Scratch>,
+    s1_aux: Option<AuxMoeScratch>,
+    /// Pinned host staging buffers for zero-sync async H2D of embed_tokens, PLE, and pos0!
+    embed_stage: HostBuf,
+    ple_stage: HostBuf,
+    pos_stage: HostBuf,
+    last_logits: Option<Vec<f32>>,
+    profile: bool,
+    profile_steps: usize,
+    use_graphs: bool,
+    g_m1_dense: Option<DualGraph>,
+    g_m1_sparse: Option<DualGraph>,
+    g_m8_dense: Option<DualGraph>,
+    g_m8_sparse: Option<DualGraph>,
+    pub stats: EngineStats,
+}
+
+impl Q4xEngine {
+    pub fn load(cfg: Q4xEngineConfig) -> Result<Self> {
+        let n_gpus = Gpu::count()?;
+        if n_gpus < 1 {
+            bail!("no CUDA GPUs detected");
+        }
+        let topology = if n_gpus < 2 {
+            Topology::SingleGpu
+        } else {
+            cfg.topology
+        };
+
+        let gpu0 = Gpu::new(0)?;
+        let gpu1 = if topology != Topology::SingleGpu && n_gpus >= 2 {
+            Some(Gpu::new(1)?)
+        } else {
+            None
+        };
+
+        let k0 = Kernels::load(&gpu0)?;
+        let k1 = match &gpu1 {
+            Some(g1) => Some(Kernels::load(g1)?),
+            None => None,
+        };
+        let xch = if gpu1.is_some() {
+            Some(ExchangeBuf::new()?)
+        } else {
+            None
+        };
+
+        let load_opts = LoadOptions {
+            model_path: cfg.model_path.clone(),
+            source_dir: cfg.source_dir.clone(),
+            dflash2_path: cfg.dflash2_path.clone(),
+            dflash2_config_dir: cfg.dflash2_config_dir.clone(),
+            draft_vocab_path: cfg.draft_vocab_path.clone(),
+            expert_rank_path: cfg.expert_rank_path.clone(),
+            topology,
+            load_mtp: cfg.load_mtp || cfg.spec_mode == SpecMode::Mtp,
+            gpu0_expert_frac: cfg.gpu0_expert_frac,
+        };
+
+        let weights = ModelWeights::load(&gpu0, gpu1.as_ref(), &load_opts)?;
+        let tc = &weights.cfg.text_config;
+
+        let layer_dense_gpu: Vec<usize> = weights.layers.iter().map(|l| l.dense_gpu).collect();
+        let is_full_attn: Vec<bool> = weights
+            .layers
+            .iter()
+            .map(|l| matches!(l.attn, AttnWeights::Qsa(_)))
+            .collect();
+        let df2_info = weights
+            .dflash2
+            .as_ref()
+            .map(|d| (d.layers.len(), d.cfg.sliding_window.unwrap_or(2048)));
+
+        let state = ModelState::allocate(
+            &gpu0,
+            gpu1.as_ref(),
+            &layer_dense_gpu,
+            &is_full_attn,
+            cfg.max_ctx,
+            cfg.kv_mode,
+            weights.mtp.is_some(),
+            df2_info,
+        )?;
+
+        let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true)?;
+        let (s1_full, s1_aux) = match (&gpu1, topology) {
+            (Some(g1), Topology::Pp2) => (
+                Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false)?),
+                None,
+            ),
+            (Some(g1), Topology::ExpertSplit) => (None, Some(AuxMoeScratch::alloc(g1)?)),
+            _ => (None, None),
+        };
+
+        let stats = EngineStats {
+            kv_pos: 0,
+            max_ctx: cfg.max_ctx,
+            topology,
+            spec_mode: cfg.spec_mode,
+            kv_mode: cfg.kv_mode,
+            gpu0_weight_mb: weights.gpu0_weight_bytes as f64 / (1024.0 * 1024.0),
+            gpu1_weight_mb: weights.gpu1_weight_bytes as f64 / (1024.0 * 1024.0),
+            kv_vram_mb: state.kv_vram_bytes as f64 / (1024.0 * 1024.0),
+            ..Default::default()
+        };
+
+        let embed_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
+        let ple_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
+        let pos_stage = HostBuf::new(64, false)?;
+        let profile = std::env::var_os("Q4X_PROFILE").is_some();
+        let use_graphs = !profile && std::env::var_os("Q4X_NO_GRAPH").is_none();
+
+        Ok(Self {
+            cfg: Q4xEngineConfig { topology, ..cfg },
+            gpu0,
+            gpu1,
+            k0,
+            k1,
+            xch,
+            weights,
+            state,
+            s0,
+            s1_full,
+            s1_aux,
+            embed_stage,
+            ple_stage,
+            pos_stage,
+            last_logits: None,
+            profile,
+            profile_steps: 0,
+            use_graphs,
+            g_m1_dense: None,
+            g_m1_sparse: None,
+            g_m8_dense: None,
+            g_m8_sparse: None,
+            stats,
+        })
+    }
+
+    pub fn vocab_size(&self) -> usize {
+        self.weights.cfg.text_config.vocab_size
+    }
+
+    pub fn reset(&mut self) -> Result<()> {
+        self.state.reset(&self.gpu0, self.gpu1.as_ref())?;
+        self.last_logits = None;
+        self.stats.kv_pos = 0;
+        Ok(())
+    }
+
+    pub fn stats(&self) -> EngineStats {
+        let mut s = self.stats.clone();
+        s.kv_pos = self.state.pos;
+        s
+    }
+
+    pub fn encode_image(&mut self, image: &ImageInput) -> Result<Vec<u8>> {
+        // Lazy CPU-resident vision hook (0 VRAM used on text turns).
+        Ok(image.bytes.clone())
+    }
+
+    pub fn snapshot_state(&mut self, include_logits: bool) -> Result<EngineSnapshot> {
+        let logits = if include_logits {
+            self.last_logits.clone()
+        } else {
+            None
+        };
+        self.state
+            .snapshot_to_host(&self.gpu0, self.gpu1.as_ref(), logits)
+    }
+
+    pub fn restore_state(&mut self, snap: &EngineSnapshot) -> Result<Option<Vec<f32>>> {
+        self.state
+            .restore_from_host(&self.gpu0, self.gpu1.as_ref(), snap)?;
+        self.last_logits = snap.logits.clone();
+        self.stats.kv_pos = self.state.pos;
+        Ok(self.last_logits.clone())
+    }
+
+    /// Prefill `tokens` in `PREFILL_CHUNK` chunks and return the final position's logits `[V]`.
+    pub fn prefill(&mut self, tokens: &[u32], _images: &[ImageInput]) -> Result<Vec<f32>> {
+        if tokens.is_empty() {
+            bail!("prefill called with empty token slice");
+        }
+        let t0 = Instant::now();
+        let mut pos = 0;
+        while pos < tokens.len() {
+            let end = (pos + PREFILL_CHUNK).min(tokens.len());
+            let chunk = &tokens[pos..end];
+            let is_last = end == tokens.len();
+            self.forward_chunk(chunk, false, is_last, None)?;
+            pos = end;
+        }
+        let vocab = self.vocab_size();
+        let last_logits: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, vocab)?;
+        self.last_logits = Some(last_logits.clone());
+        self.stats.kv_pos = self.state.pos;
+        self.stats.total_prefill_tokens += tokens.len() as u64;
+        self.stats.total_prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(last_logits)
+    }
+
+    /// Single-token decode step returning full `[V]` FP32 logits.
+    pub fn decode(&mut self, token: u32) -> Result<Vec<f32>> {
+        let t0 = Instant::now();
+        self.forward_chunk(&[token], false, true, None)?;
+        let vocab = self.vocab_size();
+        let logits: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, vocab)?;
+        self.last_logits = Some(logits.clone());
+        self.stats.kv_pos = self.state.pos;
+        self.stats.total_decode_tokens += 1;
+        self.stats.total_decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(logits)
+    }
+
+    /// Zero-copy greedy decode step (argmax directly on GPU0, downloads only 4 bytes instead of 1 MB!).
+    /// Uses dual-GPU CUDA Graph replay when enabled (eliminates ~1,460 CPU kernel launches/tok!).
+    pub fn decode_greedy(&mut self, token: u32) -> Result<u32> {
+        let t0 = Instant::now();
+        let ran_graph = if self.use_graphs {
+            self.try_run_graph_step(&[token], false)?
+        } else {
+            false
+        };
+        if !ran_graph {
+            self.forward_chunk(&[token], false, true, None)?;
+            let vocab = self.vocab_size() as i32;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p1,
+                (128, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.logits.ptr),
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::I(vocab),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p2,
+                (1, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(self.s0.samp_tok.ptr),
+                    Arg::P(0),
+                    Arg::I(128),
+                ],
+            )?;
+        }
+        let tok: Vec<i32> = self.gpu0.download(self.s0.samp_tok.ptr, 1)?;
+        self.stats.kv_pos = self.state.pos;
+        self.stats.total_decode_tokens += 1;
+        self.stats.total_decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(tok[0] as u32)
+    }
+
+    /// Streaming evaluation logits for `q4x eval --teacher teacher_eval.bin`:
+    /// processes `tokens` in chunks and invokes `on_pos(pos_idx, &logits)` for every position `0..tokens.len()`!
+    pub fn eval_logits_cb(
+        &mut self,
+        tokens: &[u32],
+        mut on_pos: impl FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        self.reset()?;
+        let vocab = self.vocab_size();
+        // Process in mini-batches of MAX_EXCHANGE_TOKENS (=16) so all 16 rows fit in `s0.logits`!
+        let mut pos = 0;
+        while pos < tokens.len() {
+            let end = (pos + MAX_EXCHANGE_TOKENS).min(tokens.len());
+            let chunk = &tokens[pos..end];
+            self.forward_chunk(chunk, false, false, None)?;
+            // Compute logits for ALL `chunk.len()` rows!
+            let t_len = chunk.len();
+            self.run_final_head_all(t_len)?;
+            let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, t_len * vocab)?;
+            for i in 0..t_len {
+                on_pos(pos + i, &flat[i * vocab..(i + 1) * vocab])?;
+            }
+            pos = end;
+        }
+        Ok(())
+    }
+
+    pub fn eval_logits(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>> {
+        let mut out = Vec::with_capacity(tokens.len());
+        self.eval_logits_cb(tokens, |_, row| {
+            out.push(row.to_vec());
+            Ok(())
+        })?;
+        Ok(out)
+    }
+
+    /// Speculative decoding step:
+    /// 1. Proposes up to `max_draft` tokens via:
+    ///    - HyperQwen Prompt-Lookup n-gram chain (tried first when `SpecMode::Lookup`, or as zero-cost
+    ///      opportunistic fast-path before DFlash2 when an exact >= 4-gram match exists!),
+    ///    - RadixArk DFlash2 5-layer block-size-8 drafter with 40K draft head (`SpecMode::Dflash2`),
+    ///    - Native Qwen4 MTP drafter (`SpecMode::Mtp`).
+    /// 2. Verifies `[last_token, d_0, ..., d_{K-1}]` (`M = K + 1`) in ONE batched forward pass with
+    ///    per-token GDN/PLE state snapshotting.
+    /// 3. Runs exact lossless rejection sampling (`lossless_verify`) and O(1) rolls back state to
+    ///    `pos_before + n_accepted_draft + 1`!
+    pub fn spec_step(
+        &mut self,
+        last_token: u32,
+        max_draft: usize,
+        params: &SamplerParams,
+        rng_state: &mut u64,
+    ) -> Result<SpecStepOut> {
+        let t0 = Instant::now();
+        let max_k = max_draft.min(MAX_EXCHANGE_TOKENS - 1);
+
+        // 1. Draft up to max_k candidate tokens
+        let mut draft = Vec::new();
+        if max_k > 0 {
+            match self.cfg.spec_mode {
+                SpecMode::Lookup => {
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 3, 6);
+                }
+                SpecMode::Dflash2 => {
+                    // HyperQwen principle: check zero-cost exact n-gram lookup first on verbatim/code spans!
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 4, 8);
+                    if draft.len() < 2 && self.weights.dflash2.is_some() {
+                        draft = self.draft_dflash2(last_token, max_k.min(7))?;
+                    }
+                }
+                SpecMode::Mtp => {
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 4, 8);
+                    if draft.len() < 2 {
+                        draft = self.draft_mtp(last_token, max_k.min(4))?;
+                    }
+                }
+                SpecMode::None => {}
+            }
+        }
+
+        if draft.is_empty() {
+            // Standard M=1 decode fallback
+            let logits = self.decode(last_token)?;
+            let (tok, _) = crate::spec::target_probs_and_sample(&logits, params, rng_state);
+            return Ok(SpecStepOut {
+                tokens: vec![tok],
+                drafted: 0,
+                accepted_draft: 0,
+                gpu0_wait_us: 0.0,
+                gpu1_wait_us: 0.0,
+            });
+        }
+
+        // 2. Verify `[last_token, draft...]` in one batched M = draft.len() + 1 pass with state snapshotting!
+        let draft_ms = t0.elapsed().as_secs_f64() * 1e3;
+        let t_ver = Instant::now();
+        let pos_before = self.state.pos;
+        let mut verify_toks = Vec::with_capacity(draft.len() + 1);
+        verify_toks.push(last_token);
+        verify_toks.extend_from_slice(&draft);
+        let m = verify_toks.len();
+
+        let is_greedy = params.temperature <= 1e-6 && params.presence_penalty <= 0.0;
+        let ran_graph = if self.use_graphs && is_greedy && m == 8 {
+            self.try_run_graph_step(&verify_toks, true)?
+        } else {
+            false
+        };
+        if !ran_graph {
+            self.forward_chunk(&verify_toks, true, false, None)?;
+            self.run_final_head_all(m)?;
+        }
+        let vocab = self.vocab_size();
+
+        // 3. Exact lossless rejection sampling!
+        // Fast path for greedy (`temperature <= 1e-6`): run GPU argmax across all `m` positions
+        // and download only `m * 4` bytes (32 B) instead of `m * 1 MB` (8 MB)!
+        let (emitted, n_acc) = if is_greedy {
+            if !ran_graph {
+                self.gpu0.launch(
+                    self.k0.sampler_argmax_p1,
+                    (128, m as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.logits.ptr),
+                        Arg::P(self.s0.samp_bv.ptr),
+                        Arg::P(self.s0.samp_bi.ptr),
+                        Arg::I(vocab as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.sampler_argmax_p2,
+                    (m as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_bv.ptr),
+                        Arg::P(self.s0.samp_bi.ptr),
+                        Arg::P(self.s0.samp_tok.ptr),
+                        Arg::P(0),
+                        Arg::I(128),
+                    ],
+                )?;
+            }
+            let argmax_toks: Vec<i32> = self.gpu0.download(self.s0.samp_tok.ptr, m)?;
+            let mut em = Vec::with_capacity(m);
+            let mut acc = draft.len();
+            for i in 0..draft.len() {
+                let target_tok = argmax_toks[i] as u32;
+                if target_tok == draft[i] {
+                    em.push(target_tok);
+                } else {
+                    em.push(target_tok);
+                    acc = i;
+                    break;
+                }
+            }
+            if acc == draft.len() {
+                em.push(argmax_toks[draft.len()] as u32);
+            }
+            self.last_logits = None;
+            (em, acc)
+        } else {
+            let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, m * vocab)?;
+            let views: Vec<&[f32]> = (0..m).map(|i| &flat[i * vocab..(i + 1) * vocab]).collect();
+            let (em, acc) = lossless_verify(&draft, None, &views, params, rng_state);
+            self.last_logits = Some(views[acc].to_vec());
+            (em, acc)
+        };
+
+        let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
+        let t_rb = Instant::now();
+
+        // 4. O(1) rollback GDN/PLE/KV state to `pos_before + n_acc + 1`!
+        let n_keep = n_acc + 1;
+        self.state
+            .rollback_spec(&self.gpu0, self.gpu1.as_ref(), pos_before, n_keep, m)?;
+        let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
+
+        if self.profile && self.stats.spec_steps < 10 {
+            eprintln!(
+                "[Q4X_SPEC_PROFILE step={} M={m}] total={:.2}ms | draft={draft_ms:.2}ms verify={verify_ms:.2}ms rollback={rb_ms:.2}ms | accepted={n_acc}/{} (+1 bonus={})",
+                self.stats.spec_steps,
+                t0.elapsed().as_secs_f64() * 1e3,
+                draft.len(),
+                emitted.len(),
+            );
+        }
+
+        self.stats.kv_pos = self.state.pos;
+        self.stats.spec_steps += 1;
+        self.stats.spec_drafted += draft.len() as u64;
+        self.stats.spec_accepted += n_acc as u64;
+        self.stats.total_decode_tokens += emitted.len() as u64;
+        self.stats.total_decode_ms += t0.elapsed().as_secs_f64() * 1e3;
+
+        Ok(SpecStepOut {
+            tokens: emitted,
+            drafted: draft.len(),
+            accepted_draft: n_acc,
+            gpu0_wait_us: self.stats.last_gpu0_wait_us,
+            gpu1_wait_us: self.stats.last_gpu1_wait_us,
+        })
+    }
+
+    /// Run a forward pass on `tokens` (<= 16) capturing all 14 golden verification tensors!
+    pub fn forward_debug_layers(&mut self, tokens: &[u32]) -> Result<DebugLayerDump> {
+        if tokens.is_empty() || tokens.len() > MAX_EXCHANGE_TOKENS {
+            bail!(
+                "forward_debug_layers supports 1..={MAX_EXCHANGE_TOKENS} tokens, got {}",
+                tokens.len()
+            );
+        }
+        self.reset()?;
+        let mut dump = DebugLayerDump {
+            embed_out: Vec::new(),
+            layer0_attn_in: Vec::new(),
+            layer0_gdn_out: Vec::new(),
+            layer0_out: Vec::new(),
+            layer1_ple_ids: Vec::new(),
+            layer1_ple_lookup: Vec::new(),
+            layer1_ple_out: Vec::new(),
+            layer1_out: Vec::new(),
+            layer3_qsa_in: Vec::new(),
+            layer3_qsa_out: Vec::new(),
+            layer3_out: Vec::new(),
+            layer39_out: Vec::new(),
+            final_mixed: Vec::new(),
+            logits: Vec::new(),
+        };
+        self.forward_chunk(tokens, false, false, Some(&mut dump))?;
+        self.run_final_head_all(tokens.len())?;
+        let vocab = self.vocab_size();
+        dump.final_mixed = self.gpu0.download(self.s0.mixed.ptr, tokens.len() * HIDDEN_DIM)?;
+        dump.logits = self.gpu0.download(self.s0.logits.ptr, tokens.len() * vocab)?;
+        Ok(dump)
+    }
+
+    // -------------------------------------------------------------------------
+    // Dual-GPU CUDA Graph Capture & Replay (`M = 1` Decode & `M = 8` Verify)
+    // -------------------------------------------------------------------------
+
+    fn enqueue_graph_body(
+        &mut self,
+        t_len: usize,
+        save_spec_snap: bool,
+        use_sparse: bool,
+    ) -> Result<()> {
+        let tc = &self.weights.cfg.text_config;
+        let eps = tc.rms_norm_eps as f32;
+        let theta = tc.rope_parameters.rope_theta as f32;
+        let vocab = self.vocab_size() as i32;
+
+        self.gpu0.launch(
+            self.k0.hc_expand_streams_bf16,
+            (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.embed_bf16.ptr),
+                Arg::P(self.s0.streams.ptr),
+                Arg::I(t_len as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )?;
+
+        let df2_targets: Vec<usize> = self
+            .weights
+            .dflash2
+            .as_ref()
+            .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
+            .unwrap_or_default();
+
+        let mut pp_on_gpu1 = false;
+        for l in 0..self.weights.layers.len() {
+            let dense_gpu = self.weights.layers[l].dense_gpu;
+            if self.cfg.topology == Topology::Pp2 && dense_gpu == 1 && !pp_on_gpu1 {
+                let g1 = self.gpu1.as_ref().unwrap();
+                let k1 = self.k1.as_ref().unwrap();
+                let s1 = self.s1_full.as_ref().unwrap();
+                let xch = self.xch.as_ref().unwrap();
+                let n = (t_len * HC_DIM) as i32;
+                self.gpu0.launch(
+                    self.k0.copy_f32,
+                    ((n as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(self.s0.streams.ptr), Arg::P(xch.pp_streams_dev()), Arg::I(n)],
+                )?;
+                self.gpu0.write_value(xch.g_pp_fwd_dev(), 1)?;
+                g1.wait_value(xch.g_pp_fwd_dev(), 1)?;
+                g1.launch(
+                    k1.copy_f32,
+                    ((n as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(xch.pp_streams_dev()), Arg::P(s1.streams.ptr), Arg::I(n)],
+                )?;
+                pp_on_gpu1 = true;
+            }
+
+            if self.weights.layers[l].ple.is_some() {
+                self.run_ple_layer(l, t_len, None, save_spec_snap, eps, None)?;
+            }
+
+            if dense_gpu == 0 {
+                Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.layers[l].attn_hc, t_len, eps)?;
+                match &self.weights.layers[l].attn {
+                    AttnWeights::Gdn(gw) => {
+                        let st = self.state.gdn[l].as_ref().unwrap();
+                        Self::run_gdn(&self.gpu0, &self.k0, &self.s0, gw, st, t_len, save_spec_snap, eps)?;
+                    }
+                    AttnWeights::Qsa(qw) => {
+                        let st = self.state.qsa[l].as_ref().unwrap();
+                        Self::run_qsa(
+                            &self.gpu0,
+                            &self.k0,
+                            &self.s0,
+                            qw,
+                            st,
+                            0,
+                            self.s0.pos_dev.ptr,
+                            Some(use_sparse),
+                            t_len,
+                            theta,
+                            eps,
+                        )?;
+                    }
+                }
+                self.gpu0.launch(
+                    self.k0.hc_combine,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.streams.ptr),
+                        Arg::P(self.s0.sub_out.ptr),
+                        Arg::P(self.s0.hc_post.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                )?;
+                Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.layers[l].mlp_hc, t_len, eps)?;
+                self.run_moe_layer_gpu0(l, t_len, true)?;
+            } else {
+                let g1 = self.gpu1.as_ref().unwrap();
+                let k1 = self.k1.as_ref().unwrap();
+                let s1 = self.s1_full.as_ref().unwrap();
+                Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps)?;
+                match &self.weights.layers[l].attn {
+                    AttnWeights::Gdn(gw) => {
+                        let st = self.state.gdn[l].as_ref().unwrap();
+                        Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, eps)?;
+                    }
+                    AttnWeights::Qsa(qw) => {
+                        let st = self.state.qsa[l].as_ref().unwrap();
+                        Self::run_qsa(
+                            g1,
+                            k1,
+                            s1,
+                            qw,
+                            st,
+                            0,
+                            s1.pos_dev.ptr,
+                            Some(use_sparse),
+                            t_len,
+                            theta,
+                            eps,
+                        )?;
+                    }
+                }
+                g1.launch(
+                    k1.hc_combine,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(s1.streams.ptr),
+                        Arg::P(s1.sub_out.ptr),
+                        Arg::P(s1.hc_post.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                )?;
+                Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].mlp_hc, t_len, eps)?;
+                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len)?;
+            }
+
+            if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l) {
+                let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
+                if dense_gpu == 0 {
+                    let dst = if is_pp2 {
+                        self.xch.as_ref().unwrap().pp_df2_taps_dev()
+                    } else {
+                        self.s0.df2_taps.ptr
+                    };
+                    self.gpu0.launch(
+                        self.k0.df2_tap_streams_mean,
+                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(self.s0.streams.ptr),
+                            Arg::P(dst),
+                            Arg::I(slot_idx as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(4),
+                        ],
+                    )?;
+                } else if is_pp2 {
+                    let g1 = self.gpu1.as_ref().unwrap();
+                    let k1 = self.k1.as_ref().unwrap();
+                    let s1 = self.s1_full.as_ref().unwrap();
+                    g1.launch(
+                        k1.df2_tap_streams_mean,
+                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(s1.streams.ptr),
+                            Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
+                            Arg::I(slot_idx as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(4),
+                        ],
+                    )?;
+                }
+            }
+        }
+
+        if pp_on_gpu1 {
+            let g1 = self.gpu1.as_ref().unwrap();
+            let k1 = self.k1.as_ref().unwrap();
+            let s1 = self.s1_full.as_ref().unwrap();
+            let xch = self.xch.as_ref().unwrap();
+            let n = (t_len * HC_DIM) as i32;
+            g1.launch(
+                k1.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(s1.streams.ptr), Arg::P(xch.pp_streams_dev()), Arg::I(n)],
+            )?;
+            g1.write_value(xch.g_pp_back_dev(), 1)?;
+            self.gpu0.wait_value(xch.g_pp_back_dev(), 1)?;
+            self.gpu0.launch(
+                self.k0.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(xch.pp_streams_dev()), Arg::P(self.s0.streams.ptr), Arg::I(n)],
+            )?;
+            if !df2_targets.is_empty() {
+                let nt = (t_len * df2_targets.len() * HIDDEN_DIM) as i32;
+                self.gpu0.launch(
+                    self.k0.copy_f32,
+                    ((nt as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(xch.pp_df2_taps_dev()), Arg::P(self.s0.df2_taps.ptr), Arg::I(nt)],
+                )?;
+            }
+        }
+
+        // Reset all static dual-GPU graph flags now that GPU1 has completed all 40 layers!
+        if let Some(xch) = &self.xch {
+            self.gpu0.launch(
+                self.k0.zero_u32_buf,
+                (1, 1, 1),
+                128,
+                0,
+                &[Arg::P(xch.g_flags_dev()), Arg::I(NUM_GRAPH_FLAGS as i32)],
+            )?;
+        }
+
+        // Final HC + LM Head + GPU Argmax (all `t_len` positions)
+        Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, t_len, eps)?;
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &self.weights.lm_head,
+            self.s0.mixed.ptr,
+            self.s0.logits.ptr,
+            t_len,
+        )?;
+        self.gpu0.launch(
+            self.k0.sampler_argmax_p1,
+            (128, t_len as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.logits.ptr),
+                Arg::P(self.s0.samp_bv.ptr),
+                Arg::P(self.s0.samp_bi.ptr),
+                Arg::I(vocab),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.sampler_argmax_p2,
+            (t_len as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(self.s0.samp_bv.ptr),
+                Arg::P(self.s0.samp_bi.ptr),
+                Arg::P(self.s0.samp_tok.ptr),
+                Arg::P(0),
+                Arg::I(128),
+            ],
+        )?;
+        Ok(())
+    }
+
+    fn try_run_graph_step(&mut self, tokens: &[u32], save_spec_snap: bool) -> Result<bool> {
+        let t_len = tokens.len();
+        if t_len != 1 && t_len != 8 {
+            return Ok(false);
+        }
+        let pos0 = self.state.pos;
+        let use_sparse = (pos0 + t_len) / QSA_POOL > 512;
+
+        // 1. Capture graph on first hit for this (t_len, use_sparse) bucket
+        let need_capture = match (t_len, use_sparse) {
+            (1, false) => self.g_m1_dense.is_none(),
+            (1, true) => self.g_m1_sparse.is_none(),
+            (8, false) => self.g_m8_dense.is_none(),
+            (8, true) => self.g_m8_sparse.is_none(),
+            _ => return Ok(false),
+        };
+        if need_capture {
+            self.gpu0.sync()?;
+            if let Some(g1) = &self.gpu1 {
+                g1.sync()?;
+            }
+            if let Some(xch) = &self.xch {
+                xch.zero_graph_flags();
+            }
+            let cap_res: Result<DualGraph> = (|| {
+                self.gpu0.begin_capture()?;
+                if let Some(g1) = &self.gpu1 {
+                    g1.begin_capture()?;
+                }
+                self.enqueue_graph_body(t_len, save_spec_snap, use_sparse)?;
+                let g0 = self.gpu0.end_capture()?;
+                let g1 = match &self.gpu1 {
+                    Some(g) => Some(g.end_capture()?),
+                    None => None,
+                };
+                Ok(DualGraph { g0, g1 })
+            })();
+            match cap_res {
+                Ok(dg) => match (t_len, use_sparse) {
+                    (1, false) => self.g_m1_dense = Some(dg),
+                    (1, true) => self.g_m1_sparse = Some(dg),
+                    (8, false) => self.g_m8_dense = Some(dg),
+                    (8, true) => self.g_m8_sparse = Some(dg),
+                    _ => {}
+                },
+                Err(e) => {
+                    self.gpu0.abort_capture();
+                    if let Some(g1) = &self.gpu1 {
+                        g1.abort_capture();
+                    }
+                    eprintln!("[q4x-cuda] CUDA graph capture unavailable ({e}); falling back to eager");
+                    self.use_graphs = false;
+                    return Ok(false);
+                }
+            }
+        }
+
+        // 2. Host gather embed + PLE + pos0 and async H2D into fixed staging device buffers
+        let mut emb_u16 = Vec::with_capacity(t_len * HIDDEN_DIM);
+        self.weights.host.gather_embed_bf16(tokens, &mut emb_u16)?;
+        let mut ple_u16 = Vec::with_capacity(t_len * HIDDEN_DIM);
+        self.weights
+            .host
+            .gather_ple_bf16(&self.state.token_history, tokens, &mut ple_u16)?;
+
+        self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()].copy_from_slice(&emb_u16);
+        self.ple_stage.as_mut_slice::<u16>()[..ple_u16.len()].copy_from_slice(&ple_u16);
+        self.pos_stage.as_mut_slice::<i32>()[0] = pos0 as i32;
+
+        self.gpu0.htod_async(
+            self.s0.embed_bf16.ptr,
+            &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+        )?;
+        self.gpu0.htod_async(
+            self.s0.ple_emb_bf16.ptr,
+            &self.ple_stage.as_slice::<u16>()[..ple_u16.len()],
+        )?;
+        self.gpu0
+            .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..1])?;
+        if let (Some(g1), Some(s1)) = (&self.gpu1, &self.s1_full) {
+            g1.htod_async(s1.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..1])?;
+        }
+
+        // 3. Replay GPU1 graph (if dual-GPU) and GPU0 graph in 2 calls total!
+        let dg = match (t_len, use_sparse) {
+            (1, false) => self.g_m1_dense.as_ref().unwrap(),
+            (1, true) => self.g_m1_sparse.as_ref().unwrap(),
+            (8, false) => self.g_m8_dense.as_ref().unwrap(),
+            (8, true) => self.g_m8_sparse.as_ref().unwrap(),
+            _ => unreachable!(),
+        };
+        if let (Some(g1), Some(ge1)) = (&self.gpu1, &dg.g1) {
+            g1.launch_graph(ge1)?;
+        }
+        self.gpu0.launch_graph(&dg.g0)?;
+
+        self.state.token_history.extend_from_slice(tokens);
+        self.state.pos += t_len;
+        if self.weights.dflash2.is_some() {
+            self.dflash2_ingest_context(pos0, t_len)?;
+        }
+        Ok(true)
+    }
+
+    // -------------------------------------------------------------------------
+    // Core Forward Engine
+    // -------------------------------------------------------------------------
+
+    fn forward_chunk(
+        &mut self,
+        tokens: &[u32],
+        save_spec_snap: bool,
+        compute_last_logits: bool,
+        mut debug: Option<&mut DebugLayerDump>,
+    ) -> Result<()> {
+        let t_len = tokens.len();
+        debug_assert!(t_len >= 1 && t_len <= PREFILL_CHUNK);
+        let pos0 = self.state.pos;
+        let tc = &self.weights.cfg.text_config;
+        let eps = tc.rms_norm_eps as f32;
+        let theta = tc.rope_parameters.rope_theta as f32;
+
+        // 1. Gather embeddings in host RAM + kick off background Layer-1 PLE prefetch IMMEDIATELY!
+        let mut emb_u16 = Vec::with_capacity(t_len * HIDDEN_DIM);
+        self.weights.host.gather_embed_bf16(tokens, &mut emb_u16)?;
+        let ple_ids = self
+            .weights
+            .host
+            .compute_ple_ids(&self.state.token_history, tokens);
+        if let Some(d) = debug.as_deref_mut() {
+            d.embed_out = emb_u16.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+            d.layer1_ple_ids = ple_ids.clone();
+        }
+        self.weights.ple_prefetch.start(ple_ids);
+
+        // Append tokens to history now
+        self.state.token_history.extend_from_slice(tokens);
+
+        // Upload embed_bf16 via pinned staging buffer (zero-sync async H2D!) -> expand into [T, 4, 2048] streams!
+        {
+            let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
+            dst.copy_from_slice(&emb_u16);
+        }
+        self.gpu0.htod_async(
+            self.s0.embed_bf16.ptr,
+            &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+        )?;
+        self.gpu0.launch(
+            self.k0.hc_expand_streams_bf16,
+            (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.embed_bf16.ptr),
+                Arg::P(self.s0.streams.ptr),
+                Arg::I(t_len as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )?;
+
+        let df2_targets: Vec<usize> = self
+            .weights
+            .dflash2
+            .as_ref()
+            .map(|d| d.cfg.dflash_config.target_layer_ids.clone())
+            .unwrap_or_default();
+
+        // Track whether we already transitioned streams GPU0 -> GPU1 in PP2 mode
+        let mut pp_on_gpu1 = false;
+
+        let do_prof = self.profile && t_len <= MAX_EXCHANGE_TOKENS && self.profile_steps < 8;
+        let mut p_ple_ms = 0.0f64;
+        let mut p_hc_ms = 0.0f64;
+        let mut p_gdn_ms = 0.0f64;
+        let mut p_qsa_ms = 0.0f64;
+        let mut p_moe_ms = 0.0f64;
+        let mut p_t = Instant::now();
+        if do_prof {
+            self.gpu0.sync()?;
+            p_t = Instant::now();
+        }
+        let p_embed_ms = if do_prof { p_t.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
+
+        for l in 0..self.weights.layers.len() {
+            let dense_gpu = self.weights.layers[l].dense_gpu;
+
+            // PP2 handoff GPU0 -> GPU1 at split layer!
+            if self.cfg.topology == Topology::Pp2 && dense_gpu == 1 && !pp_on_gpu1 {
+                let g1 = self.gpu1.as_ref().unwrap();
+                let k1 = self.k1.as_ref().unwrap();
+                let s1 = self.s1_full.as_ref().unwrap();
+                let xch = self.xch.as_mut().unwrap();
+                let seq = xch.next_pp_seq(&self.gpu0, g1)?;
+                let n = (t_len * HC_DIM) as i32;
+                self.gpu0.launch(
+                    self.k0.copy_f32,
+                    ((n as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(self.s0.streams.ptr), Arg::P(xch.pp_streams_dev()), Arg::I(n)],
+                )?;
+                self.gpu0.write_value(xch.flag_pp_fwd_dev(), seq)?;
+                g1.wait_value(xch.flag_pp_fwd_dev(), seq)?;
+                g1.launch(
+                    k1.copy_f32,
+                    ((n as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(xch.pp_streams_dev()), Arg::P(s1.streams.ptr), Arg::I(n)],
+                )?;
+                pp_on_gpu1 = true;
+            }
+
+            // Layer-1 PLE injection (runs on GPU0 before Layer 1's attn_hyper_connection)
+            if self.weights.layers[l].ple.is_some() {
+                let ple_u16 = self.weights.ple_prefetch.wait()?;
+                if let Some(d) = debug.as_deref_mut() {
+                    d.layer1_ple_lookup =
+                        ple_u16.iter().map(|&u| bf16::from_bits(u).to_f32()).collect();
+                }
+                self.run_ple_layer(l, t_len, Some(&ple_u16), save_spec_snap, eps, debug.as_deref_mut())?;
+                if do_prof {
+                    self.gpu0.sync()?;
+                    p_ple_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                    p_t = Instant::now();
+                }
+            }
+
+            // Pick active dense GPU/kernels/scratch for this layer
+            if dense_gpu == 0 {
+                // --- Attention HC mix ---
+                Self::run_hc_mix(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &self.weights.layers[l].attn_hc,
+                    t_len,
+                    eps,
+                )?;
+                if do_prof {
+                    self.gpu0.sync()?;
+                    p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                    p_t = Instant::now();
+                }
+                if let Some(d) = debug.as_deref_mut() {
+                    if l == 0 {
+                        d.layer0_attn_in = self.gpu0.download(self.s0.mixed.ptr, t_len * HIDDEN_DIM)?;
+                    } else if l == 3 {
+                        d.layer3_qsa_in = self.gpu0.download(self.s0.mixed.ptr, t_len * HIDDEN_DIM)?;
+                    }
+                }
+
+                // --- GDN or QSA ---
+                match &self.weights.layers[l].attn {
+                    AttnWeights::Gdn(gw) => {
+                        let st = self.state.gdn[l].as_ref().unwrap();
+                        Self::run_gdn(
+                            &self.gpu0,
+                            &self.k0,
+                            &self.s0,
+                            gw,
+                            st,
+                            t_len,
+                            save_spec_snap,
+                            eps,
+                        )?;
+                        if do_prof {
+                            self.gpu0.sync()?;
+                            p_gdn_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                            p_t = Instant::now();
+                        }
+                    }
+                    AttnWeights::Qsa(qw) => {
+                        let st = self.state.qsa[l].as_ref().unwrap();
+                        Self::run_qsa(
+                            &self.gpu0,
+                            &self.k0,
+                            &self.s0,
+                            qw,
+                            st,
+                            pos0,
+                            0,
+                            None,
+                            t_len,
+                            theta,
+                            eps,
+                        )?;
+                        if do_prof {
+                            self.gpu0.sync()?;
+                            p_qsa_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                            p_t = Instant::now();
+                        }
+                    }
+                }
+                if let Some(d) = debug.as_deref_mut() {
+                    if l == 0 {
+                        d.layer0_gdn_out = self.gpu0.download(self.s0.sub_out.ptr, t_len * HIDDEN_DIM)?;
+                    } else if l == 3 {
+                        d.layer3_qsa_out = self.gpu0.download(self.s0.sub_out.ptr, t_len * HIDDEN_DIM)?;
+                    }
+                }
+
+                // --- Attention HC combine ---
+                self.gpu0.launch(
+                    self.k0.hc_combine,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.streams.ptr),
+                        Arg::P(self.s0.sub_out.ptr),
+                        Arg::P(self.s0.hc_post.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                )?;
+
+                // --- MLP HC mix ---
+                Self::run_hc_mix(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &self.weights.layers[l].mlp_hc,
+                    t_len,
+                    eps,
+                )?;
+                if do_prof {
+                    self.gpu0.sync()?;
+                    p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                    p_t = Instant::now();
+                }
+
+                // --- MoE + Shared Expert + Fused HC combine ---
+                self.run_moe_layer_gpu0(l, t_len, false)?;
+                if do_prof {
+                    self.gpu0.sync()?;
+                    p_moe_ms += p_t.elapsed().as_secs_f64() * 1e3;
+                    p_t = Instant::now();
+                }
+            } else {
+                // PP2 layer on GPU1 (all 256 experts on GPU1)
+                let g1 = self.gpu1.as_ref().unwrap();
+                let k1 = self.k1.as_ref().unwrap();
+                let s1 = self.s1_full.as_ref().unwrap();
+                Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps)?;
+                match &self.weights.layers[l].attn {
+                    AttnWeights::Gdn(gw) => {
+                        let st = self.state.gdn[l].as_ref().unwrap();
+                        Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, eps)?;
+                    }
+                    AttnWeights::Qsa(qw) => {
+                        let st = self.state.qsa[l].as_ref().unwrap();
+                        Self::run_qsa(g1, k1, s1, qw, st, pos0, 0, None, t_len, theta, eps)?;
+                    }
+                }
+                g1.launch(
+                    k1.hc_combine,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(s1.streams.ptr),
+                        Arg::P(s1.sub_out.ptr),
+                        Arg::P(s1.hc_post.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                )?;
+                Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].mlp_hc, t_len, eps)?;
+                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len)?;
+            }
+
+            // Capture DFlash2 target hidden states if hooked on this layer (SingleGpu, ExpertSplit, and PP2!)
+            if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l) {
+                let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
+                if dense_gpu == 0 {
+                    let dst = if is_pp2 {
+                        self.xch.as_ref().unwrap().pp_df2_taps_dev()
+                    } else {
+                        self.s0.df2_taps.ptr
+                    };
+                    self.gpu0.launch(
+                        self.k0.df2_tap_streams_mean,
+                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(self.s0.streams.ptr),
+                            Arg::P(dst),
+                            Arg::I(slot_idx as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(4),
+                        ],
+                    )?;
+                } else if is_pp2 {
+                    let g1 = self.gpu1.as_ref().unwrap();
+                    let k1 = self.k1.as_ref().unwrap();
+                    let s1 = self.s1_full.as_ref().unwrap();
+                    g1.launch(
+                        k1.df2_tap_streams_mean,
+                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(s1.streams.ptr),
+                            Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
+                            Arg::I(slot_idx as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(4),
+                        ],
+                    )?;
+                }
+            }
+
+            // Debug layer output captures
+            if let Some(d) = debug.as_deref_mut() {
+                if l == 0 || l == 1 || l == 3 || l == 39 {
+                    let v = if dense_gpu == 0 {
+                        self.gpu0.download(self.s0.streams.ptr, t_len * HC_DIM)?
+                    } else {
+                        self.gpu1
+                            .as_ref()
+                            .unwrap()
+                            .download(self.s1_full.as_ref().unwrap().streams.ptr, t_len * HC_DIM)?
+                    };
+                    match l {
+                        0 => d.layer0_out = v,
+                        1 => d.layer1_out = v,
+                        3 => d.layer3_out = v,
+                        39 => d.layer39_out = v,
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // PP2 handoff GPU1 -> GPU0 after Layer 39!
+        if pp_on_gpu1 {
+            let g1 = self.gpu1.as_ref().unwrap();
+            let k1 = self.k1.as_ref().unwrap();
+            let s1 = self.s1_full.as_ref().unwrap();
+            let xch = self.xch.as_mut().unwrap();
+            let seq = xch.next_pp_seq(&self.gpu0, g1)?;
+            let n = (t_len * HC_DIM) as i32;
+            g1.launch(
+                k1.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(s1.streams.ptr), Arg::P(xch.pp_streams_dev()), Arg::I(n)],
+            )?;
+            g1.write_value(xch.flag_pp_back_dev(), seq)?;
+            self.gpu0.wait_value(xch.flag_pp_back_dev(), seq)?;
+            self.gpu0.launch(
+                self.k0.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(xch.pp_streams_dev()), Arg::P(self.s0.streams.ptr), Arg::I(n)],
+            )?;
+            if !df2_targets.is_empty() {
+                let nt = (t_len * df2_targets.len() * HIDDEN_DIM) as i32;
+                self.gpu0.launch(
+                    self.k0.copy_f32,
+                    ((nt as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(xch.pp_df2_taps_dev()), Arg::P(self.s0.df2_taps.ptr), Arg::I(nt)],
+                )?;
+            }
+        }
+
+        // Feed target context into DFlash2 sliding-window KV cache if active
+        if self.weights.dflash2.is_some() {
+            self.dflash2_ingest_context(pos0, t_len)?;
+        }
+
+        self.state.pos += t_len;
+
+        // Final HC mixer + lm_head for last position if requested
+        if compute_last_logits {
+            Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, t_len, eps)?;
+            let last_mixed_ptr = self.s0.mixed.ptr + ((t_len - 1) * HIDDEN_DIM * 4) as u64;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &self.weights.lm_head,
+                last_mixed_ptr,
+                self.s0.logits.ptr,
+                1,
+            )?;
+        }
+        if do_prof {
+            self.gpu0.sync()?;
+            let p_head_ms = p_t.elapsed().as_secs_f64() * 1e3;
+            let tot = p_embed_ms + p_ple_ms + p_hc_ms + p_gdn_ms + p_qsa_ms + p_moe_ms + p_head_ms;
+            eprintln!(
+                "[Q4X_PROFILE step={} T={t_len}] total={tot:.2}ms | emb={p_embed_ms:.2} ple={p_ple_ms:.2} hc={p_hc_ms:.2} gdn={p_gdn_ms:.2} qsa={p_qsa_ms:.2} moe={p_moe_ms:.2} head+df2={p_head_ms:.2}",
+                self.profile_steps
+            );
+            self.profile_steps += 1;
+        }
+        Ok(())
+    }
+
+    fn run_final_head_all(&self, t_len: usize) -> Result<()> {
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
+        Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, t_len, eps)?;
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &self.weights.lm_head,
+            self.s0.mixed.ptr,
+            self.s0.logits.ptr,
+            t_len,
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Component Kernel Dispatchers
+    // -------------------------------------------------------------------------
+
+    fn run_linear(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        w: &WeightMat,
+        x_ptr: u64,
+        y_ptr: u64,
+        t_len: usize,
+    ) -> Result<()> {
+        Self::run_linear_opt(gpu, k, sc, w, x_ptr, y_ptr, t_len, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_linear_opt(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        w: &WeightMat,
+        x_ptr: u64,
+        y_ptr: u64,
+        t_len: usize,
+        preq8: bool,
+    ) -> Result<()> {
+        let rows = w.rows();
+        let cols = w.cols();
+        if t_len <= MAX_EXCHANGE_TOKENS {
+            match w {
+                WeightMat::Q8R { qs, d, .. } => {
+                    if !preq8 {
+                        let nb = t_len * (cols / 32);
+                        gpu.launch(
+                            k.quantize_f32_to_q8,
+                            ((nb as u32).div_ceil(4), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(x_ptr),
+                                Arg::P(sc.act_q8.ptr),
+                                Arg::P(sc.act_d8.ptr),
+                                Arg::I(t_len as i32),
+                                Arg::I(cols as i32),
+                            ],
+                        )?;
+                    }
+                    let gk = if t_len == 1 {
+                        k.gemv_q8r_dp4a_t1
+                    } else if t_len <= 8 {
+                        k.gemv_q8r_dp4a_t8
+                    } else {
+                        k.gemv_q8r_dp4a_t16
+                    };
+                    gpu.launch(
+                        gk,
+                        ((rows as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(qs.ptr),
+                            Arg::P(d.ptr),
+                            Arg::P(sc.act_q8.ptr),
+                            Arg::P(sc.act_d8.ptr),
+                            Arg::P(y_ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                            Arg::I(t_len as i32),
+                            Arg::I(cols as i32),
+                            Arg::I(rows as i32),
+                        ],
+                    )
+                }
+                WeightMat::Bf16 { w: wb, .. } => gpu.launch(
+                    k.gemv_bf16,
+                    ((rows as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(wb.ptr),
+                        Arg::P(x_ptr),
+                        Arg::P(y_ptr),
+                        Arg::I(rows as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(t_len as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(rows as i32),
+                    ],
+                ),
+                WeightMat::Int4G128 {
+                    qweight,
+                    scales,
+                    zeros,
+                    ..
+                } => gpu.launch(
+                    k.gemv_int4_g128,
+                    ((rows as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(qweight.ptr),
+                        Arg::P(scales.ptr),
+                        Arg::P(zeros.as_ref().map_or(0, |z| z.ptr)),
+                        Arg::P(x_ptr),
+                        Arg::P(y_ptr),
+                        Arg::I(rows as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(t_len as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(rows as i32),
+                    ],
+                ),
+                WeightMat::Trellis {
+                    packed,
+                    suh,
+                    svh,
+                    k2,
+                    cb,
+                    ..
+                } => {
+                    // had128(x * suh) -> trellis_gemv_inner -> had128(y) * svh
+                    gpu.launch(
+                        k.had128_f32,
+                        (((t_len * (cols / 128)) as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(x_ptr),
+                            Arg::P(suh.ptr),
+                            Arg::P(0),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::I(t_len as i32),
+                            Arg::I(cols as i32),
+                        ],
+                    )?;
+                    gpu.launch(
+                        k.trellis_gemv_inner,
+                        ((rows / 64) as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(packed.ptr),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(y_ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                            Arg::I(t_len as i32),
+                            Arg::I(cols as i32),
+                            Arg::I(rows as i32),
+                            Arg::I(*k2),
+                            Arg::I(*cb),
+                        ],
+                    )?;
+                    gpu.launch(
+                        k.had128_f32,
+                        (((t_len * (rows / 128)) as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(y_ptr),
+                            Arg::P(0),
+                            Arg::P(svh.ptr),
+                            Arg::P(y_ptr),
+                            Arg::I(t_len as i32),
+                            Arg::I(rows as i32),
+                        ],
+                    )
+                }
+            }
+        } else {
+            // Prefill cuBLAS tensor-core path (`t_len > 16`)
+            match w {
+                WeightMat::Bf16 { w: wb, .. } => {
+                    gpu.launch(
+                        k.f32_to_bf16_vec,
+                        (((t_len * cols) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(x_ptr),
+                            Arg::P(sc.mixed_bf16.ptr),
+                            Arg::I((t_len * cols) as i32),
+                        ],
+                    )?;
+                    gpu.gemm_bf16(sc.mixed_bf16.ptr, wb.ptr, y_ptr, t_len, cols, rows, rows)
+                }
+                WeightMat::Q8R { qs, d, .. } => {
+                    // For huge lm_head (rows=248320) fallback to chunked GEMV; dense matrices (<=8192x2048) fit in w_dequant_f16!
+                    if rows * cols * 2 > sc.w_dequant_f16.bytes {
+                        let mut off = 0;
+                        while off < t_len {
+                            let sub = (t_len - off).min(MAX_EXCHANGE_TOKENS);
+                            Self::run_linear(
+                                gpu,
+                                k,
+                                sc,
+                                w,
+                                x_ptr + (off * cols * 4) as u64,
+                                y_ptr + (off * rows * 4) as u64,
+                                sub,
+                            )?;
+                            off += sub;
+                        }
+                        return Ok(());
+                    }
+                    gpu.launch(
+                        k.f32_to_f16_vec,
+                        (((t_len * cols) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(x_ptr),
+                            Arg::P(sc.mixed_f16.ptr),
+                            Arg::I((t_len * cols) as i32),
+                        ],
+                    )?;
+                    let nvecs = (rows * cols) / 16;
+                    gpu.launch(
+                        k.dequant_q8r_f16,
+                        ((nvecs as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(qs.ptr),
+                            Arg::P(d.ptr),
+                            Arg::P(sc.w_dequant_f16.ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                        ],
+                    )?;
+                    gpu.gemm_f16(
+                        sc.mixed_f16.ptr,
+                        sc.w_dequant_f16.ptr,
+                        y_ptr,
+                        t_len,
+                        cols,
+                        rows,
+                        rows,
+                    )
+                }
+                WeightMat::Int4G128 {
+                    qweight,
+                    scales,
+                    zeros,
+                    ..
+                } => {
+                    gpu.launch(
+                        k.f32_to_f16_vec,
+                        (((t_len * cols) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(x_ptr),
+                            Arg::P(sc.mixed_f16.ptr),
+                            Arg::I((t_len * cols) as i32),
+                        ],
+                    )?;
+                    let nvecs = (rows * cols) / 16;
+                    gpu.launch(
+                        k.dequant_int4_g128_f16,
+                        ((nvecs as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(qweight.ptr),
+                            Arg::P(scales.ptr),
+                            Arg::P(zeros.as_ref().map_or(0, |z| z.ptr)),
+                            Arg::P(sc.w_dequant_f16.ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                        ],
+                    )?;
+                    gpu.gemm_f16(
+                        sc.mixed_f16.ptr,
+                        sc.w_dequant_f16.ptr,
+                        y_ptr,
+                        t_len,
+                        cols,
+                        rows,
+                        rows,
+                    )
+                }
+                WeightMat::Trellis {
+                    packed,
+                    suh,
+                    svh,
+                    k2,
+                    cb,
+                    ..
+                } => {
+                    gpu.launch(
+                        k.had128_f32,
+                        (((t_len * (cols / 128)) as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(x_ptr),
+                            Arg::P(suh.ptr),
+                            Arg::P(0),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::I(t_len as i32),
+                            Arg::I(cols as i32),
+                        ],
+                    )?;
+                    gpu.launch(
+                        k.f32_to_f16_vec,
+                        (((t_len * cols) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(sc.mixed_f16.ptr),
+                            Arg::I((t_len * cols) as i32),
+                        ],
+                    )?;
+                    gpu.launch(
+                        k.trellis_dequant_nk_f16,
+                        ((rows / 64) as u32, (cols / 16) as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(packed.ptr),
+                            Arg::P(sc.w_dequant_f16.ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                            Arg::I(*k2),
+                            Arg::I(*cb),
+                        ],
+                    )?;
+                    gpu.gemm_f16(
+                        sc.mixed_f16.ptr,
+                        sc.w_dequant_f16.ptr,
+                        y_ptr,
+                        t_len,
+                        cols,
+                        rows,
+                        rows,
+                    )?;
+                    gpu.launch(
+                        k.had128_f32,
+                        (((t_len * (rows / 128)) as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(y_ptr),
+                            Arg::P(0),
+                            Arg::P(svh.ptr),
+                            Arg::P(y_ptr),
+                            Arg::I(t_len as i32),
+                            Arg::I(rows as i32),
+                        ],
+                    )
+                }
+            }
+        }
+    }
+
+    fn run_bf16_linear(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        w_bf16: u64,
+        rows: usize,
+        cols: usize,
+        x_ptr: u64,
+        y_ptr: u64,
+        t_len: usize,
+    ) -> Result<()> {
+        if t_len <= MAX_EXCHANGE_TOKENS {
+            gpu.launch(
+                k.gemv_bf16,
+                ((rows as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(w_bf16),
+                    Arg::P(x_ptr),
+                    Arg::P(y_ptr),
+                    Arg::I(rows as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(t_len as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(rows as i32),
+                ],
+            )
+        } else {
+            gpu.launch(
+                k.f32_to_bf16_vec,
+                (((t_len * cols) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(x_ptr),
+                    Arg::P(sc.mixed_bf16.ptr),
+                    Arg::I((t_len * cols) as i32),
+                ],
+            )?;
+            gpu.gemm_bf16(sc.mixed_bf16.ptr, w_bf16, y_ptr, t_len, cols, rows, rows)
+        }
+    }
+
+    fn run_hc_mix(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        hc: &HcWeights,
+        t_len: usize,
+        eps: f32,
+    ) -> Result<()> {
+        let both_bf16 = matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
+        let need_bf16 = both_bf16 && t_len > MAX_EXCHANGE_TOKENS;
+        gpu.launch(
+            k.hc_grouped_norm,
+            (t_len as u32, 4, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.streams.ptr),
+                Arg::P(hc.hc_norm.ptr),
+                Arg::P(sc.hc_normed.ptr),
+                Arg::P(if need_bf16 { sc.hc_normed_bf16.ptr } else { 0 }),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+                Arg::F(eps),
+            ],
+        )?;
+
+        if let (WeightMat::Bf16 { w: w_down, .. }, WeightMat::Bf16 { w: w_up, .. }) =
+            (&hc.down, &hc.up)
+        {
+            if t_len <= MAX_EXCHANGE_TOKENS {
+                let inj_ptr = hc.inject.as_ref().map_or(0, |b| b.ptr);
+                let total_rows = 256 + if inj_ptr != 0 { 4 } else { 0 };
+                gpu.launch(
+                    k.hc_down_inject_decode,
+                    (total_rows as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(w_down.ptr),
+                        Arg::P(inj_ptr),
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                        Arg::I(t_len as i32),
+                        Arg::I(HC_DIM as i32),
+                        Arg::I(256),
+                        Arg::I(4),
+                    ],
+                )?;
+                return gpu.launch(
+                    k.hc_up_mix_decode,
+                    ((HIDDEN_DIM as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(w_up.ptr),
+                        Arg::P(sc.mixed.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(256),
+                        Arg::I(4),
+                    ],
+                );
+            } else {
+                // Prefill cuBLAS BF16 GEMM path
+                gpu.gemm_bf16(
+                    sc.hc_normed_bf16.ptr,
+                    w_down.ptr,
+                    sc.hc_lo.ptr,
+                    t_len,
+                    HC_DIM,
+                    256,
+                    256,
+                )?;
+                gpu.launch(
+                    k.hc_silu_div_bf16,
+                    (((t_len * 256) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::P(sc.hc_lo_bf16.ptr),
+                        Arg::I((t_len * 256) as i32),
+                        Arg::F(0.25),
+                    ],
+                )?;
+                if let Some(inj) = &hc.inject {
+                    gpu.gemm_bf16(
+                        sc.hc_normed_bf16.ptr,
+                        inj.ptr,
+                        sc.hc_post.ptr,
+                        t_len,
+                        HC_DIM,
+                        4,
+                        4,
+                    )?;
+                    gpu.launch(
+                        k.hc_post_act_inplace,
+                        (((t_len * 4) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_post.ptr),
+                            Arg::I((t_len * 4) as i32),
+                            Arg::F(0.25),
+                        ],
+                    )?;
+                }
+                gpu.gemm_bf16(
+                    sc.hc_lo_bf16.ptr,
+                    w_up.ptr,
+                    sc.hc_up_out.ptr,
+                    t_len,
+                    256,
+                    HC_DIM,
+                    HC_DIM,
+                )?;
+                return gpu.launch(
+                    k.hc_apply_up_mix,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_up_out.ptr),
+                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(sc.mixed.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                );
+            }
+        }
+
+        // Generic Q8_0 / quantized HC path (works for both decode and prefill!)
+        Self::run_linear(gpu, k, sc, &hc.down, sc.hc_normed.ptr, sc.hc_lo.ptr, t_len)?;
+        gpu.launch(
+            k.hc_silu_div_f32,
+            (((t_len * 256) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.hc_lo.ptr),
+                Arg::I((t_len * 256) as i32),
+                Arg::F(0.25),
+            ],
+        )?;
+        if let Some(inj) = &hc.inject {
+            Self::run_bf16_linear(
+                gpu,
+                k,
+                sc,
+                inj.ptr,
+                4,
+                HC_DIM,
+                sc.hc_normed.ptr,
+                sc.hc_post.ptr,
+                t_len,
+            )?;
+            gpu.launch(
+                k.hc_post_act_inplace,
+                (((t_len * 4) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(sc.hc_post.ptr),
+                    Arg::I((t_len * 4) as i32),
+                    Arg::F(0.25),
+                ],
+            )?;
+        }
+        Self::run_linear(gpu, k, sc, &hc.up, sc.hc_lo.ptr, sc.hc_up_out.ptr, t_len)?;
+        gpu.launch(
+            k.hc_apply_up_mix,
+            (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.hc_up_out.ptr),
+                Arg::P(sc.hc_normed.ptr),
+                Arg::P(sc.mixed.ptr),
+                Arg::I(t_len as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )
+    }
+
+    fn run_ple_layer(
+        &mut self,
+        l: usize,
+        t_len: usize,
+        ple_u16: Option<&[u16]>,
+        save_spec_snap: bool,
+        eps: f32,
+        debug: Option<&mut DebugLayerDump>,
+    ) -> Result<()> {
+        let pw = self.weights.layers[l].ple.as_ref().unwrap();
+        if let Some(u16s) = ple_u16 {
+            {
+                let dst = &mut self.ple_stage.as_mut_slice::<u16>()[..u16s.len()];
+                dst.copy_from_slice(u16s);
+            }
+            self.gpu0.htod_async(
+                self.s0.ple_emb_bf16.ptr,
+                &self.ple_stage.as_slice::<u16>()[..u16s.len()],
+            )?;
+        }
+
+        if t_len <= MAX_EXCHANGE_TOKENS {
+            // Convert bf16 -> f32 for gemv_bf16
+            self.gpu0.launch(
+                self.k0.bf16_to_f32_vec,
+                (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.ple_emb_bf16.ptr),
+                    Arg::P(self.s0.ple_emb_f32.ptr),
+                    Arg::I((t_len * HIDDEN_DIM) as i32),
+                ],
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                pw.key_proj.ptr,
+                HC_DIM,
+                HIDDEN_DIM,
+                self.s0.ple_emb_f32.ptr,
+                self.s0.ple_key.ptr,
+                t_len,
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                pw.value_proj.ptr,
+                HIDDEN_DIM,
+                HIDDEN_DIM,
+                self.s0.ple_emb_f32.ptr,
+                self.s0.ple_val.ptr,
+                t_len,
+            )?;
+        } else {
+            self.gpu0.gemm_bf16(
+                self.s0.ple_emb_bf16.ptr,
+                pw.key_proj.ptr,
+                self.s0.ple_key.ptr,
+                t_len,
+                HIDDEN_DIM,
+                HC_DIM,
+                HC_DIM,
+            )?;
+            self.gpu0.gemm_bf16(
+                self.s0.ple_emb_bf16.ptr,
+                pw.value_proj.ptr,
+                self.s0.ple_val.ptr,
+                t_len,
+                HIDDEN_DIM,
+                HIDDEN_DIM,
+                HIDDEN_DIM,
+            )?;
+        }
+
+        self.gpu0.launch(
+            self.k0.ple_gate_and_norm,
+            (t_len as u32, 4, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_key.ptr),
+                Arg::P(self.s0.ple_val.ptr),
+                Arg::P(self.s0.streams.ptr),
+                Arg::P(pw.norm_key.ptr),
+                Arg::P(pw.norm_query.ptr),
+                Arg::P(pw.norm_conv.ptr),
+                Arg::P(self.s0.ple_gated.ptr),
+                Arg::P(self.s0.ple_conv_in.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+                Arg::F(eps),
+            ],
+        )?;
+
+        // Capture streams before PLE add if debug requested (so we can report exact `layer1_ple_out`!)
+        let pre_streams = if debug.is_some() {
+            Some(self.gpu0.download::<f32>(self.s0.streams.ptr, t_len * HC_DIM)?)
+        } else {
+            None
+        };
+
+        self.gpu0.launch(
+            self.k0.ple_dilated_conv_residual,
+            (((t_len * HC_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.state.ple_hist.ptr),
+                Arg::P(self.s0.ple_conv_in.ptr),
+                Arg::P(pw.conv1d.ptr),
+                Arg::P(self.s0.ple_gated.ptr),
+                Arg::P(self.s0.streams.ptr),
+                Arg::I(t_len as i32),
+                Arg::I(HC_DIM as i32),
+            ],
+        )?;
+
+        if let (Some(d), Some(pre)) = (debug, pre_streams) {
+            let post: Vec<f32> = self.gpu0.download(self.s0.streams.ptr, t_len * HC_DIM)?;
+            d.layer1_ple_out = post.iter().zip(pre.iter()).map(|(a, b)| a - b).collect();
+        }
+
+        self.gpu0.launch(
+            self.k0.ple_history_advance,
+            ((HC_DIM as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.state.ple_hist.ptr),
+                Arg::P(self.s0.ple_conv_in.ptr),
+                Arg::P(if save_spec_snap {
+                    self.state.ple_hsnap.ptr
+                } else {
+                    0
+                }),
+                Arg::I(t_len as i32),
+                Arg::I(HC_DIM as i32),
+            ],
+        )
+    }
+
+    fn run_gdn(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        w: &GdnWeights,
+        st: &crate::state::GdnLayerState,
+        t_len: usize,
+        save_spec_snap: bool,
+        eps: f32,
+    ) -> Result<()> {
+        Self::run_linear(gpu, k, sc, &w.in_proj_qkv, sc.mixed.ptr, sc.gdn_qkv.ptr, t_len)?;
+        let qkv_is_q8 = matches!(w.in_proj_qkv, WeightMat::Q8R { .. });
+        Self::run_linear_opt(gpu, k, sc, &w.in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
+        Self::run_bf16_linear(
+            gpu,
+            k,
+            sc,
+            w.in_proj_a.ptr,
+            GDN_NV,
+            HIDDEN_DIM,
+            sc.mixed.ptr,
+            sc.gdn_a.ptr,
+            t_len,
+        )?;
+        Self::run_bf16_linear(
+            gpu,
+            k,
+            sc,
+            w.in_proj_b.ptr,
+            GDN_NV,
+            HIDDEN_DIM,
+            sc.mixed.ptr,
+            sc.gdn_b.ptr,
+            t_len,
+        )?;
+
+        gpu.launch(
+            k.gdn_conv1d_silu,
+            ((GDN_CONV_CH as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.gdn_qkv.ptr),
+                Arg::P(w.conv1d.ptr),
+                Arg::P(st.conv_hist.ptr),
+                Arg::P(sc.gdn_qkv_conv.ptr),
+                Arg::P(if save_spec_snap { st.snap_conv.ptr } else { 0 }),
+                Arg::I(t_len as i32),
+            ],
+        )?;
+
+        gpu.launch(
+            k.gdn_l2norm_qk,
+            (t_len as u32, 32, 1),
+            128,
+            0,
+            &[Arg::P(sc.gdn_qkv_conv.ptr), Arg::F(eps)],
+        )?;
+
+        gpu.launch(
+            k.gdn_recurrent_f16,
+            ((GDN_NV * 4) as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(sc.gdn_qkv_conv.ptr),
+                Arg::P(sc.gdn_a.ptr),
+                Arg::P(sc.gdn_b.ptr),
+                Arg::P(w.a_log.ptr),
+                Arg::P(w.dt_bias.ptr),
+                Arg::P(st.s_f16.ptr),
+                Arg::P(sc.gdn_o.ptr),
+                Arg::P(if save_spec_snap { st.snap_s.ptr } else { 0 }),
+                Arg::I(t_len as i32),
+            ],
+        )?;
+
+        gpu.launch(
+            k.gdn_gated_rmsnorm_sigmoid,
+            (t_len as u32, GDN_NV as u32, 1),
+            GDN_HD as u32,
+            0,
+            &[
+                Arg::P(sc.gdn_o.ptr),
+                Arg::P(sc.gdn_z.ptr),
+                Arg::P(w.norm.ptr),
+                Arg::P(sc.gdn_y.ptr),
+                Arg::F(eps),
+            ],
+        )?;
+
+        Self::run_linear(gpu, k, sc, &w.out_proj, sc.gdn_y.ptr, sc.sub_out.ptr, t_len)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_qsa(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        w: &QsaWeights,
+        st: &crate::state::QsaLayerState,
+        pos0: usize,
+        pos_ptr: u64,
+        force_sparse: Option<bool>,
+        t_len: usize,
+        theta: f32,
+        eps: f32,
+    ) -> Result<()> {
+        let max_ctx = st.idx_raw_k.bytes / (QSA_IDX_HD * 2);
+        let max_blocks = (max_ctx / QSA_POOL).max(1);
+
+        // 1. Project Q_full, K, V, and Indexer QK
+        Self::run_linear(gpu, k, sc, &w.q_proj, sc.mixed.ptr, sc.qsa_q_full.ptr, t_len)?;
+        let q_is_q8 = matches!(w.q_proj, WeightMat::Q8R { .. });
+        Self::run_linear_opt(gpu, k, sc, &w.k_proj, sc.mixed.ptr, sc.qsa_k.ptr, t_len, q_is_q8)?;
+        let k_is_q8 = q_is_q8 || matches!(w.k_proj, WeightMat::Q8R { .. });
+        Self::run_linear_opt(gpu, k, sc, &w.v_proj, sc.mixed.ptr, sc.qsa_v.ptr, t_len, k_is_q8)?;
+        Self::run_bf16_linear(
+            gpu,
+            k,
+            sc,
+            w.idx_qk_proj.ptr,
+            640,
+            HIDDEN_DIM,
+            sc.mixed.ptr,
+            sc.qsa_idx_qk.ptr,
+            t_len,
+        )?;
+
+        // 2. Norm + partial RoPE on Q, append K/V to cache
+        gpu.launch(
+            k.qsa_prep_q,
+            (t_len as u32, QSA_NH as u32, 1),
+            QSA_HD as u32,
+            0,
+            &[
+                Arg::P(sc.qsa_q_full.ptr),
+                Arg::P(w.q_norm.ptr),
+                Arg::P(sc.qsa_q.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+        gpu.launch(
+            k.qsa_append_kv,
+            (t_len as u32, QSA_NKV as u32, 1),
+            QSA_HD as u32,
+            0,
+            &[
+                Arg::P(sc.qsa_k.ptr),
+                Arg::P(sc.qsa_v.ptr),
+                Arg::P(w.k_norm.ptr),
+                Arg::P(st.k_cache.ptr),
+                Arg::P(st.v_cache.ptr),
+                Arg::P(st.k_scales.ptr),
+                Arg::P(st.v_scales.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::I(max_ctx as i32),
+                Arg::I(st.kv_mode.as_i32()),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+
+        // 3. 4-head MQA Indexer: prep Q + store raw K + pool newly completed 4-token blocks
+        gpu.launch(
+            k.qsa_indexer_prep_qk,
+            (t_len as u32, 5, 1),
+            QSA_IDX_HD as u32,
+            0,
+            &[
+                Arg::P(sc.qsa_idx_qk.ptr),
+                Arg::P(w.idx_q_ln.ptr),
+                Arg::P(sc.qsa_idx_q.ptr),
+                Arg::P(st.idx_raw_k.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::I(max_ctx as i32),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+
+        if pos_ptr != 0 {
+            let max_pool_blocks = (t_len + QSA_POOL - 1) / QSA_POOL;
+            gpu.launch(
+                k.qsa_indexer_pool_blocks,
+                (max_pool_blocks as u32, 1, 1),
+                QSA_IDX_HD as u32,
+                0,
+                &[
+                    Arg::P(st.idx_raw_k.ptr),
+                    Arg::P(w.idx_k_ln.ptr),
+                    Arg::P(st.idx_pooled_k.ptr),
+                    Arg::I(0),
+                    Arg::P(pos_ptr),
+                    Arg::I(t_len as i32),
+                    Arg::F(theta),
+                    Arg::F(eps),
+                ],
+            )?;
+        } else {
+            let b_start = pos0 / QSA_POOL;
+            let b_end = (pos0 + t_len) / QSA_POOL;
+            if b_end > b_start {
+                gpu.launch(
+                    k.qsa_indexer_pool_blocks,
+                    ((b_end - b_start) as u32, 1, 1),
+                    QSA_IDX_HD as u32,
+                    0,
+                    &[
+                        Arg::P(st.idx_raw_k.ptr),
+                        Arg::P(w.idx_k_ln.ptr),
+                        Arg::P(st.idx_pooled_k.ptr),
+                        Arg::I(b_start as i32),
+                        Arg::P(0),
+                        Arg::I(t_len as i32),
+                        Arg::F(theta),
+                        Arg::F(eps),
+                    ],
+                )?;
+            }
+        }
+
+        // Only run indexer scoring + top-512 block selection when sequence exceeds budget (2048)!
+        let max_vis_blocks = (pos0 + t_len) / QSA_POOL;
+        let use_sparse = force_sparse.unwrap_or(max_vis_blocks > 512);
+        if use_sparse {
+            let score_blocks = if pos_ptr != 0 { max_blocks } else { max_vis_blocks };
+            gpu.launch(
+                k.qsa_indexer_score,
+                ((score_blocks as u32).div_ceil(128), t_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.qsa_idx_q.ptr),
+                    Arg::P(st.idx_pooled_k.ptr),
+                    Arg::P(sc.qsa_scores.ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::P(pos_ptr),
+                    Arg::I(max_blocks as i32),
+                ],
+            )?;
+            gpu.launch(
+                k.qsa_indexer_select,
+                (t_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(sc.qsa_scores.ptr),
+                    Arg::P(sc.qsa_sel_pos.ptr),
+                    Arg::P(sc.qsa_n_sel.ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::P(pos_ptr),
+                    Arg::I(max_blocks as i32),
+                ],
+            )?;
+        }
+
+        // 4. Split-KV Multi-Query Attention + Reduce + Fused Q Sigmoid Gate
+        let n_splits = if pos_ptr != 0 {
+            if use_sparse {
+                QSA_MAX_SPLITS.min(8)
+            } else {
+                4
+            }
+        } else {
+            let attended_est = if use_sparse { 2052 } else { pos0 + t_len };
+            if t_len >= 16 {
+                2
+            } else if attended_est >= 512 {
+                QSA_MAX_SPLITS.min(8)
+            } else if attended_est >= 128 {
+                4
+            } else {
+                1
+            }
+        };
+
+        gpu.launch(
+            k.qsa_attn_splitkv,
+            (n_splits as u32, QSA_NH as u32, t_len as u32),
+            QSA_HD as u32,
+            0,
+            &[
+                Arg::P(sc.qsa_q.ptr),
+                Arg::P(st.k_cache.ptr),
+                Arg::P(st.v_cache.ptr),
+                Arg::P(st.k_scales.ptr),
+                Arg::P(st.v_scales.ptr),
+                Arg::P(if use_sparse { sc.qsa_sel_pos.ptr } else { 0 }),
+                Arg::P(if use_sparse { sc.qsa_n_sel.ptr } else { 0 }),
+                Arg::P(sc.qsa_part_o.ptr),
+                Arg::P(sc.qsa_part_m.ptr),
+                Arg::P(sc.qsa_part_l.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::I(n_splits as i32),
+                Arg::I(st.kv_mode.as_i32()),
+            ],
+        )?;
+
+        gpu.launch(
+            k.qsa_attn_reduce_gate,
+            (t_len as u32, QSA_NH as u32, 1),
+            QSA_HD as u32,
+            0,
+            &[
+                Arg::P(sc.qsa_part_o.ptr),
+                Arg::P(sc.qsa_part_m.ptr),
+                Arg::P(sc.qsa_part_l.ptr),
+                Arg::P(sc.qsa_q_full.ptr),
+                Arg::P(sc.qsa_attn_out.ptr),
+                Arg::I(n_splits as i32),
+            ],
+        )?;
+
+        Self::run_linear(
+            gpu,
+            k,
+            sc,
+            &w.o_proj,
+            sc.qsa_attn_out.ptr,
+            sc.sub_out.ptr,
+            t_len,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_expert_pool(
+        gpu: &Gpu,
+        k: &Kernels,
+        pool: &LayerExpertPool,
+        sel_ptr: u64,
+        wts_ptr: u64,
+        x_ptr: u64,
+        xq_ptr: u64,
+        xd_ptr: u64,
+        xq_prequantized: bool,
+        h_ptr: u64,
+        hq_ptr: u64,
+        hd_ptr: u64,
+        x_had_ptr: u64,
+        gu_inner_ptr: u64,
+        dn_inner_ptr: u64,
+        n_uniq_ptr: u64,
+        uniq_e_ptr: u64,
+        uniq_cnt_ptr: u64,
+        uniq_slots_ptr: u64,
+        y_out_ptr: u64,
+        t_len: usize,
+    ) -> Result<()> {
+        debug_assert!(t_len >= 1 && t_len <= MAX_EXCHANGE_TOKENS);
+        let inter = 512i32;
+        let dim = HIDDEN_DIM as i32;
+        let mut wrote_y = false;
+
+        // Unique-expert batching for `T > 1` (M=8 DFlash2 verify & M=16 prefill slices!):
+        // compacts active resident experts so every expert's weights are read ONCE from HBM!
+        let use_grouped = t_len > 1 && (pool.has_trellis || pool.has_q8);
+        if use_grouped {
+            gpu.launch(
+                k.moe_group_unique_experts,
+                (1, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(n_uniq_ptr),
+                    Arg::P(uniq_e_ptr),
+                    Arg::P(uniq_cnt_ptr),
+                    Arg::P(uniq_slots_ptr),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+        }
+
+        if pool.has_q8 {
+            if !xq_prequantized {
+                let nb_x = t_len * (HIDDEN_DIM / 32);
+                gpu.launch(
+                    k.quantize_f32_to_q8,
+                    ((nb_x as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_ptr),
+                        Arg::P(xq_ptr),
+                        Arg::P(xd_ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(dim),
+                    ],
+                )?;
+            }
+            if use_grouped {
+                gpu.launch(
+                    k.moe_gu_q8_dp4a_grouped,
+                    ((inter as u32).div_ceil(4), (t_len * MAX_TOPK) as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(n_uniq_ptr),
+                        Arg::P(uniq_e_ptr),
+                        Arg::P(uniq_cnt_ptr),
+                        Arg::P(uniq_slots_ptr),
+                        Arg::P(wts_ptr),
+                        Arg::P(xq_ptr),
+                        Arg::P(xd_ptr),
+                        Arg::P(h_ptr),
+                        Arg::I(inter),
+                        Arg::I(dim),
+                    ],
+                )?;
+            } else {
+                gpu.launch(
+                    k.moe_gu_q8_dp4a,
+                    ((inter as u32).div_ceil(4), MAX_TOPK as u32, t_len as u32),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(sel_ptr),
+                        Arg::P(wts_ptr),
+                        Arg::P(xq_ptr),
+                        Arg::P(xd_ptr),
+                        Arg::P(h_ptr),
+                        Arg::I(inter),
+                        Arg::I(dim),
+                    ],
+                )?;
+            }
+            let nb_h = t_len * MAX_TOPK * (512 / 32);
+            gpu.launch(
+                k.quantize_f32_to_q8,
+                ((nb_h as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(h_ptr),
+                    Arg::P(hq_ptr),
+                    Arg::P(hd_ptr),
+                    Arg::I((t_len * MAX_TOPK) as i32),
+                    Arg::I(inter),
+                ],
+            )?;
+            gpu.launch(
+                k.moe_down_q8_dp4a,
+                ((dim as u32).div_ceil(4), t_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(hq_ptr),
+                    Arg::P(hd_ptr),
+                    Arg::P(y_out_ptr),
+                    Arg::I(inter),
+                    Arg::I(dim),
+                ],
+            )?;
+            wrote_y = true;
+        }
+
+        if pool.has_other_non_trellis {
+            gpu.launch(
+                k.moe_gu_dense_or_q8,
+                ((inter as u32).div_ceil(4), MAX_TOPK as u32, t_len as u32),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(wts_ptr),
+                    Arg::P(x_ptr),
+                    Arg::P(h_ptr),
+                    Arg::I(inter),
+                    Arg::I(dim),
+                ],
+            )?;
+            gpu.launch(
+                k.moe_down_dense_or_q8,
+                ((dim as u32).div_ceil(4), t_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(h_ptr),
+                    Arg::P(y_out_ptr),
+                    Arg::I(inter),
+                    Arg::I(dim),
+                ],
+            )?;
+            wrote_y = true;
+        }
+
+        if pool.has_trellis {
+            gpu.launch(
+                k.moe_trellis_prep_x,
+                ((HIDDEN_DIM / 128 / 4) as u32, MAX_TOPK as u32, t_len as u32),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(x_ptr),
+                    Arg::P(x_had_ptr),
+                    Arg::I(dim),
+                ],
+            )?;
+            if use_grouped {
+                gpu.launch(
+                    k.moe_trellis_inner_grouped,
+                    ((1024 / 16) as u32, (t_len * MAX_TOPK) as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(n_uniq_ptr),
+                        Arg::P(uniq_e_ptr),
+                        Arg::P(uniq_cnt_ptr),
+                        Arg::P(uniq_slots_ptr),
+                        Arg::P(x_had_ptr),
+                        Arg::P(gu_inner_ptr),
+                        Arg::I(1024),
+                        Arg::I(dim),
+                        Arg::I(0),
+                    ],
+                )?;
+            } else {
+                gpu.launch(
+                    k.moe_trellis_inner_m1,
+                    ((1024 / 16) as u32, MAX_TOPK as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(sel_ptr),
+                        Arg::P(x_had_ptr),
+                        Arg::P(gu_inner_ptr),
+                        Arg::I(1024),
+                        Arg::I(dim),
+                        Arg::I(0),
+                    ],
+                )?;
+            }
+            gpu.launch(
+                k.moe_trellis_swiglu_prep_dn,
+                (MAX_TOPK as u32, t_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(wts_ptr),
+                    Arg::P(gu_inner_ptr),
+                    Arg::P(h_ptr),
+                    Arg::I(inter),
+                ],
+            )?;
+            if use_grouped {
+                gpu.launch(
+                    k.moe_trellis_inner_grouped,
+                    ((HIDDEN_DIM / 16) as u32, (t_len * MAX_TOPK) as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(n_uniq_ptr),
+                        Arg::P(uniq_e_ptr),
+                        Arg::P(uniq_cnt_ptr),
+                        Arg::P(uniq_slots_ptr),
+                        Arg::P(h_ptr),
+                        Arg::P(dn_inner_ptr),
+                        Arg::I(dim),
+                        Arg::I(inter),
+                        Arg::I(1),
+                    ],
+                )?;
+            } else {
+                gpu.launch(
+                    k.moe_trellis_inner_m1,
+                    ((HIDDEN_DIM / 16) as u32, MAX_TOPK as u32, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(sel_ptr),
+                        Arg::P(h_ptr),
+                        Arg::P(dn_inner_ptr),
+                        Arg::I(dim),
+                        Arg::I(inter),
+                        Arg::I(1),
+                    ],
+                )?;
+            }
+            gpu.launch(
+                k.moe_trellis_down_reduce,
+                ((HIDDEN_DIM / 512) as u32, t_len as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(pool.slots_dev.ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(dn_inner_ptr),
+                    Arg::P(y_out_ptr),
+                    Arg::I(dim),
+                    Arg::I(if wrote_y { 1 } else { 0 }),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn run_shared_expert(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        layer: &LayerWeights,
+        t_len: usize,
+        x_preq8: bool,
+    ) -> Result<()> {
+        let sh = &layer.shared;
+        Self::run_linear_opt(gpu, k, sc, &sh.gate_proj, sc.mixed.ptr, sc.sh_gate.ptr, t_len, x_preq8)?;
+        let g_is_q8 = x_preq8 || matches!(sh.gate_proj, WeightMat::Q8R { .. });
+        Self::run_linear_opt(gpu, k, sc, &sh.up_proj, sc.mixed.ptr, sc.sh_up.ptr, t_len, g_is_q8)?;
+        gpu.launch(
+            k.swiglu_f32,
+            (((t_len * 512) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.sh_gate.ptr),
+                Arg::P(sc.sh_up.ptr),
+                Arg::P(sc.sh_h.ptr),
+                Arg::I((t_len * 512) as i32),
+            ],
+        )?;
+        Self::run_linear(gpu, k, sc, &sh.down_proj, sc.sh_h.ptr, sc.sh_out.ptr, t_len)?;
+        Self::run_bf16_linear(
+            gpu,
+            k,
+            sc,
+            sh.gate_scalar.ptr,
+            1,
+            HIDDEN_DIM,
+            sc.mixed.ptr,
+            sc.sh_scalar.ptr,
+            t_len,
+        )
+    }
+
+    /// Run MoE on GPU0 with optional lock-free GPU1 Expert-Split overlap!
+    fn run_moe_layer_gpu0(&mut self, l: usize, t_len: usize, use_graph_flags: bool) -> Result<()> {
+        let has_g1_split = self.cfg.topology == Topology::ExpertSplit
+            && self.gpu1.is_some()
+            && self.weights.layers[l].experts_g1.is_some();
+
+        // Router logits [t_len, 256]
+        Self::run_bf16_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            self.weights.layers[l].router_gate.ptr,
+            256,
+            HIDDEN_DIM,
+            self.s0.mixed.ptr,
+            self.s0.router_logits.ptr,
+            t_len,
+        )?;
+
+        if !has_g1_split {
+            return Self::run_moe_single_gpu(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &self.weights.layers[l],
+                false,
+                t_len,
+            );
+        }
+
+        // Expert-Split across GPU0 + GPU1!
+        // Note: ExchangeBuf holds up to MAX_EXCHANGE_TOKENS (=16) tokens per hop.
+        // For decode/verify (`t_len <= 16`) this is 1 zero-copy hop; for prefill (`t_len <= 64`)
+        // we loop in slices of 16 tokens with full GPU0/GPU1 concurrency!
+        let g1 = self.gpu1.as_ref().unwrap();
+        let k1 = self.k1.as_ref().unwrap();
+        let aux1 = self.s1_aux.as_ref().unwrap();
+        let pool0 = &self.weights.layers[l].experts_g0;
+        let pool1 = self.weights.layers[l].experts_g1.as_ref().unwrap();
+
+        let mut off = 0usize;
+        while off < t_len {
+            let sub = (t_len - off).min(MAX_EXCHANGE_TOKENS);
+            let xch = self.xch.as_mut().unwrap();
+            let (route_flag, gpu1_flag, seq) = if use_graph_flags {
+                (xch.g_route_dev(l), xch.g_gpu1_dev(l), 1u32)
+            } else {
+                let s = xch.next_moe_seq(&self.gpu0, g1)?;
+                (xch.flag_route_dev(), xch.flag_gpu1_dev(), s)
+            };
+
+            let rlog_ptr = self.s0.router_logits.ptr + (off * 256 * 4) as u64;
+            let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+            let sel_ptr = self.s0.moe_sel.ptr + (off * MAX_TOPK * 4) as u64;
+            let wts_ptr = self.s0.moe_wts.ptr + (off * MAX_TOPK * 4) as u64;
+            let h_ptr = self.s0.moe_h.ptr + (off * MAX_TOPK * 512 * 4) as u64;
+            let y0_ptr = self.s0.moe_y.ptr + (off * HIDDEN_DIM * 4) as u64;
+            let st_ptr = self.s0.streams.ptr + (off * HC_DIM * 4) as u64;
+            let post_ptr = self.s0.hc_post.ptr + (off * 4 * 4) as u64;
+            let sh_out_ptr = self.s0.sh_out.ptr + (off * HIDDEN_DIM * 4) as u64;
+            let sh_sc_ptr = self.s0.sh_scalar.ptr + (off * 4) as u64;
+
+            // 1. GPU0: Softmax top-8 + zero-copy publish to WC mapped host memory + signal ROUTE FIRST
+            //    so GPU1 starts its PCIe wakeup + expert compute IMMEDIATELY while GPU0 runs shared + local experts!
+            self.gpu0.launch(
+                self.k0.router_topk8_publish,
+                (sub as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(rlog_ptr),
+                    Arg::P(x_ptr),
+                    Arg::P(sel_ptr),
+                    Arg::P(wts_ptr),
+                    Arg::P(xch.ntok_dev()),
+                    Arg::P(xch.sel_dev()),
+                    Arg::P(xch.wts_dev()),
+                    Arg::P(xch.x_bf16_dev()),
+                    Arg::I(sub as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                ],
+            )?;
+            self.gpu0.write_value(route_flag, seq)?;
+
+            // 2. GPU1 (async, overlapping GPU0's shared_expert + resident experts!):
+            g1.wait_value(route_flag, seq)?;
+            let g1_preq = pool1.has_q8 && !pool1.has_trellis && !pool1.has_other_non_trellis;
+            if g1_preq {
+                let nb_x = sub * (HIDDEN_DIM / 32);
+                g1.launch(
+                    k1.moe_unpack_x_bf16_to_q8,
+                    ((nb_x as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(xch.x_bf16_dev()),
+                        Arg::P(aux1.xq.ptr),
+                        Arg::P(aux1.xd.ptr),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+            } else {
+                g1.launch(
+                    k1.moe_unpack_x_bf16,
+                    (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(xch.x_bf16_dev()),
+                        Arg::P(aux1.x_f32.ptr),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+            }
+            Self::run_expert_pool(
+                g1,
+                k1,
+                pool1,
+                xch.sel_dev(),
+                xch.wts_dev(),
+                aux1.x_f32.ptr,
+                aux1.xq.ptr,
+                aux1.xd.ptr,
+                g1_preq,
+                aux1.h.ptr,
+                aux1.hq.ptr,
+                aux1.hd.ptr,
+                aux1.x_had.ptr,
+                aux1.gu_inner.ptr,
+                aux1.dn_inner.ptr,
+                aux1.n_uniq.ptr,
+                aux1.uniq_e.ptr,
+                aux1.uniq_cnt.ptr,
+                aux1.uniq_slots.ptr,
+                xch.y_gpu1_dev(), // zero-copy direct store to WC mapped host memory!
+                sub,
+            )?;
+            g1.write_value(gpu1_flag, seq)?;
+
+            // 3. GPU0 (runs in parallel with GPU1!): GPU0 experts first (leaves s0.act_q8 quantized for shared_expert!)
+            Self::run_expert_pool(
+                &self.gpu0,
+                &self.k0,
+                pool0,
+                sel_ptr,
+                wts_ptr,
+                x_ptr,
+                self.s0.act_q8.ptr,
+                self.s0.act_d8.ptr,
+                false,
+                h_ptr,
+                self.s0.moe_hq.ptr,
+                self.s0.moe_hd.ptr,
+                self.s0.moe_x_had.ptr,
+                self.s0.moe_gu_inner.ptr,
+                self.s0.moe_dn_inner.ptr,
+                self.s0.moe_n_uniq.ptr,
+                self.s0.moe_uniq_e.ptr,
+                self.s0.moe_uniq_cnt.ptr,
+                self.s0.moe_uniq_slots.ptr,
+                y0_ptr,
+                sub,
+            )?;
+            if off == 0 {
+                let sh_preq8 = pool0.has_q8 && t_len <= MAX_EXCHANGE_TOKENS;
+                Self::run_shared_expert(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &self.weights.layers[l],
+                    t_len,
+                    sh_preq8,
+                )?;
+            }
+
+            // 4. GPU0 waits on GPU1 flag & fuses (y_gpu0 + y_gpu1 + sigmoid(sh_gate)*y_sh) into streams!
+            if self.profile && !use_graph_flags && t_len > 1 && self.profile_steps < 4 && l == 20 {
+                let ev_a = self.gpu0.timed_event()?;
+                let ev_b = self.gpu0.timed_event()?;
+                self.gpu0.record(ev_a, false)?;
+                self.gpu0.wait_value(gpu1_flag, seq)?;
+                self.gpu0.record(ev_b, false)?;
+                self.gpu0.sync()?;
+                let w_us = self.gpu0.elapsed_ms(ev_a, ev_b)? as f64 * 1e3;
+                let u0 = self.gpu0.download::<i32>(self.s0.moe_n_uniq.ptr, 1)?[0];
+                let u1 = g1.download::<i32>(aux1.n_uniq.ptr, 1)?[0];
+                self.gpu0.destroy_event(ev_a);
+                self.gpu0.destroy_event(ev_b);
+                self.stats.last_gpu1_wait_us = w_us;
+                eprintln!(
+                    "  [L20 M={sub} ExpertSplit] uniq_experts: GPU0={u0} + GPU1={u1} = {} / {} raw slots | GPU0 wait_gpu1={w_us:.1} us",
+                    u0 + u1,
+                    sub * MAX_TOPK,
+                );
+            } else {
+                self.gpu0.wait_value(gpu1_flag, seq)?;
+            }
+            self.gpu0.launch(
+                self.k0.moe_combine_hc,
+                (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(st_ptr),
+                    Arg::P(post_ptr),
+                    Arg::P(y0_ptr),
+                    Arg::P(xch.y_gpu1_dev()),
+                    Arg::P(sh_out_ptr),
+                    Arg::P(sh_sc_ptr),
+                    Arg::I(sub as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                ],
+            )?;
+
+            off += sub;
+        }
+        Ok(())
+    }
+
+    fn run_moe_single_gpu(
+        gpu: &Gpu,
+        k: &Kernels,
+        sc: &Scratch,
+        layer: &LayerWeights,
+        use_g1_pool: bool,
+        t_len: usize,
+    ) -> Result<()> {
+        if use_g1_pool {
+            // Router logits not yet computed for PP2 GPU1 layers
+            Self::run_bf16_linear(
+                gpu,
+                k,
+                sc,
+                layer.router_gate.ptr,
+                256,
+                HIDDEN_DIM,
+                sc.mixed.ptr,
+                sc.router_logits.ptr,
+                t_len,
+            )?;
+        }
+        gpu.launch(
+            k.router_topk8_publish,
+            (t_len as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.router_logits.ptr),
+                Arg::P(0),
+                Arg::P(sc.moe_sel.ptr),
+                Arg::P(sc.moe_wts.ptr),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::I(t_len as i32),
+                Arg::I(HIDDEN_DIM as i32),
+            ],
+        )?;
+        let pool = if use_g1_pool {
+            layer.experts_g1.as_ref().unwrap()
+        } else {
+            &layer.experts_g0
+        };
+        let mut off = 0usize;
+        while off < t_len {
+            let sub = (t_len - off).min(MAX_EXCHANGE_TOKENS);
+            Self::run_expert_pool(
+                gpu,
+                k,
+                pool,
+                sc.moe_sel.ptr + (off * MAX_TOPK * 4) as u64,
+                sc.moe_wts.ptr + (off * MAX_TOPK * 4) as u64,
+                sc.mixed.ptr + (off * HIDDEN_DIM * 4) as u64,
+                sc.act_q8.ptr,
+                sc.act_d8.ptr,
+                false,
+                sc.moe_h.ptr,
+                sc.moe_hq.ptr,
+                sc.moe_hd.ptr,
+                sc.moe_x_had.ptr,
+                sc.moe_gu_inner.ptr,
+                sc.moe_dn_inner.ptr,
+                sc.moe_n_uniq.ptr,
+                sc.moe_uniq_e.ptr,
+                sc.moe_uniq_cnt.ptr,
+                sc.moe_uniq_slots.ptr,
+                sc.moe_y.ptr + (off * HIDDEN_DIM * 4) as u64,
+                sub,
+            )?;
+            off += sub;
+        }
+        let sh_preq8 = pool.has_q8 && t_len <= MAX_EXCHANGE_TOKENS;
+        Self::run_shared_expert(gpu, k, sc, layer, t_len, sh_preq8)?;
+        gpu.launch(
+            k.moe_combine_hc,
+            (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(sc.streams.ptr),
+                Arg::P(sc.hc_post.ptr),
+                Arg::P(sc.moe_y.ptr),
+                Arg::P(0),
+                Arg::P(sc.sh_out.ptr),
+                Arg::P(sc.sh_scalar.ptr),
+                Arg::I(t_len as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // Speculative Drafters: RadixArk DFlash2 + Native Qwen4 MTP
+    // -------------------------------------------------------------------------
+
+    /// Ingest `t_len` newly computed target tap vectors (`[t_len, 10240]`) into DFlash2's
+    /// sliding-window KV ring cache!
+    fn dflash2_ingest_context(&mut self, pos0: usize, t_len: usize) -> Result<()> {
+        let df2 = match &self.weights.dflash2 {
+            Some(d) => d,
+            None => return Ok(()),
+        };
+        let df_st = match &mut self.state.dflash2 {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        let eps = df2.cfg.rms_norm_eps as f32;
+        let theta = df2.cfg.rope_theta as f32;
+        let ring_cap = df_st.ring_cap as i32;
+
+        // Project 5 concatenated target layers [t_len, 10240] -> [t_len, 2048] + RMSNorm(bias=0)
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &df2.fc,
+            self.s0.df2_taps.ptr,
+            self.s0.df2_ctx.ptr,
+            t_len,
+        )?;
+        self.gpu0.launch(
+            self.k0.rmsnorm_f32_bf16w,
+            (t_len as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.df2_ctx.ptr),
+                Arg::P(df2.hidden_norm.ptr),
+                Arg::P(self.s0.df2_ctx.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::F(eps),
+                Arg::F(0.0),
+            ],
+        )?;
+
+        // Project context K & V into each DFlash2 layer's sliding-window ring
+        for (l, lw) in df2.layers.iter().enumerate() {
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.k_proj,
+                self.s0.df2_ctx.ptr,
+                self.s0.qsa_k.ptr,
+                t_len,
+            )?;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.v_proj,
+                self.s0.df2_ctx.ptr,
+                self.s0.qsa_v.ptr,
+                t_len,
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_norm_rope,
+                (t_len as u32, 2, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.qsa_k.ptr),
+                    Arg::P(lw.k_norm.ptr),
+                    Arg::P(df_st.k_rings[l].ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::I(2),
+                    Arg::I(ring_cap),
+                    Arg::F(theta),
+                    Arg::F(eps),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_store_v_ring,
+                (((t_len * 256) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.qsa_v.ptr),
+                    Arg::P(df_st.v_rings[l].ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::I(t_len as i32),
+                    Arg::I(2),
+                    Arg::I(ring_cap),
+                ],
+            )?;
+        }
+        df_st.ctx_pos = pos0 + t_len;
+        Ok(())
+    }
+
+    /// Run RadixArk DFlash2 5-layer block-size-8 forward pass and emit `k_draft` (`<= 7`) tokens
+    /// using HyperQwen's 40K vocab-truncated draft head when available!
+    fn draft_dflash2(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
+        let df2 = match &self.weights.dflash2 {
+            Some(d) => d,
+            None => return Ok(Vec::new()),
+        };
+        let df_st = match &self.state.dflash2 {
+            Some(s) => s,
+            None => return Ok(Vec::new()),
+        };
+        let block_size = df2.cfg.dflash_config.block_size.min(8);
+        let k_out = k_draft.min(block_size - 1);
+        if k_out == 0 {
+            return Ok(Vec::new());
+        }
+
+        let mask_id = df2.cfg.dflash_config.mask_token_id;
+        let mut blk_toks = vec![mask_id; block_size];
+        blk_toks[0] = anchor_token;
+
+        let mut emb_u16 = Vec::with_capacity(block_size * HIDDEN_DIM);
+        self.weights.host.gather_embed_bf16(&blk_toks, &mut emb_u16)?;
+        {
+            let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
+            dst.copy_from_slice(&emb_u16);
+        }
+        self.gpu0.htod_async(
+            self.s0.embed_bf16.ptr,
+            &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+        )?;
+        self.gpu0.launch(
+            self.k0.bf16_to_f32_vec,
+            (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.embed_bf16.ptr),
+                Arg::P(self.s0.df2_h.ptr),
+                Arg::I((block_size * HIDDEN_DIM) as i32),
+            ],
+        )?;
+
+        let eps = df2.cfg.rms_norm_eps as f32;
+        let theta = df2.cfg.rope_theta as f32;
+        let pos0 = self.state.pos;
+        let ctx_len = df_st.ctx_pos.min(df_st.ring_cap);
+        let ctx_start = df_st.ctx_pos.saturating_sub(ctx_len);
+
+        for (l, lw) in df2.layers.iter().enumerate() {
+            // 1. Input RMSNorm (Qwen3 style, bias=0)
+            self.gpu0.launch(
+                self.k0.rmsnorm_f32_bf16w,
+                (block_size as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::P(lw.input_ln.ptr),
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::F(eps),
+                    Arg::F(0.0),
+                ],
+            )?;
+            // 2. Dynamic grouped conv1d (pre-attn)
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                lw.attn_conv_proj.ptr,
+                512,
+                HIDDEN_DIM,
+                self.s0.df2_norm.ptr,
+                self.s0.df2_conv_dyn.ptr,
+                block_size,
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_dyn_conv,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::P(self.s0.df2_conv_dyn.ptr),
+                    Arg::P(lw.attn_conv_base.ptr),
+                    Arg::P(0),
+                    Arg::P(self.s0.df2_conv_tmp.ptr),
+                    Arg::I(block_size as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(512),
+                    Arg::I(0),
+                ],
+            )?;
+            // 3. Q, K, V + norm+RoPE + block attention over context ring + current block
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.q_proj,
+                self.s0.df2_conv_tmp.ptr,
+                self.s0.df2_q.ptr,
+                block_size,
+            )?;
+            let df_q_is_q8 = matches!(lw.q_proj, WeightMat::Q8R { .. });
+            Self::run_linear_opt(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.k_proj,
+                self.s0.df2_conv_tmp.ptr,
+                self.s0.df2_k.ptr,
+                block_size,
+                df_q_is_q8,
+            )?;
+            let df_k_is_q8 = df_q_is_q8 || matches!(lw.k_proj, WeightMat::Q8R { .. });
+            Self::run_linear_opt(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.v_proj,
+                self.s0.df2_conv_tmp.ptr,
+                self.s0.df2_v.ptr,
+                block_size,
+                df_k_is_q8,
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_norm_rope,
+                (block_size as u32, 16, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.df2_q.ptr),
+                    Arg::P(lw.q_norm.ptr),
+                    Arg::P(self.s0.df2_q.ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::I(16),
+                    Arg::I(0),
+                    Arg::F(theta),
+                    Arg::F(eps),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_norm_rope,
+                (block_size as u32, 2, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.df2_k.ptr),
+                    Arg::P(lw.k_norm.ptr),
+                    Arg::P(self.s0.df2_k.ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::I(2),
+                    Arg::I(0),
+                    Arg::F(theta),
+                    Arg::F(eps),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_block_attn,
+                (block_size as u32, 16, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.df2_q.ptr),
+                    Arg::P(df_st.k_rings[l].ptr),
+                    Arg::P(df_st.v_rings[l].ptr),
+                    Arg::P(self.s0.df2_k.ptr),
+                    Arg::P(self.s0.df2_v.ptr),
+                    Arg::P(self.s0.df2_attn.ptr),
+                    Arg::I(ctx_start as i32),
+                    Arg::I(ctx_len as i32),
+                    Arg::I(df_st.ring_cap as i32),
+                    Arg::I(block_size as i32),
+                ],
+            )?;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.o_proj,
+                self.s0.df2_attn.ptr,
+                self.s0.df2_o.ptr,
+                block_size,
+            )?;
+            // Post-attn dynamic conv + residual into df2_h!
+            self.gpu0.launch(
+                self.k0.df2_dyn_conv,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_o.ptr),
+                    Arg::P(self.s0.df2_conv_dyn.ptr),
+                    Arg::P(lw.attn_conv_base.ptr + (2 * HIDDEN_DIM * 2) as u64),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::I(block_size as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(512),
+                    Arg::I(256),
+                ],
+            )?;
+
+            // 4. Post-attn RMSNorm + MLP dynamic conv + SwiGLU MLP + residual
+            self.gpu0.launch(
+                self.k0.rmsnorm_f32_bf16w,
+                (block_size as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::P(lw.post_attn_ln.ptr),
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::F(eps),
+                    Arg::F(0.0),
+                ],
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                lw.mlp_conv_proj.ptr,
+                512,
+                HIDDEN_DIM,
+                self.s0.df2_norm.ptr,
+                self.s0.df2_conv_dyn.ptr,
+                block_size,
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_dyn_conv,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::P(self.s0.df2_conv_dyn.ptr),
+                    Arg::P(lw.mlp_conv_base.ptr),
+                    Arg::P(0),
+                    Arg::P(self.s0.df2_conv_tmp.ptr),
+                    Arg::I(block_size as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(512),
+                    Arg::I(0),
+                ],
+            )?;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.gate_proj,
+                self.s0.df2_conv_tmp.ptr,
+                self.s0.df2_gate.ptr,
+                block_size,
+            )?;
+            let df_g_is_q8 = matches!(lw.gate_proj, WeightMat::Q8R { .. });
+            Self::run_linear_opt(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.up_proj,
+                self.s0.df2_conv_tmp.ptr,
+                self.s0.df2_up.ptr,
+                block_size,
+                df_g_is_q8,
+            )?;
+            self.gpu0.launch(
+                self.k0.swiglu_f32,
+                (((block_size * 6144) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_gate.ptr),
+                    Arg::P(self.s0.df2_up.ptr),
+                    Arg::P(self.s0.df2_gate.ptr),
+                    Arg::I((block_size * 6144) as i32),
+                ],
+            )?;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &lw.down_proj,
+                self.s0.df2_gate.ptr,
+                self.s0.df2_mlp.ptr,
+                block_size,
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_dyn_conv,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_mlp.ptr),
+                    Arg::P(self.s0.df2_conv_dyn.ptr),
+                    Arg::P(lw.mlp_conv_base.ptr + (2 * HIDDEN_DIM * 2) as u64),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::I(block_size as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(512),
+                    Arg::I(256),
+                ],
+            )?;
+        }
+
+        // Final norm on positions 1..=k_out -> 40K vocab-truncated draft head (or full lm_head)!
+        self.gpu0.launch(
+            self.k0.rmsnorm_f32_bf16w,
+            (block_size as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.df2_h.ptr),
+                Arg::P(df2.norm.ptr),
+                Arg::P(self.s0.df2_norm.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::F(eps),
+                Arg::F(0.0),
+            ],
+        )?;
+
+        let draft_h_ptr = self.s0.df2_norm.ptr + (HIDDEN_DIM * 4) as u64; // skip position 0 (anchor)
+        let (n_vocab, sub_map): (usize, Option<&[u32]>) =
+            if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
+                &self.weights.draft_vocab_ids,
+                &self.weights.draft_vocab_dev,
+                &self.weights.lm_head,
+            ) {
+                let nv = ids.len();
+                let nb = k_out * (*cols / 32);
+                self.gpu0.launch(
+                    self.k0.quantize_f32_to_q8,
+                    ((nb as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(draft_h_ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::I(k_out as i32),
+                        Arg::I(*cols as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.gemv_q8r_subset_dp4a,
+                    ((nv as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(qs.ptr),
+                        Arg::P(d.ptr),
+                        Arg::P(dev.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::I(nv as i32),
+                        Arg::I(*cols as i32),
+                        Arg::I(k_out as i32),
+                        Arg::I(*cols as i32),
+                        Arg::I(nv as i32),
+                    ],
+                )?;
+                (nv, Some(ids.as_slice()))
+            } else {
+                Self::run_linear(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &self.weights.lm_head,
+                    draft_h_ptr,
+                    self.s0.df2_draft_logits.ptr,
+                    k_out,
+                )?;
+                (self.vocab_size(), None)
+            };
+
+        // Fast GPU argmax across all `k_out` draft positions (zero full logits download!)
+        self.gpu0.launch(
+            self.k0.sampler_argmax_p1,
+            (128, k_out as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.df2_draft_logits.ptr),
+                Arg::P(self.s0.samp_bv.ptr),
+                Arg::P(self.s0.samp_bi.ptr),
+                Arg::I(n_vocab as i32),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.sampler_argmax_p2,
+            (k_out as u32, 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(self.s0.samp_bv.ptr),
+                Arg::P(self.s0.samp_bi.ptr),
+                Arg::P(self.s0.samp_tok.ptr),
+                Arg::P(0),
+                Arg::I(128),
+            ],
+        )?;
+        let raw_ids: Vec<i32> = self.gpu0.download(self.s0.samp_tok.ptr, k_out)?;
+        let out = raw_ids
+            .into_iter()
+            .map(|idx| match sub_map {
+                Some(m) => m[idx as usize],
+                None => idx as u32,
+            })
+            .collect();
+        Ok(out)
+    }
+
+    /// Native Qwen4 MTP 1-step autoregressive drafter (`k_draft <= 4`).
+    fn draft_mtp(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
+        if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || k_draft == 0 {
+            return Ok(Vec::new());
+        }
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
+        let theta = self.weights.cfg.text_config.rope_parameters.rope_theta as f32;
+        let mut drafts = Vec::with_capacity(k_draft);
+        let mut cur_tok = anchor_token;
+
+        // Clone last target streams (`s0.streams` row 0) into `s0.ple_key` as rolling MTP hidden state
+        self.gpu0.dtod(self.s0.ple_key.ptr, self.s0.streams.ptr, HC_DIM * 4)?;
+
+        for step in 0..k_draft {
+            let mtp = self.weights.mtp.as_ref().unwrap();
+            let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
+            let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
+            self.weights.host.gather_embed_bf16(&[cur_tok], &mut emb_u16)?;
+            self.gpu0.htod_sync(self.s0.embed_bf16.ptr, &emb_u16)?;
+            self.gpu0.launch(
+                self.k0.bf16_to_f32_vec,
+                ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.embed_bf16.ptr),
+                    Arg::P(self.s0.ple_emb_f32.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                ],
+            )?;
+            // Norm emb & norm hidden streams
+            self.gpu0.launch(
+                self.k0.rmsnorm_f32_bf16w,
+                (1, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.ple_emb_f32.ptr),
+                    Arg::P(mtp.pre_fc_norm_emb.ptr),
+                    Arg::P(self.s0.ple_emb_f32.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::F(eps),
+                    Arg::F(1.0),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.hc_grouped_norm,
+                (1, 4, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.ple_key.ptr),
+                    Arg::P(mtp.pre_fc_norm_hid.ptr),
+                    Arg::P(self.s0.hc_normed.ptr),
+                    Arg::P(0),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                    Arg::F(eps),
+                ],
+            )?;
+            // Project emb -> ple_val [1, 2048] and each of 4 streams -> streams [4, 2048]
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                mtp.fc_embedding.ptr,
+                HIDDEN_DIM,
+                HIDDEN_DIM,
+                self.s0.ple_emb_f32.ptr,
+                self.s0.ple_val.ptr,
+                1,
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                mtp.fc_hidden.ptr,
+                HIDDEN_DIM,
+                HIDDEN_DIM,
+                self.s0.hc_normed.ptr,
+                self.s0.streams.ptr,
+                4,
+            )?;
+            self.gpu0.launch(
+                self.k0.mtp_add_emb_to_streams,
+                ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::P(self.s0.ple_val.ptr),
+                    Arg::I(1),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                ],
+            )?;
+
+            // Run MTP layer (QSA + MoE)
+            Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &mtp.layer.attn_hc, 1, eps)?;
+            if let AttnWeights::Qsa(qw) = &mtp.layer.attn {
+                Self::run_qsa(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    qw,
+                    mtp_st,
+                    self.state.pos + step,
+                    0,
+                    None,
+                    1,
+                    theta,
+                    eps,
+                )?;
+            }
+            self.gpu0.launch(
+                self.k0.hc_combine,
+                ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::P(self.s0.sub_out.ptr),
+                    Arg::P(self.s0.hc_post.ptr),
+                    Arg::I(1),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                ],
+            )?;
+            Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &mtp.layer.mlp_hc, 1, eps)?;
+            Self::run_moe_single_gpu(&self.gpu0, &self.k0, &self.s0, &mtp.layer, false, 1)?;
+
+            // Save pre-mixer streams for next MTP step
+            self.gpu0.dtod(self.s0.ple_key.ptr, self.s0.streams.ptr, HC_DIM * 4)?;
+
+            // Final MTP mixer -> lm_head argmax
+            Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &mtp.final_hc, 1, eps)?;
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                &self.weights.lm_head,
+                self.s0.mixed.ptr,
+                self.s0.logits.ptr,
+                1,
+            )?;
+            let vocab = self.vocab_size() as i32;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p1,
+                (128, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.logits.ptr),
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::I(vocab),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p2,
+                (1, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(self.s0.samp_tok.ptr),
+                    Arg::P(0),
+                    Arg::I(128),
+                ],
+            )?;
+            let next_tok = self.gpu0.download::<i32>(self.s0.samp_tok.ptr, 1)?[0] as u32;
+            drafts.push(next_tok);
+            cur_tok = next_tok;
+        }
+        Ok(drafts)
+    }
+}
+
+/// GPU vs CPU (`q4x_core::trellis`) bit-parity self-test for all EXL3 bitrates (`k2 = 8..=12`)
+/// and codebooks (`3inst=0, mcg=1, mul1=2`) across both `trellis_gemv_inner` (T=1,8,16) and
+/// `trellis_dequant_nk_f16 + cuBLAS gemm_f16`.
+pub fn self_test_trellis() -> Result<()> {
+    use half::f16;
+    use q4x_core::format::{TrellisCodebook, TrellisLayout, TrellisMeta, TrellisTileOrder};
+    use q4x_core::trellis::{matvec_trellis, trellis_bytes};
+
+    let gpu = Gpu::new(0)?;
+    let k = Kernels::load(&gpu)?;
+    let (n, cols) = (256usize, 256usize);
+    let max_t = 16usize;
+
+    let mut x_host = vec![0.0f32; max_t * cols];
+    for t in 0..max_t {
+        for c in 0..cols {
+            x_host[t * cols + c] = (((t * 131 + c * 17) as f32) * 0.037).sin() * 0.5;
+        }
+    }
+    let x_dev = gpu.upload(&x_host)?;
+    let x_had_dev = gpu.alloc(max_t * cols * 4)?;
+    let x_f16_dev = gpu.alloc(max_t * cols * 2)?;
+    let y_dev = gpu.alloc(max_t * n * 4)?;
+    let w_f16_dev = gpu.alloc(n * cols * 2)?;
+
+    let cbs = [
+        (0i32, TrellisCodebook::ThreeInst, "3inst"),
+        (1i32, TrellisCodebook::Mcg, "mcg"),
+        (2i32, TrellisCodebook::Mul1, "mul1"),
+    ];
+
+    for &k2 in &[8usize, 9, 10, 11, 12] {
+        for &(cb_id, cb_enum, cb_name) in &cbs {
+            let tb = trellis_bytes(k2, cols, n);
+            let mut tr = vec![0u8; tb];
+            for (i, b) in tr.iter_mut().enumerate() {
+                *b = ((i.wrapping_mul(73) ^ (k2 * 19 + cb_id as usize * 37 + 5)) & 0xFF) as u8;
+            }
+            let mut suh_u16 = Vec::with_capacity(cols);
+            let mut svh_u16 = Vec::with_capacity(n);
+            let mut full = tr.clone();
+            for i in 0..cols {
+                let v = f16::from_f32(if i % 3 == 0 { -0.8 } else { 1.1 });
+                suh_u16.push(v.to_bits());
+                full.extend_from_slice(&v.to_le_bytes());
+            }
+            for j in 0..n {
+                let v = f16::from_f32(0.5 + (j as f32) * 0.002);
+                svh_u16.push(v.to_bits());
+                full.extend_from_slice(&v.to_le_bytes());
+            }
+
+            let meta = TrellisMeta {
+                k2: k2 as u8,
+                k2_per_expert: None,
+                codebook: cb_enum,
+                layout: TrellisLayout::Exl3Gpu,
+                tile_order: TrellisTileOrder::Exl3Tc,
+                had_k: 128,
+                had_n: 128,
+            };
+
+            let p_dev = gpu.upload(&tr)?;
+            let suh_dev = gpu.upload(&suh_u16)?;
+            let svh_dev = gpu.upload(&svh_u16)?;
+
+            // Test trellis_gemv_inner for T = 1, 8, 16
+            for &t_len in &[1usize, 8, 16] {
+                gpu.launch(
+                    k.had128_f32,
+                    (((t_len * (cols / 128)) as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_dev.ptr),
+                        Arg::P(suh_dev.ptr),
+                        Arg::P(0),
+                        Arg::P(x_had_dev.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(cols as i32),
+                    ],
+                )?;
+                gpu.launch(
+                    k.trellis_gemv_inner,
+                    ((n / 64) as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(p_dev.ptr),
+                        Arg::P(x_had_dev.ptr),
+                        Arg::P(y_dev.ptr),
+                        Arg::I(n as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(t_len as i32),
+                        Arg::I(cols as i32),
+                        Arg::I(n as i32),
+                        Arg::I(k2 as i32),
+                        Arg::I(cb_id),
+                    ],
+                )?;
+                gpu.launch(
+                    k.had128_f32,
+                    (((t_len * (n / 128)) as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(y_dev.ptr),
+                        Arg::P(0),
+                        Arg::P(svh_dev.ptr),
+                        Arg::P(y_dev.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(n as i32),
+                    ],
+                )?;
+                let got: Vec<f32> = gpu.download(y_dev.ptr, t_len * n)?;
+                let mut max_err = 0.0f32;
+                for t in 0..t_len {
+                    let want = matvec_trellis(&full, &meta, k2, n, cols, &x_host[t * cols..(t + 1) * cols]);
+                    for j in 0..n {
+                        max_err = max_err.max((got[t * n + j] - want[j]).abs());
+                    }
+                }
+                if max_err > 1e-2 {
+                    bail!("trellis_gemv_inner mismatch k2={k2} cb={cb_name} T={t_len}: max_err={max_err}");
+                }
+            }
+
+            // Test trellis_dequant_nk_f16 + cuBLAS gemm_f16 for T = 16
+            gpu.launch(
+                k.had128_f32,
+                (((max_t * (cols / 128)) as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(x_dev.ptr),
+                    Arg::P(suh_dev.ptr),
+                    Arg::P(0),
+                    Arg::P(x_had_dev.ptr),
+                    Arg::I(max_t as i32),
+                    Arg::I(cols as i32),
+                ],
+            )?;
+            gpu.launch(
+                k.f32_to_f16_vec,
+                (((max_t * cols) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(x_had_dev.ptr), Arg::P(x_f16_dev.ptr), Arg::I((max_t * cols) as i32)],
+            )?;
+            gpu.launch(
+                k.trellis_dequant_nk_f16,
+                ((n / 64) as u32, (cols / 16) as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(p_dev.ptr),
+                    Arg::P(w_f16_dev.ptr),
+                    Arg::I(n as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(k2 as i32),
+                    Arg::I(cb_id),
+                ],
+            )?;
+            gpu.gemm_f16(x_f16_dev.ptr, w_f16_dev.ptr, y_dev.ptr, max_t, cols, n, n)?;
+            gpu.launch(
+                k.had128_f32,
+                (((max_t * (n / 128)) as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(y_dev.ptr),
+                    Arg::P(0),
+                    Arg::P(svh_dev.ptr),
+                    Arg::P(y_dev.ptr),
+                    Arg::I(max_t as i32),
+                    Arg::I(n as i32),
+                ],
+            )?;
+            let got: Vec<f32> = gpu.download(y_dev.ptr, max_t * n)?;
+            let mut max_err = 0.0f32;
+            for t in 0..max_t {
+                let want = matvec_trellis(&full, &meta, k2, n, cols, &x_host[t * cols..(t + 1) * cols]);
+                for j in 0..n {
+                    max_err = max_err.max((got[t * n + j] - want[j]).abs());
+                }
+            }
+            if max_err > 5e-2 {
+                bail!("trellis_dequant_nk_f16 mismatch k2={k2} cb={cb_name}: max_err={max_err}");
+            }
+            println!(
+                "  PASS trellis k2={k2:2} ({:.1} bpw) cb={cb_name:5}: gemv(T=1,8,16) + dequant_f16(T=16) max_err={max_err:.6}",
+                k2 as f32 * 0.5
+            );
+        }
+    }
+
+    // Quick dual-GPU cuBLAS BF16 sanity test (diagnoses PP2 GPU1 cuBLAS)
+    if Gpu::count()? >= 2 {
+        let gpu1 = Gpu::new(1)?;
+        let a0 = gpu.alloc_zeroed(64 * 8192 * 2)?;
+        let b0 = gpu.alloc_zeroed(256 * 8192 * 2)?;
+        let c0 = gpu.alloc_zeroed(64 * 256 * 4)?;
+        gpu.gemm_bf16(a0.ptr, b0.ptr, c0.ptr, 64, 8192, 256, 256)?;
+        gpu.sync()?;
+        println!("  PASS dual-GPU cuBLAS BF16 on GPU0");
+        let a1 = gpu1.alloc_zeroed(64 * 8192 * 2)?;
+        let b1 = gpu1.alloc_zeroed(256 * 8192 * 2)?;
+        let c1 = gpu1.alloc_zeroed(64 * 256 * 4)?;
+        gpu1.gemm_bf16(a1.ptr, b1.ptr, c1.ptr, 64, 8192, 256, 256)?;
+        gpu1.sync()?;
+        println!("  PASS dual-GPU cuBLAS BF16 on GPU1");
+    }
+    Ok(())
+}

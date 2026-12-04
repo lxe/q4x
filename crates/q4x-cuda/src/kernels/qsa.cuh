@@ -1,0 +1,619 @@
+// Qwen4-35B-A3B Qwen Sparse Attention (QSA) + 4-Head MQA Indexer + Split-KV Verify Attention.
+//
+// Exact architecture (verified against qwen4exp.cpp & exllamav3/modules/qsa_indexer.py):
+//   - Main attention: 16 Q heads, 2 KV heads (GQA ratio 8), head_dim = 256, partial RoPE = 64
+//     (split-half pairs (i, i+32), theta = 1e7).
+//   - `q_proj` outputs [T, 8192] = 16 heads * [Q_h (256), gate_h (256)] interleaved!
+//   - `q_norm` [256] and `k_norm` [256] have `constant_bias = 1.0` (`(1 + w) * rms_norm`).
+//   - KV Cache supports BOTH:
+//       kv_mode == 0: FP16 KV (`__half`, [max_ctx, 2, 256])
+//       kv_mode == 1: INT8 symmetric per-(pos, head) KV (`int8_t` [max_ctx, 2, 256] + `__half` scale [max_ctx, 2])
+//                     -> 1.008 B/elem (11.5 GB at 1M context, 7 mantissa bits!)
+//   - 4-head MQA Indexer (`compress_ratio = 4`, `budget = 2048` -> `top_blocks = 512`, `idx_dim = 128`):
+//       `index_qk_proj` [T, 640] = 4 Q heads (512) + 1 raw K head (128).
+//       `q_layernorm` [128] & `k_layernorm` [128] have `constant_bias = 1.0`!
+//       Raw K is cached in FP16; every complete 4-token block `[4b..4b+3]` is mean-pooled in FP32,
+//       RMSNorm'd (`1+w`), and partial-RoPE'd (`rot=64`) at block start `4*b` -> cached in `pooled_k[b]`.
+//       Score(t, b) = sum_{h=0..3} max(0, dot(iq[t, h], pooled_k[b])) / sqrt(128).
+//       When `n_complete(pos) <= 512`, attend densely to `0..=pos`; otherwise select top-512 blocks
+//       + always attend to the incomplete tail `[4*n_complete ..= pos]`.
+//   - Split-KV multi-query attention (`M=1..16` & prefill): splits KV range across `n_splits` blocks
+//     per `(token, q_head)` to keep all 82 SMs on RTX 3090 busy, then reduces + applies `sigmoid(gate_h)`!
+#pragma once
+
+#include "common.cuh"
+
+constexpr int QSA_NH = 16;
+constexpr int QSA_NKV = 2;
+constexpr int QSA_GQA = QSA_NH / QSA_NKV; // 8
+constexpr int QSA_HD = 256;
+constexpr int QSA_ROT = 64;
+constexpr int QSA_ROT_HALF = 32;
+
+constexpr int QSA_IDX_NH = 4;
+constexpr int QSA_IDX_HD = 128;
+constexpr int QSA_POOL = 4;
+constexpr int QSA_TOP_BLOCKS = 512; // budget 2048 / compress_ratio 4
+
+// Compute partial RoPE cos/sin for angle = pos * theta^(-2*i / 64) in double precision (no 1M-ctx drift)
+__device__ __forceinline__ void qsa_rope_sincos(int pos, int i, float theta, float& c, float& s) {
+    const double inv = pow((double)theta, -(double)(2 * i) / (double)QSA_ROT);
+    double ang = (double)pos * inv;
+    const double two_pi = 6.283185307179586476925286766559;
+    ang -= two_pi * rint(ang / two_pi);
+    sincosf((float)ang, &s, &c);
+}
+
+// Prepare Q: extract Q_h from interleaved [T, 16, 2, 256], apply RMSNorm(1+w) + 64-dim split-half RoPE,
+// and write contiguous `q_out [T, 16, 256]` (f32). Gate stays in `q_full` for fused output gating!
+// grid (T, QSA_NH = 16), block 256
+extern "C" __global__ void qsa_prep_q(
+    const float* __restrict__ q_full,   // [T, 8192] f32 (interleaved Q_h, gate_h)
+    const uint16_t* __restrict__ q_nw,  // [256] bf16
+    float* __restrict__ q_out,          // [T, 16, 256] f32
+    int pos0,
+    const int* __restrict__ pos_ptr,    // optional device pos0 for CUDA Graph capture
+    float theta,
+    float eps
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    __shared__ float sh[8];
+    __shared__ float q_rot[QSA_ROT];
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+    const float* q_in = q_full + (size_t)t * (QSA_NH * 2 * QSA_HD) + (size_t)h * (2 * QSA_HD);
+
+    const float v = q_in[d];
+    float ss = warp_sum(v * v);
+    if ((d & 31) == 0) sh[d >> 5] = ss;
+    __syncthreads();
+    float tot = 0.0f;
+    if (d < 8) tot = sh[d];
+    if (d < 32) {
+        tot = warp_sum(tot);
+        if (d == 0) sh[0] = tot;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(sh[0] / (float)QSA_HD + eps);
+    float y = v * inv * (1.0f + bf16_to_f32(q_nw[d]));
+
+    if (d < QSA_ROT) q_rot[d] = y;
+    __syncthreads();
+
+    if (d < QSA_ROT) {
+        const int pair = d & (QSA_ROT_HALF - 1);
+        float c, s;
+        qsa_rope_sincos(pos0 + t, pair, theta, c, s);
+        y = (d < QSA_ROT_HALF)
+            ? (q_rot[pair] * c - q_rot[pair + QSA_ROT_HALF] * s)
+            : (q_rot[pair + QSA_ROT_HALF] * c + q_rot[pair] * s);
+    }
+    q_out[((size_t)t * QSA_NH + h) * QSA_HD + d] = y;
+}
+
+// Prepare K & V and append to KV cache at positions `pos0 .. pos0 + T - 1`.
+// Supports both FP16 (`kv_mode == 0`) and INT8 symmetric (`kv_mode == 1`).
+// grid (T, QSA_NKV = 2), block 256
+extern "C" __global__ void qsa_append_kv(
+    const float* __restrict__ k_in,      // [T, 512] f32
+    const float* __restrict__ v_in,      // [T, 512] f32
+    const uint16_t* __restrict__ k_nw,   // [256] bf16
+    void* __restrict__ k_cache,          // [max_ctx, 2, 256] f16 or i8
+    void* __restrict__ v_cache,          // [max_ctx, 2, 256] f16 or i8
+    __half* __restrict__ k_scales,       // [max_ctx, 2] f16 (used when kv_mode == 1)
+    __half* __restrict__ v_scales,       // [max_ctx, 2] f16 (used when kv_mode == 1)
+    int pos0,
+    const int* __restrict__ pos_ptr,     // optional device pos0 for CUDA Graph capture
+    int max_ctx,
+    int kv_mode,                         // 0 = FP16, 1 = INT8
+    float theta,
+    float eps
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    __shared__ float sh[8];
+    __shared__ float k_rot[QSA_ROT];
+    const int t = blockIdx.x;
+    const int h = blockIdx.y; // 0..1
+    const int d = threadIdx.x; // 0..255
+    const int pos = pos0 + t;
+    if (pos >= max_ctx) return;
+
+    const size_t in_off = ((size_t)t * QSA_NKV + h) * QSA_HD + d;
+    const float kv = k_in[in_off];
+    const float vv = v_in[in_off];
+
+    // RMSNorm(1+w) on K
+    float ss = warp_sum(kv * kv);
+    if ((d & 31) == 0) sh[d >> 5] = ss;
+    __syncthreads();
+    float tot = (d < 8) ? sh[d] : 0.0f;
+    if (d < 32) {
+        tot = warp_sum(tot);
+        if (d == 0) sh[0] = tot;
+    }
+    __syncthreads();
+    const float inv = rsqrtf(sh[0] / (float)QSA_HD + eps);
+    float ky = kv * inv * (1.0f + bf16_to_f32(k_nw[d]));
+
+    if (d < QSA_ROT) k_rot[d] = ky;
+    __syncthreads();
+    if (d < QSA_ROT) {
+        const int pair = d & (QSA_ROT_HALF - 1);
+        float c, s;
+        qsa_rope_sincos(pos, pair, theta, c, s);
+        ky = (d < QSA_ROT_HALF)
+            ? (k_rot[pair] * c - k_rot[pair + QSA_ROT_HALF] * s)
+            : (k_rot[pair + QSA_ROT_HALF] * c + k_rot[pair] * s);
+    }
+
+    const size_t dst_off = ((size_t)pos * QSA_NKV + h) * QSA_HD + d;
+    if (kv_mode == 0) {
+        reinterpret_cast<__half*>(k_cache)[dst_off] = __float2half_rn(ky);
+        reinterpret_cast<__half*>(v_cache)[dst_off] = __float2half_rn(vv);
+    } else {
+        // Symmetric per-(pos, head) INT8 quantization (race-free reductions!)
+        __shared__ float sh_v[8];
+        float ak = warp_max(fabsf(ky));
+        float av = warp_max(fabsf(vv));
+        __syncthreads();
+        if ((d & 31) == 0) {
+            sh[d >> 5] = ak;
+            sh_v[d >> 5] = av;
+        }
+        __syncthreads();
+        float amax_k = (d < 8) ? sh[d] : 0.0f;
+        float amax_v = (d < 8) ? sh_v[d] : 0.0f;
+        if (d < 32) {
+            amax_k = warp_max(amax_k);
+            amax_v = warp_max(amax_v);
+            if (d == 0) {
+                sh[0] = amax_k;
+                sh_v[0] = amax_v;
+            }
+        }
+        __syncthreads();
+        amax_k = sh[0];
+        amax_v = sh_v[0];
+
+        const float sk = amax_k > 0.0f ? (amax_k / 127.0f) : 1.0f;
+        const float sv = amax_v > 0.0f ? (amax_v / 127.0f) : 1.0f;
+        if (d == 0) {
+            k_scales[(size_t)pos * QSA_NKV + h] = __float2half_rn(sk);
+            v_scales[(size_t)pos * QSA_NKV + h] = __float2half_rn(sv);
+        }
+        int qk = __float2int_rn(ky / sk);
+        int qv = __float2int_rn(vv / sv);
+        qk = max(-127, min(127, qk));
+        qv = max(-127, min(127, qv));
+        reinterpret_cast<int8_t*>(k_cache)[dst_off] = (int8_t)qk;
+        reinterpret_cast<int8_t*>(v_cache)[dst_off] = (int8_t)qv;
+    }
+}
+
+// Indexer Step 1: Norm+RoPE the 4 indexer Q heads -> `iq_out [T, 4, 128]` (f32),
+// AND store raw K [T, 128] into `idx_raw_k[pos0..pos0+T]` (f16).
+// grid (T, 5), block 128 (y=0..3 are Q heads, y=4 is raw K store)
+extern "C" __global__ void qsa_indexer_prep_qk(
+    const float* __restrict__ qk_in,     // [T, 640] f32 (4*128 Q, 1*128 K)
+    const uint16_t* __restrict__ q_lnw,  // [128] bf16
+    float* __restrict__ iq_out,          // [T, 4, 128] f32
+    __half* __restrict__ idx_raw_k,      // [max_ctx, 128] f16
+    int pos0,
+    const int* __restrict__ pos_ptr,     // optional device pos0 for CUDA Graph capture
+    int max_ctx,
+    float theta,
+    float eps
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    __shared__ float sh[4];
+    __shared__ float rot_sh[QSA_ROT];
+    const int t = blockIdx.x;
+    const int h = blockIdx.y; // 0..3 = Q, 4 = K
+    const int d = threadIdx.x; // 0..127
+    const int pos = pos0 + t;
+    const float* src = qk_in + (size_t)t * (5 * QSA_IDX_HD) + h * QSA_IDX_HD;
+
+    if (h == 4) {
+        if (pos < max_ctx) {
+            idx_raw_k[(size_t)pos * QSA_IDX_HD + d] = __float2half_rn(src[d]);
+        }
+        return;
+    }
+
+    const float v = src[d];
+    float ss = warp_sum(v * v);
+    if ((d & 31) == 0) sh[d >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / (float)QSA_IDX_HD + eps);
+    float y = v * inv * (1.0f + bf16_to_f32(q_lnw[d]));
+
+    if (d < QSA_ROT) rot_sh[d] = y;
+    __syncthreads();
+    if (d < QSA_ROT) {
+        const int pair = d & (QSA_ROT_HALF - 1);
+        float c, s;
+        qsa_rope_sincos(pos, pair, theta, c, s);
+        y = (d < QSA_ROT_HALF)
+            ? (rot_sh[pair] * c - rot_sh[pair + QSA_ROT_HALF] * s)
+            : (rot_sh[pair + QSA_ROT_HALF] * c + rot_sh[pair] * s);
+    }
+    iq_out[((size_t)t * QSA_IDX_NH + h) * QSA_IDX_HD + d] = y;
+}
+
+// Indexer Step 2: Pool every newly completed 4-token block `b in [b_start .. b_end)`:
+//   mean(idx_raw_k[4b..4b+3]) -> RMSNorm(1+k_lnw) -> 64-dim RoPE at `4*b` -> `idx_pooled_k[b]` (f16).
+// grid (b_end - b_start), block 128
+extern "C" __global__ void qsa_indexer_pool_blocks(
+    const __half* __restrict__ idx_raw_k, // [max_ctx, 128] f16
+    const uint16_t* __restrict__ k_lnw,   // [128] bf16
+    __half* __restrict__ idx_pooled_k,    // [max_blocks, 128] f16
+    int b_start,
+    const int* __restrict__ pos_ptr,      // optional device pos0 for CUDA Graph capture
+    int T_graph,                          // used only when pos_ptr != nullptr
+    float theta,
+    float eps
+) {
+    __shared__ float sh[4];
+    __shared__ float rot_sh[QSA_ROT];
+    int b;
+    if (pos_ptr) {
+        const int gp0 = *pos_ptr;
+        const int bs = gp0 / QSA_POOL;
+        const int be = (gp0 + T_graph) / QSA_POOL;
+        b = bs + (int)blockIdx.x;
+        if (b >= be) return;
+    } else {
+        b = b_start + (int)blockIdx.x;
+    }
+    const int d = threadIdx.x; // 0..127
+    const int p0 = b * QSA_POOL;
+
+    float sum = 0.0f;
+#pragma unroll
+    for (int j = 0; j < QSA_POOL; ++j) {
+        sum += __half2float(idx_raw_k[(size_t)(p0 + j) * QSA_IDX_HD + d]);
+    }
+    const float mean = 0.25f * sum;
+
+    float ss = warp_sum(mean * mean);
+    if ((d & 31) == 0) sh[d >> 5] = ss;
+    __syncthreads();
+    const float inv = rsqrtf((sh[0] + sh[1] + sh[2] + sh[3]) / (float)QSA_IDX_HD + eps);
+    float y = mean * inv * (1.0f + bf16_to_f32(k_lnw[d]));
+
+    if (d < QSA_ROT) rot_sh[d] = y;
+    __syncthreads();
+    if (d < QSA_ROT) {
+        const int pair = d & (QSA_ROT_HALF - 1);
+        float c, s;
+        qsa_rope_sincos(p0, pair, theta, c, s);
+        y = (d < QSA_ROT_HALF)
+            ? (rot_sh[pair] * c - rot_sh[pair + QSA_ROT_HALF] * s)
+            : (rot_sh[pair + QSA_ROT_HALF] * c + rot_sh[pair] * s);
+    }
+    idx_pooled_k[(size_t)b * QSA_IDX_HD + d] = __float2half_rn(y);
+}
+
+// Indexer Step 3: Score all visible complete blocks `b < n_complete(pos0 + t)` for each token `t`:
+//   score[t, b] = sum_{h=0..3} max(0, dot(iq[t, h], pooled_k[b])) / sqrt(128).
+// grid (ceil(max_blocks_vis / 128), T), block 128
+extern "C" __global__ void qsa_indexer_score(
+    const float* __restrict__ iq,            // [T, 4, 128] f32
+    const __half* __restrict__ idx_pooled_k, // [max_blocks, 128] f16
+    float* __restrict__ scores,              // [T, score_stride] f32
+    int pos0,
+    const int* __restrict__ pos_ptr,         // optional device pos0 for CUDA Graph capture
+    int score_stride
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    __shared__ float qs[QSA_IDX_NH * QSA_IDX_HD];
+    const int t = blockIdx.y;
+    const int b = blockIdx.x * blockDim.x + threadIdx.x;
+    const int pos = pos0 + t;
+    const int n_comp = (pos + 1) / QSA_POOL;
+    if (n_comp <= QSA_TOP_BLOCKS) return; // dense path, scores not needed
+
+    const float* q_t = iq + (size_t)t * (QSA_IDX_NH * QSA_IDX_HD);
+    for (int i = threadIdx.x; i < QSA_IDX_NH * QSA_IDX_HD; i += blockDim.x) {
+        qs[i] = q_t[i];
+    }
+    __syncthreads();
+
+    if (b >= n_comp) return;
+    const uint4* kr = reinterpret_cast<const uint4*>(idx_pooled_k + (size_t)b * QSA_IDX_HD);
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+#pragma unroll 4
+    for (int c = 0; c < QSA_IDX_HD / 8; ++c) {
+        const uint4 u = kr[c];
+        const __half2* h2 = reinterpret_cast<const __half2*>(&u);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float2 kv = __half22float2(h2[j]);
+            const int dim = c * 8 + 2 * j;
+            d0 = fmaf(qs[0 * QSA_IDX_HD + dim], kv.x, fmaf(qs[0 * QSA_IDX_HD + dim + 1], kv.y, d0));
+            d1 = fmaf(qs[1 * QSA_IDX_HD + dim], kv.x, fmaf(qs[1 * QSA_IDX_HD + dim + 1], kv.y, d1));
+            d2 = fmaf(qs[2 * QSA_IDX_HD + dim], kv.x, fmaf(qs[2 * QSA_IDX_HD + dim + 1], kv.y, d2));
+            d3 = fmaf(qs[3 * QSA_IDX_HD + dim], kv.x, fmaf(qs[3 * QSA_IDX_HD + dim + 1], kv.y, d3));
+        }
+    }
+    const float w = rsqrtf((float)QSA_IDX_HD);
+    scores[(size_t)t * score_stride + b] = (fmaxf(d0, 0.0f) + fmaxf(d1, 0.0f) + fmaxf(d2, 0.0f) + fmaxf(d3, 0.0f)) * w;
+}
+
+// Indexer Step 4: Radix-select top-512 blocks (scores >= 0, so IEEE-754 float bits order identically
+// to uint32!) + emit sorted token positions `sel_pos[t, 0..n_sel]` including incomplete tail.
+// Sets `n_sel[t] = -1` when `n_comp <= 512` (dense attention over `0..=pos`).
+// grid (T), block 256
+extern "C" __global__ void qsa_indexer_select(
+    const float* __restrict__ scores, // [T, score_stride]
+    int* __restrict__ sel_pos,        // [T, 2052] (512*4 + up to 3 tail tokens)
+    int* __restrict__ n_sel,          // [T]
+    int pos0,
+    const int* __restrict__ pos_ptr,  // optional device pos0 for CUDA Graph capture
+    int score_stride
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int pos = pos0 + t;
+    const int n_comp = (pos + 1) / QSA_POOL;
+    const int n_tail = (pos + 1) % QSA_POOL;
+
+    if (n_comp <= QSA_TOP_BLOCKS) {
+        if (tid == 0) n_sel[t] = -1; // dense mode
+        return;
+    }
+
+    const float* sc = scores + (size_t)t * score_stride;
+    __shared__ unsigned int hist[256];
+    __shared__ unsigned int prefix;
+    __shared__ int rem;
+    __shared__ int write_cnt;
+
+    if (tid == 0) {
+        prefix = 0u;
+        rem = QSA_TOP_BLOCKS;
+    }
+    __syncthreads();
+
+    // 4-pass 8-bit MSB radix select to find exact 512th-largest threshold uint32 key
+    for (int pass = 0; pass < 4; ++pass) {
+        const int shift = 24 - pass * 8;
+        const unsigned int mask = (pass == 0) ? 0u : (~0u << (32 - pass * 8));
+        hist[tid] = 0u;
+        __syncthreads();
+
+        for (int b = tid; b < n_comp; b += blockDim.x) {
+            unsigned int key = __float_as_uint(sc[b]);
+            if ((key & mask) == prefix) {
+                atomicAdd(&hist[(key >> shift) & 255u], 1u);
+            }
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            int r = rem;
+            for (int bucket = 255; bucket >= 0; --bucket) {
+                int c = (int)hist[bucket];
+                if (c >= r) {
+                    prefix |= ((unsigned int)bucket << shift);
+                    rem = r;
+                    break;
+                }
+                r -= c;
+            }
+        }
+        __syncthreads();
+    }
+
+    const unsigned int thresh = prefix;
+    const int ties_needed = rem; // how many blocks with key == thresh to keep
+
+    // Emit blocks strictly > thresh, plus first `ties_needed` blocks == thresh, in ascending block order!
+    // Use shared block-level scan so output stays ascending (good cache locality during attention).
+    __shared__ unsigned int tie_cnt;
+    if (tid == 0) {
+        write_cnt = 0;
+        tie_cnt = 0;
+    }
+    __syncthreads();
+
+    int* out = sel_pos + (size_t)t * (QSA_TOP_BLOCKS * QSA_POOL + QSA_POOL);
+    // Count strictly-greater blocks first, then fill with tie blocks in order
+    for (int base = 0; base < n_comp; base += 256) {
+        const int b = base + tid;
+        int take = 0;
+        if (b < n_comp) {
+            unsigned int key = __float_as_uint(sc[b]);
+            if (key > thresh) {
+                take = 1;
+            } else if (key == thresh) {
+                // Claim a tie slot atomically (still deterministic for equal scores)
+                unsigned int slot = atomicAdd(&tie_cnt, 1u);
+                if ((int)slot < ties_needed) take = 1;
+            }
+        }
+        // Warp + block prefix sum for compacting taken blocks in ascending order
+        __shared__ int chunk_sum[8];
+        int warp = tid >> 5, lane = tid & 31;
+        unsigned int ballot = __ballot_sync(0xffffffffu, take != 0);
+        int w_off = __popc(ballot & ((1u << lane) - 1u));
+        int w_tot = __popc(ballot);
+        if (lane == 0) chunk_sum[warp] = w_tot;
+        __syncthreads();
+        if (tid == 0) {
+            int acc = write_cnt;
+            for (int w = 0; w < 8; ++w) {
+                int tmp = chunk_sum[w];
+                chunk_sum[w] = acc;
+                acc += tmp;
+            }
+            write_cnt = acc;
+        }
+        __syncthreads();
+        if (take) {
+            int blk_idx = chunk_sum[warp] + w_off;
+            if (blk_idx < QSA_TOP_BLOCKS) {
+                int p0 = b * QSA_POOL;
+                out[blk_idx * 4 + 0] = p0 + 0;
+                out[blk_idx * 4 + 1] = p0 + 1;
+                out[blk_idx * 4 + 2] = p0 + 2;
+                out[blk_idx * 4 + 3] = p0 + 3;
+            }
+        }
+        __syncthreads();
+    }
+
+    // Append incomplete tail tokens `[4*n_comp ..= pos]`
+    if (tid < n_tail) {
+        int base_tok = min(write_cnt, QSA_TOP_BLOCKS) * QSA_POOL;
+        out[base_tok + tid] = n_comp * QSA_POOL + tid;
+    }
+    if (tid == 0) {
+        n_sel[t] = min(write_cnt, QSA_TOP_BLOCKS) * QSA_POOL + n_tail;
+    }
+}
+
+// Split-KV Multi-Query Attention Pass 1:
+//   Computes online softmax `(m, l, o[256])` for token `t`, Q head `h`, split `sp in 0..n_splits-1`.
+//   Works seamlessly for BOTH dense (`n_sel[t] < 0`) and sparse (`n_sel[t] > 0`) modes,
+//   BOTH FP16 (`kv_mode == 0`) and INT8 (`kv_mode == 1`) KV cache, and `T = 1..16` or prefill!
+//
+// grid (n_splits, QSA_NH = 16, T), block 256 (1 thread per head_dim element!)
+extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
+    const float* __restrict__ q,          // [T, 16, 256] f32
+    const void* __restrict__ k_cache,     // [max_ctx, 2, 256] f16 or i8
+    const void* __restrict__ v_cache,     // [max_ctx, 2, 256] f16 or i8
+    const __half* __restrict__ k_scales,  // [max_ctx, 2] f16 (kv_mode == 1)
+    const __half* __restrict__ v_scales,  // [max_ctx, 2] f16 (kv_mode == 1)
+    const int* __restrict__ sel_pos,      // [T, 2052] or nullptr (dense)
+    const int* __restrict__ n_sel,        // [T] or nullptr (dense)
+    float* __restrict__ part_o,           // [T, 16, n_splits, 256] f32
+    float* __restrict__ part_m,           // [T, 16, n_splits] f32
+    float* __restrict__ part_l,           // [T, 16, n_splits] f32
+    int pos0,
+    const int* __restrict__ pos_ptr,      // optional device pos0 for CUDA Graph capture
+    int n_splits,
+    int kv_mode                           // 0 = FP16, 1 = INT8
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    __shared__ float sh[8];
+    const int sp = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = blockIdx.z;
+    const int d = threadIdx.x; // 0..255
+    const int kvh = h / QSA_GQA; // 0..1
+
+    const int pos = pos0 + t;
+    const int ns = n_sel ? n_sel[t] : -1;
+    const bool sparse = (ns >= 0);
+    const int total_keys = sparse ? ns : (pos + 1);
+
+    const int chunk = (total_keys + n_splits - 1) / n_splits;
+    const int k_start = sp * chunk;
+    const int k_end = min(total_keys, k_start + chunk);
+
+    const size_t meta_idx = ((size_t)t * QSA_NH + h) * n_splits + sp;
+    if (k_start >= k_end) {
+        if (d == 0) {
+            part_m[meta_idx] = -INFINITY;
+            part_l[meta_idx] = 0.0f;
+        }
+        part_o[meta_idx * QSA_HD + d] = 0.0f;
+        return;
+    }
+
+    const float scale = rsqrtf((float)QSA_HD); // 1/16
+    const float qv = q[((size_t)t * QSA_NH + h) * QSA_HD + d] * scale;
+    const int* my_sel = sparse ? (sel_pos + (size_t)t * (QSA_TOP_BLOCKS * QSA_POOL + QSA_POOL)) : nullptr;
+
+    float m_i = -INFINITY;
+    float l_i = 0.0f;
+    float o_i = 0.0f;
+
+    const __half* kc_f16 = reinterpret_cast<const __half*>(k_cache);
+    const __half* vc_f16 = reinterpret_cast<const __half*>(v_cache);
+    const int8_t* kc_i8 = reinterpret_cast<const int8_t*>(k_cache);
+    const int8_t* vc_i8 = reinterpret_cast<const int8_t*>(v_cache);
+
+    for (int idx = k_start; idx < k_end; ++idx) {
+        const int kp = sparse ? my_sel[idx] : idx;
+        const size_t kv_off = ((size_t)kp * QSA_NKV + kvh) * QSA_HD + d;
+
+        float kv_val, vv_val;
+        if (kv_mode == 0) {
+            kv_val = __half2float(kc_f16[kv_off]);
+            vv_val = __half2float(vc_f16[kv_off]);
+        } else {
+            const float sk = __half2float(k_scales[(size_t)kp * QSA_NKV + kvh]);
+            const float sv = __half2float(v_scales[(size_t)kp * QSA_NKV + kvh]);
+            kv_val = (float)kc_i8[kv_off] * sk;
+            vv_val = (float)vc_i8[kv_off] * sv;
+        }
+
+        // Dot product across 256 threads (race-free across loop iterations!)
+        float dot = warp_sum(qv * kv_val);
+        if ((d & 31) == 0) sh[d >> 5] = dot;
+        __syncthreads();
+        float score = (d < 8) ? sh[d] : 0.0f;
+        if (d < 32) {
+            score = warp_sum(score);
+            if (d == 0) sh[0] = score;
+        }
+        __syncthreads();
+        score = sh[0];
+        __syncthreads();
+
+        // Online softmax update
+        const float m_new = fmaxf(m_i, score);
+        const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
+        const float p = expf(score - m_new);
+        l_i = l_i * alpha + p;
+        o_i = o_i * alpha + p * vv_val;
+        m_i = m_new;
+    }
+
+    if (d == 0) {
+        part_m[meta_idx] = m_i;
+        part_l[meta_idx] = l_i;
+    }
+    part_o[meta_idx * QSA_HD + d] = o_i;
+}
+
+// Split-KV Reduce + Fused Q Sigmoid Output Gate:
+//   Merges all `n_splits` partials into final attention output, multiplies by `sigmoid(gate_h)`
+//   from interleaved `q_full`, and writes `[T, 4096]` ready for `o_proj`!
+// grid (T, QSA_NH = 16), block 256
+extern "C" __global__ void qsa_attn_reduce_gate(
+    const float* __restrict__ part_o, // [T, 16, n_splits, 256]
+    const float* __restrict__ part_m, // [T, 16, n_splits]
+    const float* __restrict__ part_l, // [T, 16, n_splits]
+    const float* __restrict__ q_full, // [T, 8192] (gate_h at offset h*512 + 256)
+    float* __restrict__ attn_out,     // [T, 4096]
+    int n_splits
+) {
+    const int t = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x; // 0..255
+
+    const size_t base_meta = ((size_t)t * QSA_NH + h) * n_splits;
+    float m_max = -INFINITY;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        m_max = fmaxf(m_max, part_m[base_meta + sp]);
+    }
+
+    float l_sum = 0.0f;
+    float o_sum = 0.0f;
+    for (int sp = 0; sp < n_splits; ++sp) {
+        const float ls = part_l[base_meta + sp];
+        if (ls <= 0.0f) continue;
+        const float w = expf(part_m[base_meta + sp] - m_max);
+        l_sum += ls * w;
+        o_sum = fmaf(part_o[(base_meta + sp) * QSA_HD + d], w, o_sum);
+    }
+
+    const float val = (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
+    const float gate = q_full[(size_t)t * (QSA_NH * 2 * QSA_HD) + (size_t)h * (2 * QSA_HD) + QSA_HD + d];
+    attn_out[((size_t)t * QSA_NH + h) * QSA_HD + d] = val * sigmoidf(gate);
+}
