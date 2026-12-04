@@ -184,3 +184,22 @@ flowchart LR
    - **Gate 3:** Sustained **380–450+ tok/s** on code/agentic workloads with **exact lossless rejection sampling** (zero extra divergence from speculation!).
 5. **Phase 4 — Production Serving, Hybrid Prefix Cache & Lazy Vision:**
    - Add DSX's multi-session prefix cache with GDN recurrent-state + QSA KV + Indexer K boundary checkpoints, lazy CPU-offloaded vision tower (`model.visual`), and OpenAI/Anthropic + WebUI server on `.102`.
+
+
+---
+
+## 7. External Research Learnings (Unsloth Dynamic 3.1, vLLM Recipe, RadixArk NVFP4, MLX oQ4e)
+
+Ingested directly from Unsloth's Qwen4-35B-A3B GGUF headers (`UD-Q4_K_XL`, `UD-Q5_K_XL`, `UD-Q6_K_XL`), Unsloth's Qwen4 docs, vLLM's Qwen4 recipe, `RadixArk/Qwen4-35B-A3B-NVFP4`, and `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`:
+
+1. **Back-Half + `down_proj` Sensitivity Gradient (Unsloth GGUF Headers):**
+   - `UD-Q4_K_XL` (24.72 GB non-PLE, KLD `0.0375`, Top-1 `93.20%`): `down_exps` = **Q5_K** (L0–15) / **Q6_K** (L16–39, never 4-bit); `gate/up_exps` = **Q4_K** (L0–23) / **Q5_K** (L24–39).
+   - `UD-Q5_K_XL` (27.84 GB, KLD `0.0278`, Top-1 `94.20%`): `down_exps` = **Q6_K** (L0–40); `gate/up_exps` = **Q5_K** (L0–31) / **Q6_K** (L32–40).
+   - `UD-Q6_K_XL` (30.45 GB, KLD `0.0247`, Top-1 `94.52%`); `UD-Q8_K_XL` (40.53 GB, KLD `0.0171`, Top-1 `95.49%`).
+   - **Action for `quant-lab`:** Test back-half + `down_proj`-weighted EXL3 trellis (`gate_up`: 4.5 bpw L0–23 / 5.0–5.5 bpw L24–39; `down`: 5.0–5.5 bpw L0–15 / 6.0 bpw L16–39, ~5.1 bpw avg) AND A/B **BF16 HC vs Q8_0 HC** (Unsloth & MLX quantize HC to 8-bit; Alibaba FP8/NVFP4 keep BF16).
+2. **Native QAT-Trained NVFP4 KV Cache + FP8 Indexer KV (vLLM Recipe):**
+   - Qwen4-35B-A3B was QAT-trained for **NVFP4 KV** (`E2M1` block-16 + FP8 scale, 3.6× smaller than BF16 → ~6.4 GB at 1M ctx) with **FP8 indexer KV**.
+3. **MTP Depth & Index Sharing (Unsloth + vLLM):**
+   - Native MTP greedy acceptance: ~89% (d=1), ~68% (d=2, MTP optimum), ~48–51% (d=3). vLLM enables `index_share_for_mtp_iteration: true` to reuse sparse indexer top-k blocks across MTP steps.
+4. **Reference Consumer Anchor:** Mainline llama.cpp `UD-Q4_K_XL` on RTX 5090 = `174.9 t/s` code / `168.6 t/s` prose raw M=1, `224.0 t/s` MTP-1.
+5. **API Compatibility:** Accept `reasoning_effort: "none"` as an alias for `"off"` (vLLM convention).
