@@ -324,17 +324,26 @@ extern "C" __global__ void sampler_topk_p2(
                 break;
             }
         }
-        const float u = rand_u[t] * cum;
-        float acc = 0.0f;
-        int pick = top_i[0];
+        const float renorm = 1.0f / fmaxf(cum, 1e-30f);
         for (int k = 0; k < cut; ++k) {
-            acc += top_v[k];
-            if (u <= acc) {
-                pick = top_i[k];
-                break;
-            }
+            top_v[k] *= renorm;
         }
-        out_tok[t] = pick;
+        for (int k = cut; k < K; ++k) {
+            top_v[k] = 0.0f;
+        }
+        if (out_tok && rand_u) {
+            const float u = rand_u[t];
+            float acc = 0.0f;
+            int pick = top_i[0];
+            for (int k = 0; k < cut; ++k) {
+                acc += top_v[k];
+                if (u <= acc) {
+                    pick = top_i[k];
+                    break;
+                }
+            }
+            out_tok[t] = pick;
+        }
         if (out_probs && out_ids) {
             for (int k = 0; k < K; ++k) {
                 out_probs[(size_t)t * K + k] = top_v[k];

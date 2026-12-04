@@ -282,6 +282,104 @@ pub fn lossless_verify(
     (emitted, k)
 }
 
+/// Fast GPU-backed exact lossless rejection sampling over pre-computed top-K normalized
+/// target distributions (`top_ids[m * k]`, `top_probs[m * k]`, `m == draft_tokens.len() + 1`).
+/// Mathematically identical to `lossless_verify` for delta drafts (`q(d_i) = 1.0`), avoiding
+/// the 8 MB PCIe logits D2H copy and 2M-float CPU scan on every non-greedy verify step!
+pub fn lossless_verify_topk(
+    draft_tokens: &[u32],
+    top_ids: &[i32],
+    top_probs: &[f32],
+    k: usize,
+    rng_state: &mut u64,
+) -> (Vec<u32>, usize) {
+    let n_draft = draft_tokens.len();
+    debug_assert!(top_ids.len() >= (n_draft + 1) * k);
+    debug_assert!(top_probs.len() >= (n_draft + 1) * k);
+    let mut emitted = Vec::with_capacity(n_draft + 1);
+
+    let sample_row = |ids: &[i32], probs: &[f32], rng: &mut u64| -> u32 {
+        let u = next_uniform(rng);
+        let mut acc = 0.0f32;
+        let mut pick = ids[0].max(0) as u32;
+        for j in 0..ids.len() {
+            let p = probs[j];
+            if p <= 0.0 {
+                break;
+            }
+            acc += p;
+            if u <= acc {
+                pick = ids[j].max(0) as u32;
+                break;
+            }
+        }
+        pick
+    };
+
+    for i in 0..n_draft {
+        let d_tok = draft_tokens[i];
+        let ids = &top_ids[i * k..(i + 1) * k];
+        let probs = &top_probs[i * k..(i + 1) * k];
+
+        let mut p_d = 0.0f32;
+        for j in 0..k {
+            if probs[j] <= 0.0 {
+                break;
+            }
+            if ids[j] as u32 == d_tok {
+                p_d = probs[j];
+                break;
+            }
+        }
+        if next_uniform(rng_state) < p_d.min(1.0) {
+            emitted.push(d_tok);
+        } else {
+            // Exact residual distribution for delta draft q(d_tok)=1: p'(x) = p(x) for x != d_tok
+            let mut res_sum = 0.0f32;
+            for j in 0..k {
+                let p = probs[j];
+                if p <= 0.0 {
+                    break;
+                }
+                if ids[j] as u32 != d_tok {
+                    res_sum += p;
+                }
+            }
+            let fallback = if res_sum > 1e-12 {
+                let u = next_uniform(rng_state) * res_sum;
+                let mut acc = 0.0f32;
+                let mut pick = ids[0].max(0) as u32;
+                for j in 0..k {
+                    let p = probs[j];
+                    if p <= 0.0 {
+                        break;
+                    }
+                    if ids[j] as u32 != d_tok {
+                        acc += p;
+                        pick = ids[j].max(0) as u32;
+                        if u <= acc {
+                            break;
+                        }
+                    }
+                }
+                pick
+            } else {
+                sample_row(ids, probs, rng_state)
+            };
+            emitted.push(fallback);
+            return (emitted, i);
+        }
+    }
+
+    let bonus = sample_row(
+        &top_ids[n_draft * k..(n_draft + 1) * k],
+        &top_probs[n_draft * k..(n_draft + 1) * k],
+        rng_state,
+    );
+    emitted.push(bonus);
+    (emitted, n_draft)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -112,7 +112,9 @@ pub struct QsaLayerState {
 pub struct DFlash2State {
     pub ring_cap: usize,
     pub ctx_pos: usize,
-    /// Per-layer `[ring_cap, 2, 128]` f32 K/V ring
+    /// Lowest valid position currently populated in `k_rings`/`v_rings` (prevents reading stale/zero slots!).
+    pub ctx_start_valid: usize,
+    /// Per-layer `[ring_cap, 2, 128]` f16 K/V ring (2x less VRAM & bandwidth; fits in L2!)
     pub k_rings: Vec<Buf>,
     pub v_rings: Vec<Buf>,
 }
@@ -230,7 +232,7 @@ impl ModelState {
 
         let dflash2 = if let Some((nl, win)) = dflash2_layers {
             let cap = win.max(2048);
-            let ring_bytes = cap * 2 * 128 * 4;
+            let ring_bytes = cap * 2 * 128 * 2; // FP16 ring (2x less VRAM & HBM bandwidth!)
             let mut k_rings = Vec::with_capacity(nl);
             let mut v_rings = Vec::with_capacity(nl);
             for _ in 0..nl {
@@ -240,6 +242,7 @@ impl ModelState {
             Some(DFlash2State {
                 ring_cap: cap,
                 ctx_pos: 0,
+                ctx_start_valid: 0,
                 k_rings,
                 v_rings,
             })
@@ -273,6 +276,7 @@ impl ModelState {
         }
         if let Some(df) = &mut self.dflash2 {
             df.ctx_pos = 0;
+            df.ctx_start_valid = 0;
         }
         gpu0.sync()?;
         if let Some(g1) = gpu1 {
@@ -321,6 +325,7 @@ impl ModelState {
         }
         if let Some(df) = &mut self.dflash2 {
             df.ctx_pos = df.ctx_pos.min(self.pos);
+            df.ctx_start_valid = df.ctx_start_valid.min(df.ctx_pos);
         }
         Ok(())
     }
@@ -382,6 +387,29 @@ impl ModelState {
             }
             if pool_k_slice > 0 {
                 qsa_buf.extend_from_slice(&g.download::<u8>(st.idx_pooled_k.ptr, pool_k_slice)?);
+            }
+        }
+
+        // 3. Append compact FP16 DFlash2 sliding-window KV ring (<= 10 MB) so prefix-cached turns
+        //    keep 100% warm, exact DFlash2 context instead of attending to stale/empty slots!
+        if let Some(df) = &self.dflash2 {
+            let valid_len = df.ctx_pos.saturating_sub(df.ctx_start_valid).min(df.ring_cap);
+            if valid_len > 0 {
+                qsa_buf.extend_from_slice(b"DF2R");
+                qsa_buf.extend_from_slice(&(df.k_rings.len() as u32).to_le_bytes());
+                qsa_buf.extend_from_slice(&(df.ring_cap as u64).to_le_bytes());
+                qsa_buf.extend_from_slice(&(df.ctx_pos as u64).to_le_bytes());
+                qsa_buf.extend_from_slice(&(df.ctx_start_valid as u64).to_le_bytes());
+                let slice_bytes = if df.ctx_pos >= df.ring_cap {
+                    df.ring_cap * 2 * 128 * 2
+                } else {
+                    df.ctx_pos * 2 * 128 * 2
+                };
+                qsa_buf.extend_from_slice(&(slice_bytes as u64).to_le_bytes());
+                for l in 0..df.k_rings.len() {
+                    qsa_buf.extend_from_slice(&gpu0.download::<u8>(df.k_rings[l].ptr, slice_bytes)?);
+                    qsa_buf.extend_from_slice(&gpu0.download::<u8>(df.v_rings[l].ptr, slice_bytes)?);
+                }
             }
         }
 
@@ -472,7 +500,39 @@ impl ModelState {
 
         self.pos = pos;
         if let Some(df) = &mut self.dflash2 {
-            df.ctx_pos = 0; // conservative: refill DFlash2 ring on next draft step
+            let mut restored_df2 = false;
+            if qc + 40 <= q.len() && &q[qc..qc + 4] == b"DF2R" {
+                qc += 4;
+                let nl = u32::from_le_bytes(q[qc..qc + 4].try_into().unwrap()) as usize;
+                qc += 4;
+                let snap_cap = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let snap_ctx_pos = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let snap_valid_start = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let slice_bytes = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                if nl == df.k_rings.len()
+                    && snap_cap == df.ring_cap
+                    && qc + nl * 2 * slice_bytes <= q.len()
+                {
+                    for l in 0..nl {
+                        gpu0.htod_sync(df.k_rings[l].ptr, &q[qc..qc + slice_bytes])?;
+                        qc += slice_bytes;
+                        gpu0.htod_sync(df.v_rings[l].ptr, &q[qc..qc + slice_bytes])?;
+                        qc += slice_bytes;
+                    }
+                    df.ctx_pos = snap_ctx_pos.min(pos);
+                    df.ctx_start_valid = snap_valid_start.min(df.ctx_pos);
+                    restored_df2 = true;
+                }
+            }
+            if !restored_df2 {
+                // Safe fallback if snapshot had no DFlash2 ring: mark valid window empty starting at `pos`!
+                df.ctx_pos = pos;
+                df.ctx_start_valid = pos;
+            }
         }
         Ok(())
     }

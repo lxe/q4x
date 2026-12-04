@@ -14,7 +14,10 @@ use crate::gpu::{Arg, Buf, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
     ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_EXCHANGE_TOKENS, MAX_TOPK, NUM_GRAPH_FLAGS,
 };
-use crate::spec::{lossless_verify, prompt_lookup_draft, SamplerParams, SpecMode, SpecStepOut};
+use crate::spec::{
+    lossless_verify, lossless_verify_topk, prompt_lookup_draft, SamplerParams, SpecMode,
+    SpecStepOut,
+};
 use crate::state::{
     EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
     QSA_NKV, QSA_POOL,
@@ -208,6 +211,8 @@ struct Kernels {
     moe_combine_hc_and_norm: Kernel,
     sampler_argmax_p1: Kernel,
     sampler_argmax_p2: Kernel,
+    sampler_topk_p1: Kernel,
+    sampler_topk_p2: Kernel,
     df2_dyn_conv: Kernel,
     df2_norm_rope: Kernel,
     df2_store_v_ring: Kernel,
@@ -306,6 +311,8 @@ impl Kernels {
             moe_combine_hc_and_norm: g.kernel("moe_combine_hc_and_norm")?,
             sampler_argmax_p1: g.kernel("sampler_argmax_p1")?,
             sampler_argmax_p2: g.kernel("sampler_argmax_p2")?,
+            sampler_topk_p1: g.kernel("sampler_topk_p1")?,
+            sampler_topk_p2: g.kernel("sampler_topk_p2")?,
             df2_dyn_conv: g.kernel("df2_dyn_conv")?,
             df2_norm_rope: g.kernel("df2_norm_rope")?,
             df2_store_v_ring: g.kernel("df2_store_v_ring")?,
@@ -391,6 +398,10 @@ struct Scratch {
     samp_bv: Buf,       // [MAXT, 128] f32
     samp_bi: Buf,       // [MAXT, 128] i32
     samp_tok: Buf,      // [MAXT] i32
+    samp_part_v: Buf,   // [MAXT, 64, 64] f32 (GPU top-k pass 1)
+    samp_part_i: Buf,   // [MAXT, 64, 64] i32 (GPU top-k pass 1)
+    samp_top_p: Buf,    // [MAXT, 64] f32 (GPU top-k pass 2 normalized probs)
+    samp_top_i: Buf,    // [MAXT, 64] i32 (GPU top-k pass 2 token ids)
     // DFlash2 taps & scratch (GPU0 only)
     df2_taps: Buf,      // [C, 10240] f32
     df2_ctx: Buf,       // [C, 2048] f32
@@ -486,6 +497,10 @@ impl Scratch {
             samp_bv: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
             samp_bi: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
             samp_tok: g.alloc(MAX_EXCHANGE_TOKENS * 4)?,
+            samp_part_v: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 64 * 4 } else { 16 })?,
+            samp_part_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 64 * 4 } else { 16 })?,
+            samp_top_p: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
+            samp_top_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
             df2_taps: g.alloc(c * 5 * HIDDEN_DIM * 4)?,
             df2_ctx: g.alloc(c * HIDDEN_DIM * 4)?,
             df2_h: g.alloc(8 * HIDDEN_DIM * 4)?,
@@ -1002,6 +1017,49 @@ impl Q4xEngine {
             if acc == draft.len() {
                 em.push(argmax_toks[draft.len()] as u32);
             }
+            self.last_logits = None;
+            (em, acc)
+        } else if params.presence_penalty <= 0.0 && (params.top_k == 0 || params.top_k <= 64) {
+            // Fast GPU top-K + temperature + top-P path: downloads only `m * k * 8` bytes
+            // (~1.28 KB at M=8, K=20) instead of `8 MB` of FP32 logits + 2M-float CPU scan!
+            let k_val = if params.top_k == 0 {
+                64usize
+            } else {
+                params.top_k.min(64)
+            };
+            self.gpu0.launch(
+                self.k0.sampler_topk_p1,
+                (64, m as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.logits.ptr),
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::I(vocab as i32),
+                    Arg::I(k_val as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_topk_p2,
+                (m as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(self.s0.samp_top_p.ptr),
+                    Arg::P(self.s0.samp_top_i.ptr),
+                    Arg::I(k_val as i32),
+                    Arg::F(1.0 / params.temperature),
+                    Arg::F(params.top_p),
+                ],
+            )?;
+            let top_probs: Vec<f32> = self.gpu0.download(self.s0.samp_top_p.ptr, m * k_val)?;
+            let top_ids: Vec<i32> = self.gpu0.download(self.s0.samp_top_i.ptr, m * k_val)?;
+            let (em, acc) = lossless_verify_topk(&draft, &top_ids, &top_probs, k_val, rng_state);
             self.last_logits = None;
             (em, acc)
         } else {
@@ -3206,9 +3264,12 @@ impl Q4xEngine {
                 } else {
                     (pos0 + off + sub) / QSA_POOL
                 };
+                // Persistent grid-stride cap (<= 128 blocks in X): avoids launching 163,840 empty
+                // CTAs per step inside 1M-ctx CUDA Graphs when `pos` is only 2K-64K!
+                let score_grid_x = ((score_blocks as u32).div_ceil(128)).min(128);
                 gpu.launch(
                     k.qsa_indexer_score,
-                    ((score_blocks as u32).div_ceil(128), sub as u32, 1),
+                    (score_grid_x, sub as u32, 1),
                     128,
                     0,
                     &[
@@ -3268,7 +3329,7 @@ impl Q4xEngine {
             } else if t_len == 1 {
                 QSA_MAX_SPLITS
             } else if pos_ptr != 0 {
-                if use_sparse { QSA_MAX_SPLITS } else { 8 }
+                QSA_MAX_SPLITS
             } else {
                 let attended_est = if use_sparse { 2052 } else { pos0 + t_len };
                 if attended_est >= 1024 {
@@ -3283,7 +3344,7 @@ impl Q4xEngine {
             gpu.launch(
                 k.qsa_attn_splitkv,
                 (n_splits as u32, 2, t_len as u32),
-                QSA_HD as u32,
+                128,
                 0,
                 &[
                     Arg::P(sc.qsa_q.ptr),
@@ -4462,6 +4523,10 @@ impl Q4xEngine {
                 ],
             )?;
         }
+        if pos0 > df_st.ctx_pos {
+            // Discontiguous jump (e.g. after partial restore): never attend to unpopulated ring slots!
+            df_st.ctx_start_valid = pos0;
+        }
         df_st.ctx_pos = pos0 + t_len;
         Ok(())
     }
@@ -4512,7 +4577,10 @@ impl Q4xEngine {
         let eps = df2.cfg.rms_norm_eps as f32;
         let theta = df2.cfg.rope_theta as f32;
         let pos0 = self.state.pos;
-        let ctx_len = df_st.ctx_pos.min(df_st.ring_cap);
+        let ctx_len = df_st
+            .ctx_pos
+            .saturating_sub(df_st.ctx_start_valid)
+            .min(df_st.ring_cap);
         let ctx_start = df_st.ctx_pos.saturating_sub(ctx_len);
 
         for (l, lw) in df2.layers.iter().enumerate() {
@@ -4676,7 +4744,7 @@ impl Q4xEngine {
             let df_splits: usize = if ctx_len >= 512 { 16 } else { 8 };
             self.gpu0.launch(
                 self.k0.df2_block_attn,
-                (df_splits as u32, 2, block_size as u32),
+                (df_splits as u32, 2, (block_size as u32).div_ceil(2)),
                 128,
                 0,
                 &[

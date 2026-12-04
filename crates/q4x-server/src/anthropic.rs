@@ -145,7 +145,15 @@ pub async fn messages(
     };
 
     if req.stream {
-        stream_anthropic_sse(st, rx, msg_id, model, n_prompt, effort.is_thinking())
+        stream_anthropic_sse(
+            st,
+            rx,
+            msg_id,
+            model,
+            n_prompt,
+            effort.is_thinking(),
+            tools,
+        )
     } else {
         complete_anthropic_json(st, rx, msg_id, model, n_prompt, effort.is_thinking()).await
     }
@@ -269,6 +277,7 @@ enum ActiveBlock {
     None,
     Thinking(usize),
     Text(usize),
+    ToolUse(usize),
 }
 
 fn stream_anthropic_sse(
@@ -278,12 +287,14 @@ fn stream_anthropic_sse(
     model: String,
     n_prompt: usize,
     prefilled_think_open: bool,
+    tools: Vec<CanonicalTool>,
 ) -> Response {
     let keepalive = st.cfg.keepalive;
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
-        let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+        let mut parser =
+            AssistantStreamParser::new_with_tools(st.tok.clone(), prefilled_think_open, &tools);
         let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut started = false;
         let mut active = ActiveBlock::None;
@@ -300,7 +311,9 @@ fn stream_anthropic_sse(
         let close_block = |tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, active: &mut ActiveBlock| {
             let idx = match *active {
                 ActiveBlock::None => None,
-                ActiveBlock::Thinking(i) | ActiveBlock::Text(i) => Some(i),
+                ActiveBlock::Thinking(i) | ActiveBlock::Text(i) | ActiveBlock::ToolUse(i) => {
+                    Some(i)
+                }
             };
             *active = ActiveBlock::None;
             let tx = tx.clone();
@@ -451,7 +464,7 @@ async fn emit_anthropic_delta(
         AssistantDelta::Reasoning(text) => {
             let idx = match *active {
                 ActiveBlock::Thinking(i) => i,
-                ActiveBlock::Text(old) => {
+                ActiveBlock::Text(old) | ActiveBlock::ToolUse(old) => {
                     if !send("content_block_stop", json!({"type": "content_block_stop", "index": old})).await {
                         return false;
                     }
@@ -492,7 +505,7 @@ async fn emit_anthropic_delta(
         AssistantDelta::Content(text) => {
             let idx = match *active {
                 ActiveBlock::Text(i) => i,
-                ActiveBlock::Thinking(old) => {
+                ActiveBlock::Thinking(old) | ActiveBlock::ToolUse(old) => {
                     if !send("content_block_stop", json!({"type": "content_block_stop", "index": old})).await {
                         return false;
                     }
@@ -530,51 +543,67 @@ async fn emit_anthropic_delta(
             )
             .await
         }
-        AssistantDelta::ToolCall(tc) => {
-            if let ActiveBlock::Thinking(old) | ActiveBlock::Text(old) = *active {
+        AssistantDelta::ToolCallStart { id, name, .. } => {
+            if let ActiveBlock::Thinking(old) | ActiveBlock::Text(old) | ActiveBlock::ToolUse(old) =
+                *active
+            {
                 *active = ActiveBlock::None;
-                if !send("content_block_stop", json!({"type": "content_block_stop", "index": old})).await {
+                if !send(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": old}),
+                )
+                .await
+                {
                     return false;
                 }
             }
             *saw_tool = true;
             let idx = *next_block_idx;
             *next_block_idx += 1;
-            if !send(
+            *active = ActiveBlock::ToolUse(idx);
+            send(
                 "content_block_start",
                 json!({
                     "type": "content_block_start",
                     "index": idx,
                     "content_block": {
                         "type": "tool_use",
-                        "id": tc.id,
-                        "name": tc.name,
+                        "id": id,
+                        "name": name,
                         "input": {}
                     }
                 }),
             )
             .await
-            {
-                return false;
+        }
+        AssistantDelta::ToolCallArgsDelta {
+            arguments_delta, ..
+        } => {
+            if let ActiveBlock::ToolUse(idx) = *active {
+                send(
+                    "content_block_delta",
+                    json!({
+                        "type": "content_block_delta",
+                        "index": idx,
+                        "delta": {"type": "input_json_delta", "partial_json": arguments_delta}
+                    }),
+                )
+                .await
+            } else {
+                true
             }
-            let partial = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
-            if !send(
-                "content_block_delta",
-                json!({
-                    "type": "content_block_delta",
-                    "index": idx,
-                    "delta": {"type": "input_json_delta", "partial_json": partial}
-                }),
-            )
-            .await
-            {
-                return false;
+        }
+        AssistantDelta::ToolCall(_) => {
+            if let ActiveBlock::ToolUse(idx) = *active {
+                *active = ActiveBlock::None;
+                send(
+                    "content_block_stop",
+                    json!({"type": "content_block_stop", "index": idx}),
+                )
+                .await
+            } else {
+                true
             }
-            send(
-                "content_block_stop",
-                json!({"type": "content_block_stop", "index": idx}),
-            )
-            .await
         }
     }
 }

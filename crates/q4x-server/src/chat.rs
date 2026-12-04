@@ -195,6 +195,18 @@ pub trait ChatTokenizer: Send + Sync {
 pub enum AssistantDelta {
     Reasoning(String),
     Content(String),
+    /// Emitted as soon as `<function=NAME>` is decoded inside `<tool_call>`.
+    ToolCallStart {
+        index: usize,
+        id: String,
+        name: String,
+    },
+    /// Incremental valid JSON fragment of `function.arguments` (starts with `{`, ends with `}`).
+    ToolCallArgsDelta {
+        index: usize,
+        arguments_delta: String,
+    },
+    /// Emitted when `</tool_call>` completes (holds the final canonical `ParsedToolCall`).
     ToolCall(ParsedToolCall),
 }
 
@@ -208,10 +220,111 @@ enum ParserPhase {
     ToolCall,
 }
 
+#[derive(Debug, Clone)]
+enum ToolParamMode {
+    AwaitFunction,
+    AwaitParam,
+    ParamLeadingNl {
+        key: String,
+        schema_type: Option<String>,
+    },
+    ParamString {
+        key: String,
+        raw_acc: String,
+    },
+    ParamRawJson {
+        key: String,
+        raw_acc: String,
+    },
+    ParamBuffered {
+        key: String,
+    },
+    Done,
+}
+
+#[derive(Debug, Clone)]
+struct ToolCallStreamState {
+    index: usize,
+    id: String,
+    name: String,
+    started: bool,
+    closed_brace: bool,
+    param_count: usize,
+    buf: String,
+    mode: ToolParamMode,
+    args: serde_json::Map<String, Value>,
+}
+
+impl ToolCallStreamState {
+    fn new(index: usize) -> Self {
+        Self {
+            index,
+            id: format!("call_{index:04}"),
+            name: String::new(),
+            started: false,
+            closed_brace: false,
+            param_count: 0,
+            buf: String::new(),
+            mode: ToolParamMode::AwaitFunction,
+            args: serde_json::Map::new(),
+        }
+    }
+}
+
+/// JSON-escape raw text for insertion *inside* an already-opened JSON string literal (no outer quotes).
+fn json_escape_inner(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn floor_char_boundary_idx(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn build_tool_param_types(tools: &[CanonicalTool]) -> HashMap<(String, String), String> {
+    let mut map = HashMap::new();
+    for t in tools {
+        if let Some(props) = t.parameters.get("properties").and_then(Value::as_object) {
+            for (k, v) in props {
+                if let Some(ty) = v.get("type").and_then(Value::as_str) {
+                    map.insert((t.name.clone(), k.clone()), ty.to_string());
+                } else if let Some(arr) = v.get("type").and_then(Value::as_array) {
+                    if let Some(ty) = arr.iter().filter_map(Value::as_str).find(|s| *s != "null") {
+                        map.insert((t.name.clone(), k.clone()), ty.to_string());
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
 /// Streaming token-ID-driven parser for Qwen4 assistant outputs.
 ///
 /// Tracks `<think>`, `</think>`, `<tool_call>`, and `</tool_call>` strictly by their control
 /// token IDs so raw text containing literal `"<think>"` or `"<tool_call>"` never corrupts parsing.
+/// Streams `<tool_call>` parameter values incrementally as valid JSON argument deltas so clients
+/// like Pi can live-stream syntax-highlighted code as Qwen4 writes it!
 pub struct AssistantStreamParser {
     tok: Arc<dyn ChatTokenizer>,
     ids: ControlTokenIds,
@@ -220,8 +333,13 @@ pub struct AssistantStreamParser {
     pending_text_ids: Vec<u32>,
     /// Previous decoded string of `pending_text_ids` for exact incremental diffing.
     emitted_text_len: usize,
-    /// Buffered token IDs inside an open `<tool_call>...</tool_call>` block.
+    /// Buffered token IDs inside an open `<tool_call>...</tool_call>` block (for canonical finalize/fallback).
     tool_buf_ids: Vec<u32>,
+    /// Rolling token IDs for safe incremental UTF-8 decode inside `<tool_call>`.
+    tool_pending_ids: Vec<u32>,
+    tool_emitted_len: usize,
+    tool_stream: Option<ToolCallStreamState>,
+    tool_param_types: HashMap<(String, String), String>,
     tool_call_seq: usize,
     /// Whether we saw any token yet (for optional leading `<think>` if prompt didn't prefill it).
     seen_any: bool,
@@ -232,10 +350,18 @@ pub struct AssistantStreamParser {
 }
 
 impl AssistantStreamParser {
-    /// Create a parser for a generation stream.
-    /// `prefilled_think_open` is `true` when the prompt ended with `<think>` (thinking enabled),
-    /// and `false` when the prompt ended with `<think></think>` (`reasoning_effort == off`).
+    /// Create a parser for a generation stream without tool schema hints.
     pub fn new(tok: Arc<dyn ChatTokenizer>, prefilled_think_open: bool) -> Self {
+        Self::new_with_tools(tok, prefilled_think_open, &[])
+    }
+
+    /// Create a parser for a generation stream with tool parameter schemas for optimal
+    /// incremental string/JSON streaming inside `<tool_call>`.
+    pub fn new_with_tools(
+        tok: Arc<dyn ChatTokenizer>,
+        prefilled_think_open: bool,
+        tools: &[CanonicalTool],
+    ) -> Self {
         let ids = tok.control_ids();
         Self {
             tok,
@@ -248,6 +374,10 @@ impl AssistantStreamParser {
             pending_text_ids: Vec::new(),
             emitted_text_len: 0,
             tool_buf_ids: Vec::new(),
+            tool_pending_ids: Vec::new(),
+            tool_emitted_len: 0,
+            tool_stream: None,
+            tool_param_types: build_tool_param_types(tools),
             tool_call_seq: 0,
             seen_any: false,
             reasoning_acc: String::new(),
@@ -289,6 +419,9 @@ impl AssistantStreamParser {
                 if token_id == self.ids.tool_call_start {
                     self.flush_text_span(&mut out, false);
                     self.tool_buf_ids.clear();
+                    self.tool_pending_ids.clear();
+                    self.tool_emitted_len = 0;
+                    self.tool_stream = Some(ToolCallStreamState::new(self.tool_call_seq));
                     self.phase = ParserPhase::ToolCall;
                 } else if token_id == self.ids.think_end {
                     // Defensive ignore of stray `</think>`.
@@ -299,21 +432,12 @@ impl AssistantStreamParser {
             }
             ParserPhase::ToolCall => {
                 if token_id == self.ids.tool_call_end {
-                    let body = self.tok.decode_tokens(&self.tool_buf_ids);
-                    self.tool_buf_ids.clear();
+                    self.finish_tool_call(&mut out);
                     self.phase = ParserPhase::Content;
-                    let idx = self.tool_call_seq;
-                    self.tool_call_seq += 1;
-                    if let Some(tc) = parse_qwen4_tool_call_body(&body, idx) {
-                        self.tool_calls.push(tc.clone());
-                        out.push(AssistantDelta::ToolCall(tc));
-                    } else if !body.is_empty() {
-                        // Malformed tool call fallback: emit raw text rather than silently dropping.
-                        self.content_acc.push_str(&body);
-                        out.push(AssistantDelta::Content(body));
-                    }
                 } else {
                     self.tool_buf_ids.push(token_id);
+                    self.tool_pending_ids.push(token_id);
+                    self.pump_tool_utf8(&mut out, false);
                 }
             }
         }
@@ -328,22 +452,422 @@ impl AssistantStreamParser {
             ParserPhase::Thinking => self.flush_text_span(&mut out, true),
             ParserPhase::Content => self.flush_text_span(&mut out, false),
             ParserPhase::ToolCall => {
-                if !self.tool_buf_ids.is_empty() {
-                    let body = self.tok.decode_tokens(&self.tool_buf_ids);
-                    self.tool_buf_ids.clear();
-                    let idx = self.tool_call_seq;
-                    self.tool_call_seq += 1;
-                    if let Some(tc) = parse_qwen4_tool_call_body(&body, idx) {
-                        self.tool_calls.push(tc.clone());
-                        out.push(AssistantDelta::ToolCall(tc));
-                    } else {
-                        self.content_acc.push_str(&body);
-                        out.push(AssistantDelta::Content(body));
-                    }
+                if !self.tool_buf_ids.is_empty() || self.tool_stream.is_some() {
+                    self.finish_tool_call(&mut out);
                 }
             }
         }
         out
+    }
+
+    fn pump_tool_utf8(&mut self, out: &mut Vec<AssistantDelta>, force_flush: bool) {
+        if !self.tool_pending_ids.is_empty() {
+            let decoded = self.tok.decode_tokens(&self.tool_pending_ids);
+            if !force_flush && decoded.ends_with('\u{FFFD}') {
+                return;
+            }
+            if decoded.len() > self.tool_emitted_len {
+                let delta = &decoded[self.tool_emitted_len..];
+                self.tool_emitted_len = decoded.len();
+                if let Some(ts) = &mut self.tool_stream {
+                    ts.buf.push_str(delta);
+                }
+            }
+            if force_flush || self.tool_pending_ids.len() >= 16 {
+                self.tool_pending_ids.clear();
+                self.tool_emitted_len = 0;
+            }
+        }
+        self.advance_tool_stream(out, force_flush);
+    }
+
+    fn advance_tool_stream(&mut self, out: &mut Vec<AssistantDelta>, force_flush: bool) {
+        // Tail holdback of 14 bytes == "\r\n</parameter>".len() guarantees we never leak
+        // a partial closing tag or its preceding single newline into streamed JSON args.
+        const CLOSE_TAG: &str = "</parameter>";
+        const HOLDBACK: usize = 14;
+
+        let Some(mut ts) = self.tool_stream.take() else {
+            return;
+        };
+
+        loop {
+            match &mut ts.mode {
+                ToolParamMode::AwaitFunction => {
+                    let Some(fn_open) = ts.buf.find("<function=") else {
+                        break;
+                    };
+                    let after_eq = fn_open + "<function=".len();
+                    let Some(rel_end) = ts.buf[after_eq..].find('>') else {
+                        break;
+                    };
+                    let name = ts.buf[after_eq..after_eq + rel_end].trim().to_string();
+                    ts.buf.drain(..after_eq + rel_end + 1);
+                    ts.name = name.clone();
+                    ts.started = true;
+                    out.push(AssistantDelta::ToolCallStart {
+                        index: ts.index,
+                        id: ts.id.clone(),
+                        name,
+                    });
+                    out.push(AssistantDelta::ToolCallArgsDelta {
+                        index: ts.index,
+                        arguments_delta: "{".to_string(),
+                    });
+                    ts.mode = ToolParamMode::AwaitParam;
+                }
+                ToolParamMode::AwaitParam => {
+                    let p_pos = ts.buf.find("<parameter=");
+                    let fn_close = ts.buf.find("</function>");
+                    match (p_pos, fn_close) {
+                        (Some(p), Some(fc)) if p < fc => {
+                            let after_p = p + "<parameter=".len();
+                            let Some(rel_end) = ts.buf[after_p..].find('>') else {
+                                break;
+                            };
+                            let key = ts.buf[after_p..after_p + rel_end].trim().to_string();
+                            ts.buf.drain(..after_p + rel_end + 1);
+                            let schema_type = self
+                                .tool_param_types
+                                .get(&(ts.name.clone(), key.clone()))
+                                .cloned();
+                            ts.mode = ToolParamMode::ParamLeadingNl { key, schema_type };
+                        }
+                        (Some(p), None) => {
+                            let after_p = p + "<parameter=".len();
+                            let Some(rel_end) = ts.buf[after_p..].find('>') else {
+                                break;
+                            };
+                            let key = ts.buf[after_p..after_p + rel_end].trim().to_string();
+                            ts.buf.drain(..after_p + rel_end + 1);
+                            let schema_type = self
+                                .tool_param_types
+                                .get(&(ts.name.clone(), key.clone()))
+                                .cloned();
+                            ts.mode = ToolParamMode::ParamLeadingNl { key, schema_type };
+                        }
+                        (_, Some(fc)) => {
+                            ts.buf.drain(..fc + "</function>".len());
+                            if !ts.closed_brace {
+                                ts.closed_brace = true;
+                                out.push(AssistantDelta::ToolCallArgsDelta {
+                                    index: ts.index,
+                                    arguments_delta: "}".to_string(),
+                                });
+                            }
+                            ts.mode = ToolParamMode::Done;
+                        }
+                        (None, None) => break,
+                    }
+                }
+                ToolParamMode::ParamLeadingNl { .. } => {
+                    // Wait for at least 2 bytes (unless flushing) so `\r\n` vs `\n` is unambiguous.
+                    if !force_flush && ts.buf.len() < 2 {
+                        break;
+                    }
+                    if ts.buf.starts_with("\r\n") {
+                        ts.buf.drain(..2);
+                    } else if ts.buf.starts_with('\n') {
+                        ts.buf.drain(..1);
+                    }
+                    let ToolParamMode::ParamLeadingNl { key, schema_type } =
+                        std::mem::replace(&mut ts.mode, ToolParamMode::Done)
+                    else {
+                        unreachable!()
+                    };
+                    if schema_type.as_deref() == Some("string") {
+                        let comma = if ts.param_count > 0 { "," } else { "" };
+                        let key_json =
+                            serde_json::to_string(&key).unwrap_or_else(|_| format!("\"{key}\""));
+                        ts.param_count += 1;
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: format!("{comma}{key_json}:\""),
+                        });
+                        ts.mode = ToolParamMode::ParamString {
+                            key,
+                            raw_acc: String::new(),
+                        };
+                    } else if matches!(schema_type.as_deref(), Some("array" | "object")) {
+                        if !force_flush && ts.buf.is_empty() {
+                            ts.mode = ToolParamMode::ParamLeadingNl { key, schema_type };
+                            break;
+                        }
+                        if ts.buf.starts_with('[') || ts.buf.starts_with('{') {
+                            let comma = if ts.param_count > 0 { "," } else { "" };
+                            let key_json =
+                                serde_json::to_string(&key).unwrap_or_else(|_| format!("\"{key}\""));
+                            ts.param_count += 1;
+                            out.push(AssistantDelta::ToolCallArgsDelta {
+                                index: ts.index,
+                                arguments_delta: format!("{comma}{key_json}:"),
+                            });
+                            ts.mode = ToolParamMode::ParamRawJson {
+                                key,
+                                raw_acc: String::new(),
+                            };
+                        } else {
+                            ts.mode = ToolParamMode::ParamBuffered { key };
+                        }
+                    } else {
+                        ts.mode = ToolParamMode::ParamBuffered { key };
+                    }
+                }
+                ToolParamMode::ParamString { .. } => {
+                    if let Some(p_close) = ts.buf.find(CLOSE_TAG) {
+                        let mut tail = &ts.buf[..p_close];
+                        if let Some(s) = tail.strip_suffix("\r\n") {
+                            tail = s;
+                        } else if let Some(s) = tail.strip_suffix('\n') {
+                            tail = s;
+                        }
+                        let tail_owned = tail.to_string();
+                        ts.buf.drain(..p_close + CLOSE_TAG.len());
+                        let ToolParamMode::ParamString { key, mut raw_acc } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::AwaitParam)
+                        else {
+                            unreachable!()
+                        };
+                        raw_acc.push_str(&tail_owned);
+                        let mut delta = json_escape_inner(&tail_owned);
+                        delta.push('"');
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: delta,
+                        });
+                        ts.args.insert(key, Value::String(raw_acc));
+                    } else if force_flush {
+                        let tail_owned = std::mem::take(&mut ts.buf);
+                        let ToolParamMode::ParamString { key, mut raw_acc } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::Done)
+                        else {
+                            unreachable!()
+                        };
+                        raw_acc.push_str(&tail_owned);
+                        let mut delta = json_escape_inner(&tail_owned);
+                        delta.push('"');
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: delta,
+                        });
+                        ts.args.insert(key, Value::String(raw_acc));
+                        break;
+                    } else if ts.buf.len() > HOLDBACK {
+                        let safe_end = floor_char_boundary_idx(&ts.buf, ts.buf.len() - HOLDBACK);
+                        if safe_end == 0 {
+                            break;
+                        }
+                        let chunk = ts.buf[..safe_end].to_string();
+                        ts.buf.drain(..safe_end);
+                        if let ToolParamMode::ParamString { raw_acc, .. } = &mut ts.mode {
+                            raw_acc.push_str(&chunk);
+                        }
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: json_escape_inner(&chunk),
+                        });
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ToolParamMode::ParamRawJson { .. } => {
+                    if let Some(p_close) = ts.buf.find(CLOSE_TAG) {
+                        let mut tail = &ts.buf[..p_close];
+                        if let Some(s) = tail.strip_suffix("\r\n") {
+                            tail = s;
+                        } else if let Some(s) = tail.strip_suffix('\n') {
+                            tail = s;
+                        }
+                        let tail_owned = tail.to_string();
+                        ts.buf.drain(..p_close + CLOSE_TAG.len());
+                        let ToolParamMode::ParamRawJson { key, mut raw_acc } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::AwaitParam)
+                        else {
+                            unreachable!()
+                        };
+                        raw_acc.push_str(&tail_owned);
+                        if !tail_owned.is_empty() {
+                            out.push(AssistantDelta::ToolCallArgsDelta {
+                                index: ts.index,
+                                arguments_delta: tail_owned,
+                            });
+                        }
+                        let val = serde_json::from_str::<Value>(&raw_acc)
+                            .unwrap_or_else(|_| Value::String(raw_acc));
+                        ts.args.insert(key, val);
+                    } else if force_flush {
+                        let tail_owned = std::mem::take(&mut ts.buf);
+                        let ToolParamMode::ParamRawJson { key, mut raw_acc } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::Done)
+                        else {
+                            unreachable!()
+                        };
+                        raw_acc.push_str(&tail_owned);
+                        if !tail_owned.is_empty() {
+                            out.push(AssistantDelta::ToolCallArgsDelta {
+                                index: ts.index,
+                                arguments_delta: tail_owned,
+                            });
+                        }
+                        let val = serde_json::from_str::<Value>(&raw_acc)
+                            .unwrap_or_else(|_| Value::String(raw_acc));
+                        ts.args.insert(key, val);
+                        break;
+                    } else if ts.buf.len() > HOLDBACK {
+                        let safe_end = floor_char_boundary_idx(&ts.buf, ts.buf.len() - HOLDBACK);
+                        if safe_end == 0 {
+                            break;
+                        }
+                        let chunk = ts.buf[..safe_end].to_string();
+                        ts.buf.drain(..safe_end);
+                        if let ToolParamMode::ParamRawJson { raw_acc, .. } = &mut ts.mode {
+                            raw_acc.push_str(&chunk);
+                        }
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: chunk,
+                        });
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ToolParamMode::ParamBuffered { .. } => {
+                    if let Some(p_close) = ts.buf.find(CLOSE_TAG) {
+                        let mut raw_val = &ts.buf[..p_close];
+                        if let Some(s) = raw_val.strip_suffix("\r\n") {
+                            raw_val = s;
+                        } else if let Some(s) = raw_val.strip_suffix('\n') {
+                            raw_val = s;
+                        }
+                        let raw_owned = raw_val.to_string();
+                        ts.buf.drain(..p_close + CLOSE_TAG.len());
+                        let ToolParamMode::ParamBuffered { key, .. } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::AwaitParam)
+                        else {
+                            unreachable!()
+                        };
+                        let val = serde_json::from_str::<Value>(&raw_owned)
+                            .unwrap_or_else(|_| Value::String(raw_owned));
+                        let comma = if ts.param_count > 0 { "," } else { "" };
+                        let key_json =
+                            serde_json::to_string(&key).unwrap_or_else(|_| format!("\"{key}\""));
+                        let val_json = serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
+                        ts.param_count += 1;
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: format!("{comma}{key_json}:{val_json}"),
+                        });
+                        ts.args.insert(key, val);
+                    } else if !force_flush && ts.buf.len() >= 24 {
+                        // Schema-free fallback: if a long parameter clearly isn't a JSON literal,
+                        // auto-promote it to live streaming string mode!
+                        let trimmed_start = ts.buf.trim_start();
+                        let maybe_json = trimmed_start.starts_with('{')
+                            || trimmed_start.starts_with('[')
+                            || trimmed_start.starts_with('"')
+                            || trimmed_start.starts_with("true")
+                            || trimmed_start.starts_with("false")
+                            || trimmed_start.starts_with("null")
+                            || trimmed_start
+                                .as_bytes()
+                                .first()
+                                .is_some_and(|b| b.is_ascii_digit() || *b == b'-');
+                        if !maybe_json {
+                            let ToolParamMode::ParamBuffered { key, .. } =
+                                std::mem::replace(&mut ts.mode, ToolParamMode::Done)
+                            else {
+                                unreachable!()
+                            };
+                            let comma = if ts.param_count > 0 { "," } else { "" };
+                            let key_json = serde_json::to_string(&key)
+                                .unwrap_or_else(|_| format!("\"{key}\""));
+                            ts.param_count += 1;
+                            out.push(AssistantDelta::ToolCallArgsDelta {
+                                index: ts.index,
+                                arguments_delta: format!("{comma}{key_json}:\""),
+                            });
+                            ts.mode = ToolParamMode::ParamString {
+                                key,
+                                raw_acc: String::new(),
+                            };
+                        } else {
+                            break;
+                        }
+                    } else if force_flush {
+                        let raw_owned = std::mem::take(&mut ts.buf);
+                        let ToolParamMode::ParamBuffered { key, .. } =
+                            std::mem::replace(&mut ts.mode, ToolParamMode::Done)
+                        else {
+                            unreachable!()
+                        };
+                        let val = serde_json::from_str::<Value>(&raw_owned)
+                            .unwrap_or_else(|_| Value::String(raw_owned));
+                        let comma = if ts.param_count > 0 { "," } else { "" };
+                        let key_json =
+                            serde_json::to_string(&key).unwrap_or_else(|_| format!("\"{key}\""));
+                        let val_json = serde_json::to_string(&val).unwrap_or_else(|_| "null".into());
+                        ts.param_count += 1;
+                        out.push(AssistantDelta::ToolCallArgsDelta {
+                            index: ts.index,
+                            arguments_delta: format!("{comma}{key_json}:{val_json}"),
+                        });
+                        ts.args.insert(key, val);
+                        break;
+                    } else {
+                        break;
+                    }
+                }
+                ToolParamMode::Done => break,
+            }
+        }
+
+        self.tool_stream = Some(ts);
+    }
+
+    fn finish_tool_call(&mut self, out: &mut Vec<AssistantDelta>) {
+        self.pump_tool_utf8(out, true);
+        let body = self.tok.decode_tokens(&self.tool_buf_ids);
+        self.tool_buf_ids.clear();
+        self.tool_pending_ids.clear();
+        self.tool_emitted_len = 0;
+
+        let ts = self.tool_stream.take();
+        if let Some(mut ts) = ts {
+            if ts.started {
+                if !ts.closed_brace {
+                    ts.closed_brace = true;
+                    out.push(AssistantDelta::ToolCallArgsDelta {
+                        index: ts.index,
+                        arguments_delta: "}".to_string(),
+                    });
+                }
+                let idx = self.tool_call_seq;
+                self.tool_call_seq += 1;
+                let tc = parse_qwen4_tool_call_body(&body, idx).unwrap_or(ParsedToolCall {
+                    id: ts.id,
+                    name: ts.name,
+                    arguments: Value::Object(ts.args),
+                });
+                self.tool_calls.push(tc.clone());
+                out.push(AssistantDelta::ToolCall(tc));
+                return;
+            }
+        }
+
+        // Fallback for malformed `<tool_call>` block without `<function=...>`
+        if !body.is_empty() {
+            let idx = self.tool_call_seq;
+            if let Some(tc) = parse_qwen4_tool_call_body(&body, idx) {
+                self.tool_call_seq += 1;
+                self.tool_calls.push(tc.clone());
+                out.push(AssistantDelta::ToolCall(tc));
+            } else {
+                self.content_acc.push_str(&body);
+                out.push(AssistantDelta::Content(body));
+            }
+        }
     }
 
     pub fn into_parsed(mut self) -> ParsedAssistantResponse {
@@ -536,9 +1060,12 @@ impl MockTokenizer {
                 out.push(id);
                 rest = &rest[len..];
             } else {
-                let b = rest.as_bytes()[0];
-                out.push(b as u32);
-                rest = &rest[1..];
+                let ch = rest.chars().next().unwrap();
+                let n = ch.len_utf8();
+                for &b in &rest.as_bytes()[..n] {
+                    out.push(b as u32);
+                }
+                rest = &rest[n..];
             }
         }
         out
@@ -854,5 +1381,72 @@ mod tests {
             .filter(|&&id| id == tok.control_ids().im_start)
             .count();
         assert_eq!(im_starts, 3);
+    }
+
+    #[test]
+    fn streams_tool_call_code_arguments_incrementally_as_valid_json() {
+        let tok = Arc::new(MockTokenizer::new());
+        let tools = vec![CanonicalTool {
+            name: "write".into(),
+            description: Some("Write file".into()),
+            parameters: serde_json::json!({
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "content": { "type": "string" }
+                }
+            }),
+        }];
+        let code = "import sys\nprint(\"hello \\\"braille\\\" ⣿\\n\")\n";
+        let raw = format!(
+            "<tool_call>\n<function=write>\n<parameter=path>\ncube.py\n</parameter>\n<parameter=content>\n{code}\n</parameter>\n</function>\n</tool_call><|im_end|>"
+        );
+        let ids = tok.encode_with_special(&raw);
+        let tool_end_id = tok.control_ids().tool_call_end;
+        let mut parser = AssistantStreamParser::new_with_tools(tok, false, &tools);
+
+        let mut args_streamed = String::new();
+        let mut chunks_before_end = 0usize;
+        let mut saw_start = false;
+        let mut saw_end = false;
+        for id in ids {
+            let is_end = id == tool_end_id;
+            for d in parser.push_token(id) {
+                match d {
+                    AssistantDelta::ToolCallStart { index, name, .. } => {
+                        assert_eq!(index, 0);
+                        assert_eq!(name, "write");
+                        assert!(!is_end, "ToolCallStart must fire before </tool_call>");
+                        saw_start = true;
+                    }
+                    AssistantDelta::ToolCallArgsDelta {
+                        index,
+                        arguments_delta,
+                    } => {
+                        assert_eq!(index, 0);
+                        if !is_end {
+                            chunks_before_end += 1;
+                        }
+                        args_streamed.push_str(&arguments_delta);
+                    }
+                    AssistantDelta::ToolCall(tc) => {
+                        assert_eq!(tc.name, "write");
+                        assert_eq!(tc.arguments["path"], "cube.py");
+                        assert_eq!(tc.arguments["content"], code);
+                        saw_end = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        assert!(saw_start && saw_end);
+        assert!(
+            chunks_before_end >= 10,
+            "expected incremental streaming chunks before </tool_call>, got {chunks_before_end}"
+        );
+        let reparsed: Value = serde_json::from_str(&args_streamed)
+            .unwrap_or_else(|e| panic!("streamed JSON invalid: {e}\n{args_streamed}"));
+        assert_eq!(reparsed["path"], "cube.py");
+        assert_eq!(reparsed["content"], code);
     }
 }

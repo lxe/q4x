@@ -192,6 +192,7 @@ pub async fn chat_completions(
             n_prompt,
             effort.is_thinking(),
             include_usage,
+            tools,
         )
     } else {
         complete_chat_json(st, rx, id, model, created, n_prompt, effort.is_thinking()).await
@@ -308,12 +309,14 @@ fn stream_chat_sse(
     n_prompt: usize,
     prefilled_think_open: bool,
     include_usage: bool,
+    tools: Vec<CanonicalTool>,
 ) -> Response {
     let keepalive = st.cfg.keepalive;
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
-        let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+        let mut parser =
+            AssistantStreamParser::new_with_tools(st.tok.clone(), prefilled_think_open, &tools);
         let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut sent_role = false;
         let mut tool_idx = 0usize;
@@ -458,21 +461,36 @@ async fn emit_chat_delta(
     let delta_obj = match delta {
         AssistantDelta::Reasoning(s) => json!({"reasoning_content": s}),
         AssistantDelta::Content(s) => json!({"content": s}),
-        AssistantDelta::ToolCall(tc) => {
-            let idx = *tool_idx;
-            *tool_idx += 1;
-            let args_str = serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".into());
+        AssistantDelta::ToolCallStart { index, id, name } => {
+            *tool_idx = (*tool_idx).max(index + 1);
             json!({
                 "tool_calls": [{
-                    "index": idx,
-                    "id": tc.id,
+                    "index": index,
+                    "id": id,
                     "type": "function",
                     "function": {
-                        "name": tc.name,
-                        "arguments": args_str
+                        "name": name,
+                        "arguments": ""
                     }
                 }]
             })
+        }
+        AssistantDelta::ToolCallArgsDelta {
+            index,
+            arguments_delta,
+        } => {
+            json!({
+                "tool_calls": [{
+                    "index": index,
+                    "function": {
+                        "arguments": arguments_delta
+                    }
+                }]
+            })
+        }
+        AssistantDelta::ToolCall(_) => {
+            // Incremental `ToolCallStart` + `ToolCallArgsDelta` already streamed every byte!
+            return true;
         }
     };
     let chunk = json!({
@@ -781,6 +799,8 @@ fn stream_responses_sse(
                                     return;
                                 }
                             }
+                            AssistantDelta::ToolCallStart { .. }
+                            | AssistantDelta::ToolCallArgsDelta { .. } => {}
                             AssistantDelta::ToolCall(tc) => {
                                 let v = json!({
                                     "type": "response.output_item.done",
