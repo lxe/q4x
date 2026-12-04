@@ -3,7 +3,18 @@
 <p align="center"><b>Native Rust + CUDA inference engine for <a href="https://huggingface.co/Qwen/Qwen4-35B-A3B">Qwen4-35B-A3B</a> on dual asymmetric consumer GPUs</b><br>
 2× RTX 3090 (PCIe 4.0 x16 + PCIe 3.0 x4) &amp; 128 GB RAM · 24.5 GB VRAM (22 GB free for 1M+ FP8 KV) · Lossless BF16 N-gram PLE in host RAM · EXL3 Hadamard-128 Trellis · Dual-GPU CUDA Graphs · DFlash2 + Prompt-Lookup + MTP · OpenAI &amp; Anthropic API + embedded llama.cpp WebUI</p>
 
+<p align="center">
+<a href="https://huggingface.co/lxe/Qwen4-35B-A3B-q4x"><img src="https://img.shields.io/badge/%F0%9F%A4%97%20checkpoint-lxe%2FQwen4--35B--A3B--q4x-yellow" alt="HF Checkpoint"></a>
+<a href="docs/ARCHITECTURE.md"><img src="https://img.shields.io/badge/docs-Architecture-blue" alt="Architecture"></a>
+<a href="docs/QUANTIZATION.md"><img src="https://img.shields.io/badge/docs-Quantization%20%26%20Pareto-green" alt="Quantization"></a>
+<a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-lightgrey" alt="License: MIT"></a>
+</p>
+
 `q4x` is a native Rust and CUDA (`sm_86`+) inference engine built from the ground up for **`Qwen/Qwen4-35B-A3B`** (`qwen4_moe`) on asymmetric desktop multi-GPU hardware (such as an RTX 3090 on PCIe 4.0 x16 paired with a second RTX 3090 on a PCIe 3.0 x4 PCH slot without NVLink/P2P).
+
+- **Architecture Deep Dive:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Quantization & KL Pareto Study:** [docs/QUANTIZATION.md](docs/QUANTIZATION.md) · [quant/PARETO_REPORT.md](quant/PARETO_REPORT.md)
+- **Pre-Quantized Checkpoint (24.5 GB + DFlash2):** [`lxe/Qwen4-35B-A3B-q4x`](https://huggingface.co/lxe/Qwen4-35B-A3B-q4x)
 
 It combines **[dsx](https://github.com/lxe/dsx)**'s lock-free Rust+CUDA asymmetric runtime (`cuStreamWaitValue32` mapped write-combined handoff, zero x4 weight streaming, host-RAM N-gram prefetch, multi-session prefix caching, embedded llama.cpp WebUI) with **[HyperQwen](https://github.com/syv-ai/HyperQwen)**'s serving and speculation principles (FP16 Gated DeltaNet recurrent state, calibrated 40K truncated draft vocabulary, parallel DFlash2 + prompt-lookup speculative decoding, split-KV multi-query verify, fast small-`k` / multi-block 248K softmax sampler).
 

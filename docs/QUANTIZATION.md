@@ -1,0 +1,48 @@
+# q4x Quantization Methodology & Pareto Study
+
+This document summarizes the quantization design, external research synthesis, and empirical KL divergence / VRAM Pareto study for **`Qwen/Qwen4-35B-A3B`** on dual RTX 3090s (48 GB total / `46.4 GB` usable VRAM + 128 GB host RAM). Raw data and per-sequence breakdowns live in [`quant/PARETO_REPORT.md`](../quant/PARETO_REPORT.md) and [`quant/ablation_pareto.json`](../quant/ablation_pareto.json).
+
+---
+
+## 1. Sensitivity Hierarchy (External + Empirical Consensus)
+
+Cross-referencing official `Qwen/Qwen4-35B-A3B-FP8`, `RadixArk/Qwen4-35B-A3B-NVFP4`, `mlx-community/Qwen4-35B-A3B-oQ4e-mtp`, Unsloth Dynamic 3.1 GGUF headers (`UD-Q4_K_XL` / `UD-Q5_K_XL` / `UD-Q6_K_XL`), and our own `.102` ablations against exact BF16 teacher logits (`teacher_eval.bin`, 7,418 positions across 6 domains):
+
+1. **Tier 0 — Always Lossless BF16 (`0.913 GB` VRAM + `42.9 GB` Host RAM):**
+   - **Host RAM:** Layer-1 PLE N-gram table (`40.96 GB`, 0.0000 RMSE vs Unsloth IQ4_NL `0.0758`), `embed_tokens` (`1.02 GB`), lazy `vision_tower` (`0.89 GB`).
+   - **GPU0 VRAM:** All `hyper_connection*` (`0.686 GB`; empirically confirmed Q8_0 HC degrades Prose+Long KL by `+0.0016` and All-6 top-1 by `-0.51%`), MoE routers (`mlp.gate`), `shared_expert_gate`, QSA `indexer.*`, Layer-1 `ple.{key_proj,value_proj,conv1d}`, GDN `in_proj_a`/`in_proj_b` (`3.9 MB`, saves `0.004` All-6 KL), all norms/`A_log`/`dt_bias`/`conv1d`, and MTP dense.
+2. **Tier 1 — Repacked `Q8_0` (`2.033 GB` VRAM):**
+   - GDN (`in_proj_qkv`, `in_proj_z`, `out_proj`), QSA (`q/k/v/o_proj`), `shared_expert`, and `lm_head` (`lm_head` Q8_0 vs BF16 measured `0.00001` KL delta while halving head bandwidth).
+3. **Tier 2 — Back-Half & `down_proj`-Weighted EXL3 `mul1` Trellis (`21.560 GB` VRAM):**
+   - Unsloth's Dynamic 3.1 GGUF headers and our own Hessian proxy-error measurements both revealed two strong structural gradients in Qwen4-35B-A3B:
+     - **`down_proj` has ~4× higher quantization error than `gate_up_proj`** at equal bit-width.
+     - **Back-half layers (L16–39) are monotonically more sensitive than front-half layers (L0–15).**
+   - **Per-Expert Hessians (`H1[e]`):** Collecting per-expert Hessians with shrinkage (`α=32` toward layer-shared `H1_shared`) over 65,536 diverse calibration tokens cut H-weighted quantization error by **2.50×** compared to layer-shared Hessians.
+   - **Winning `trellis_backhalf_int5.2` plan (`qwen4-best.q4x`):**
+     - `gate_up_proj`: `5.0 bpw` (`k2=10`) across L0–39
+     - `down_proj`: `5.0 bpw` (`k2=10`) on L0–15, **`6.0 bpw` (`k2=12`) on L16–39**
+     - `mtp.layers.0.mlp.experts`: `5.0 bpw` (`k2=10`)
+     - 100% integer `K ∈ {5, 6}` enables branchless 64-bit GPU unpacking without half-bit alignment overhead, and adding just `+0.83 GB` over uniform 5.0 bpw cuts **38%** of the remaining All-6 KL gap to Q8_0.
+
+---
+
+## 2. Chat-Template KL Floor Diagnostic
+
+During ablation, we observed that **even a `1e-4` Gaussian perturbation on Layer 0 `down_proj`** produces `KL ≈ 0.31` on `agentic_tools` while staying `KL ≈ 0.014` on `factual_recall` and `long_qsa_2304`. Root-cause tracing revealed:
+- Qwen4 masks post-training loss on `<|im_start|>system` and `<|im_start|>user` prompt tokens (`pos 0..256` of chat-templated sequences), where teacher top-256 probability mass drops to `0.655` (min `0.047`) and Layer 1's `sqrt(|gate|)` PLE gate amplifies small early perturbations.
+- On **assistant generation spans (`<think>...</think><tool_call>`, `mass = 0.996`)** and **in-distribution prose/long-context (`factual_recall`, `long_qsa_2304`, `mass > 0.995`)**, `qwen4-q8.q4x` scores **`KL = 0.01637` (`96.66%` top-1)** and `qwen4-best.q4x` scores **`KL = 0.01941` (`95.91%` top-1)** (`0.02049` live in `q4x-cuda` with `kv=int8`).
+
+Both **Prose+Long (`mass > 0.995`)** and **All-6 (incl. masked chat prompts)** columns are reported in `README.md` and `quant/PARETO_REPORT.md` for full transparency.
+
+---
+
+## 3. Binary Container Format (`Q4X` v1)
+
+Every `.q4x` file uses a 64-byte-aligned zero-copy `mmap` container:
+- Bytes `0..4`: magic `b"Q4X\0"`
+- Bytes `4..8`: `version: u32 LE = 1`
+- Bytes `8..16`: `header_json_len: u64 LE`
+- Bytes `16..16+len`: UTF-8 JSON header (`format`, `version`, `arch`, `profile`, `config`, `external_assets`, `metadata`, `tensors` map)
+- Zero-padded to `data_base = align64(16 + header_json_len)`; all tensor offsets are 64-byte aligned relative to `data_base`.
+- Supported dtypes: `BF16`, `F16`, `F32`, `I64`, `Q8_0`, `Q8_0_GPU`, `TRELLIS` (`exl3_gpu` / `dsx_stored`, `mul1`/`mcg`/`t16`/`3inst`, Hadamard-128 `suh`/`svh`), and `INT4_G128`.
+- **Single-Amalgam Option (`quant/pack_amalgam.py`):** Bundles backbone + external BF16 PLE/embed/vision + DFlash2 + `expert-rank.json` + `draft_vocab_ids.json` + tokenizer into one `.q4x` container once runtime amalgam loading is finalized.
