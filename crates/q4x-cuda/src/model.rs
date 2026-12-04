@@ -33,8 +33,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 
-/// Max tokens per prefill chunk (`256` -> 1-hop CSR Tensor-Core MoE + full cuBLAS GEMM saturation!).
-pub const PREFILL_CHUNK: usize = 256;
+/// Max tokens per prefill chunk (`2048` -> aliased Scratch arena keeps GPU0 VRAM < 22.8 GB at 1M NVFP4 ctx
+/// while cutting MoE expert weight reloads & PCIe handoffs by 8x vs 256-token chunks!).
+pub const PREFILL_CHUNK: usize = 2048;
 /// Max tokens scored simultaneously in `qsa_scores` (caps scratch at 64 MB even at 1M context!).
 const QSA_SCORE_BATCH: usize = 64;
 /// QSA split-KV split count (saturates 82 SMs on RTX 3090 even at M=1..8).
@@ -153,6 +154,7 @@ struct Kernels {
     gdn_conv1d_silu_l2norm: Kernel,
     gdn_l2norm_qk: Kernel,
     gdn_recurrent_f16: Kernel,
+    gdn_keyhead_f16: Kernel,
     gdn_gated_rmsnorm_sigmoid: Kernel,
     qsa_prep_q: Kernel,
     qsa_append_kv: Kernel,
@@ -163,6 +165,7 @@ struct Kernels {
     qsa_attn_splitkv: Kernel,
     qsa_attn_reduce_gate: Kernel,
     qsa_attn_prefill_mma: Kernel,
+    qsa_attn_sparse_prefill_mma: Kernel,
     quantize_f32_to_q8: Kernel,
     gemv_q8r_dp4a_t1: Kernel,
     gemv_q8r_dp4a_t8: Kernel,
@@ -189,7 +192,9 @@ struct Kernels {
     trellis_dequant_nk_f16: Kernel,
     trellis_gemv_inner: Kernel,
     router_topk8_publish: Kernel,
+    router_topk8_publish_q8: Kernel,
     moe_unpack_x_bf16: Kernel,
+    moe_unpack_x_q8: Kernel,
     moe_unpack_x_bf16_to_q8: Kernel,
     moe_gu_q8_dp4a: Kernel,
     moe_gu_q8_dp4a_grouped: Kernel,
@@ -204,6 +209,7 @@ struct Kernels {
     moe_trellis_inner_grouped: Kernel,
     moe_trellis_inner_mma_grouped: Kernel,
     moe_trellis_inner_mma_mul1: Kernel,
+    moe_trellis_inner_mma_prefill_mul1: Kernel,
     moe_trellis_swiglu_prep_dn: Kernel,
     moe_trellis_down_reduce: Kernel,
     swiglu_f32: Kernel,
@@ -253,6 +259,7 @@ impl Kernels {
             gdn_conv1d_silu_l2norm: g.kernel("gdn_conv1d_silu_l2norm")?,
             gdn_l2norm_qk: g.kernel("gdn_l2norm_qk")?,
             gdn_recurrent_f16: g.kernel("gdn_recurrent_f16")?,
+            gdn_keyhead_f16: g.kernel("gdn_keyhead_f16")?,
             gdn_gated_rmsnorm_sigmoid: g.kernel("gdn_gated_rmsnorm_sigmoid")?,
             qsa_prep_q: g.kernel("qsa_prep_q")?,
             qsa_append_kv: g.kernel("qsa_append_kv")?,
@@ -263,6 +270,7 @@ impl Kernels {
             qsa_attn_splitkv: g.kernel("qsa_attn_splitkv")?,
             qsa_attn_reduce_gate: g.kernel("qsa_attn_reduce_gate")?,
             qsa_attn_prefill_mma: g.kernel("qsa_attn_prefill_mma")?,
+            qsa_attn_sparse_prefill_mma: g.kernel("qsa_attn_sparse_prefill_mma")?,
             quantize_f32_to_q8: g.kernel("quantize_f32_to_q8")?,
             gemv_q8r_dp4a_t1: g.kernel("gemv_q8r_dp4a_t1")?,
             gemv_q8r_dp4a_t8: g.kernel("gemv_q8r_dp4a_t8")?,
@@ -289,7 +297,9 @@ impl Kernels {
             trellis_dequant_nk_f16: g.kernel("trellis_dequant_nk_f16")?,
             trellis_gemv_inner: g.kernel("trellis_gemv_inner")?,
             router_topk8_publish: g.kernel("router_topk8_publish")?,
+            router_topk8_publish_q8: g.kernel("router_topk8_publish_q8")?,
             moe_unpack_x_bf16: g.kernel("moe_unpack_x_bf16")?,
+            moe_unpack_x_q8: g.kernel("moe_unpack_x_q8")?,
             moe_unpack_x_bf16_to_q8: g.kernel("moe_unpack_x_bf16_to_q8")?,
             moe_gu_q8_dp4a: g.kernel("moe_gu_q8_dp4a")?,
             moe_gu_q8_dp4a_grouped: g.kernel("moe_gu_q8_dp4a_grouped")?,
@@ -304,6 +314,7 @@ impl Kernels {
             moe_trellis_inner_grouped: g.kernel("moe_trellis_inner_grouped")?,
             moe_trellis_inner_mma_grouped: g.kernel("moe_trellis_inner_mma_grouped")?,
             moe_trellis_inner_mma_mul1: g.kernel("moe_trellis_inner_mma_mul1")?,
+            moe_trellis_inner_mma_prefill_mul1: g.kernel("moe_trellis_inner_mma_prefill_mul1")?,
             moe_trellis_swiglu_prep_dn: g.kernel("moe_trellis_swiglu_prep_dn")?,
             moe_trellis_down_reduce: g.kernel("moe_trellis_down_reduce")?,
             swiglu_f32: g.kernel("swiglu_f32")?,
@@ -323,76 +334,95 @@ impl Kernels {
     }
 }
 
+/// Non-owning sub-view inside a shared GPU scratch arena (`_work_arena`).
+#[derive(Clone, Copy)]
+struct ArenaSlice {
+    ptr: u64,
+    #[allow(dead_code)]
+    bytes: usize,
+}
+
+#[inline]
+const fn align256(n: usize) -> usize {
+    (n + 255) & !255
+}
+
 /// Reusable pre-allocated GPU activation & temporary buffers (zero per-step `cuMemAlloc`!).
+///
+/// Mutually exclusive per-phase buffers (PLE, HC-up, GDN, QSA, MoE+Shared, DFlash2-ingest)
+/// are aliased inside `_work_arena` so `PREFILL_CHUNK = 2048` fits comfortably alongside a
+/// full 1M-context NVFP4 KV cache (~684 MB total GPU0 Scratch, leaving ~1.85 GB free on 3090!).
 struct Scratch {
-    pos_dev: Buf,       // [1] i32 (device pos0 for CUDA Graph replay)
-    embed_bf16: Buf,    // [C, 2048] bf16
-    streams: Buf,       // [C, 8192] f32
-    hc_normed: Buf,     // [C, 8192] f32
-    hc_normed_bf16: Buf,// [C, 8192] bf16 (prefill cuBLAS)
-    hc_lo: Buf,         // [C, 256] f32
-    hc_lo_bf16: Buf,    // [C, 256] bf16 (prefill cuBLAS)
-    hc_up_out: Buf,     // [C, 8192] f32 (prefill)
-    hc_post: Buf,       // [C, 4] f32
-    mixed: Buf,         // [C, 2048] f32
-    act_q8: Buf,        // [C, 10240] i8 (dp4a quantized activations)
-    act_d8: Buf,        // [C, 320] f32 (dp4a block scales)
-    moe_hq: Buf,        // [C, 8, 512] i8
-    moe_hd: Buf,        // [C, 8, 16] f32
-    mixed_f16: Buf,     // [C, 8192] f16 (prefill cuBLAS input / dequant scratch)
-    mixed_bf16: Buf,    // [C, 8192] bf16 (prefill cuBLAS input)
-    w_dequant_f16: Buf, // max dense matrix [8192, 2048] f16 = 32 MB for cuBLAS prefill
-    sub_out: Buf,       // [C, 2048] f32
-    // PLE
-    ple_emb_bf16: Buf,  // [C, 2048] bf16
-    ple_emb_f32: Buf,   // [C, 2048] f32
-    ple_key: Buf,       // [C, 8192] f32
-    ple_val: Buf,       // [C, 2048] f32
-    ple_gated: Buf,     // [C, 8192] f32
-    ple_conv_in: Buf,   // [C, 8192] f32
-    // GDN
-    gdn_qkv: Buf,       // [C, 8192] f32
-    gdn_qkv_conv: Buf,  // [C, 8192] f32
-    gdn_z: Buf,         // [C, 4096] f32
-    gdn_a: Buf,         // [C, 32] f32
-    gdn_b: Buf,         // [C, 32] f32
-    gdn_o: Buf,         // [C, 4096] f32
-    gdn_y: Buf,         // [C, 4096] f32
-    // QSA
-    qsa_q_full: Buf,    // [C, 8192] f32
-    qsa_q: Buf,         // [C, 4096] f32
-    qsa_k: Buf,         // [C, 512] f32
-    qsa_v: Buf,         // [C, 512] f32
-    qsa_idx_qk: Buf,    // [C, 640] f32
-    qsa_idx_q: Buf,     // [C, 512] f32
-    qsa_scores: Buf,    // [C, max_blocks] f32
-    qsa_sel_pos: Buf,   // [C, 2052] i32
-    qsa_n_sel: Buf,     // [C] i32
-    qsa_part_o: Buf,    // [C, 16, QSA_MAX_SPLITS, 256] f32
-    qsa_part_m: Buf,    // [C, 16, QSA_MAX_SPLITS] f32
-    qsa_part_l: Buf,    // [C, 16, QSA_MAX_SPLITS] f32
-    qsa_attn_out: Buf,  // [C, 4096] f32
-    // MoE
-    router_logits: Buf, // [C, 256] f32
-    moe_sel: Buf,       // [C, 8] i32
-    moe_wts: Buf,       // [C, 8] f32
-    moe_h: Buf,         // [C, 8, 512] f32
-    moe_y: Buf,         // [C, 2048] f32
-    // Trellis & Unique-Expert Batching MoE scratch
-    moe_x_had: Buf,      // [C, 8, 2048] f32
-    moe_gu_inner: Buf,   // [C, 8, 1024] f32
-    moe_dn_inner: Buf,   // [C, 8, 2048] f32
+    /// Owning shared arena backing all aliased `ArenaSlice` views below.
+    _work_arena: Buf,
+    // Always-live / dedicated buffers
+    pos_dev: Buf,          // [1] i32 (device pos0 for CUDA Graph replay)
+    embed_bf16: Buf,       // [C, 2048] bf16
+    ple_emb_bf16: Buf,     // [C, 2048] bf16 (kept dedicated for CUDA Graph pre-upload)
+    streams: Buf,          // [C, 8192] f32
+    hc_normed: Buf,        // [C, 8192] f32
+    hc_normed_bf16: Buf,   // [C, 8192] bf16 (prefill cuBLAS)
+    hc_lo: Buf,            // [C, 256] f32
+    hc_lo_bf16: Buf,       // [C, 256] bf16 (prefill cuBLAS)
+    hc_post: Buf,          // [C, 4] f32
+    mixed: Buf,            // [C, 2048] f32
+    sub_out: Buf,          // [C, 2048] f32
+    act_q8: Buf,           // [MAX_EXCHANGE_TOKENS, 10240] i8 (decode/verify dp4a)
+    act_d8: Buf,           // [MAX_EXCHANGE_TOKENS, 320] f32
+    moe_hq: Buf,           // [MAX_EXCHANGE_TOKENS, 8, 512] i8
+    moe_hd: Buf,           // [MAX_EXCHANGE_TOKENS, 8, 16] f32
+    w_dequant_f16: Buf,    // max dense matrix [10240, 2048] f16 = 40 MB (covers df2.fc too!)
+    qsa_scores: Buf,       // [QSA_SCORE_BATCH, max_blocks] f32
+    qsa_part_o: Buf,       // [MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS, 16, 256] f32 (4 MB, decode/verify only!)
+    qsa_part_m: Buf,       // [MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS, 16] f32
+    qsa_part_l: Buf,       // [MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS, 16] f32
     moe_n_uniq: Buf,       // [1] i32
     moe_uniq_e: Buf,       // [256] i32
     moe_uniq_cnt: Buf,     // [256] i32
     moe_uniq_offsets: Buf, // [256] i32 (CSR prefill offsets)
     moe_uniq_slots: Buf,   // [max(128*16, C*8)] i32
-    // Shared expert
-    sh_gate: Buf,       // [C, 512] f32
-    sh_up: Buf,         // [C, 512] f32
-    sh_h: Buf,          // [C, 512] f32
-    sh_out: Buf,        // [C, 2048] f32
-    sh_scalar: Buf,     // [C] f32
+    // Aliased per-phase views inside `_work_arena`
+    mixed_f16: ArenaSlice,    // [C, 10240] f16 (prefill cuBLAS input, disjoint tail of arena)
+    mixed_bf16: ArenaSlice,   // [C, 10240] bf16 (same tail slot as mixed_f16)
+    hc_up_out: ArenaSlice,    // [C, 8192] f32 (prefill HC)
+    // PLE (Phase A)
+    ple_emb_f32: ArenaSlice,  // [C, 2048] f32
+    ple_key: ArenaSlice,      // [C, 8192] f32
+    ple_val: ArenaSlice,      // [C, 2048] f32
+    ple_gated: ArenaSlice,    // [C, 8192] f32
+    ple_conv_in: ArenaSlice,  // [C, 8192] f32
+    // GDN (Phase C)
+    gdn_qkv: ArenaSlice,      // [C, 8192] f32
+    gdn_qkv_conv: ArenaSlice, // [C, 8192] f32
+    gdn_z: ArenaSlice,        // [C, 4096] f32
+    gdn_a: ArenaSlice,        // [C, 32] f32
+    gdn_b: ArenaSlice,        // [C, 32] f32
+    gdn_o: ArenaSlice,        // [C, 4096] f32
+    gdn_y: ArenaSlice,        // [C, 4096] f32 (aliases dead gdn_qkv after conv1d)
+    // QSA (Phase D)
+    qsa_q_full: ArenaSlice,   // [C, 8192] f32
+    qsa_q: ArenaSlice,        // [C, 4096] f32
+    qsa_k: ArenaSlice,        // [C, 512] f32
+    qsa_v: ArenaSlice,        // [C, 512] f32
+    qsa_idx_qk: ArenaSlice,   // [C, 640] f32
+    qsa_idx_q: ArenaSlice,    // [C, 512] f32
+    qsa_sel_pos: ArenaSlice,  // [C, 2052] i32
+    qsa_n_sel: ArenaSlice,    // [C] i32
+    qsa_attn_out: ArenaSlice, // [C, 4096] f32
+    // MoE + Shared Expert (Phase E)
+    router_logits: ArenaSlice, // [C, 256] f32
+    moe_sel: ArenaSlice,       // [C, 8] i32
+    moe_wts: ArenaSlice,       // [C, 8] f32
+    moe_h: ArenaSlice,         // [C, 8, 512] f16 (or [16, 8, 512] f32)
+    moe_y: ArenaSlice,         // [C, 2048] f32
+    moe_x_had: ArenaSlice,     // [C, 8, 2048] f16 (or [16, 8, 2048] f32)
+    moe_gu_inner: ArenaSlice,  // [C, 8, 1024] f32
+    moe_dn_inner: ArenaSlice,  // [C, 8, 2048] f32 (aliases dead moe_x_had + moe_gu_inner!)
+    sh_gate: ArenaSlice,       // [C, 512] f32
+    sh_up: ArenaSlice,         // [C, 512] f32
+    sh_h: ArenaSlice,          // [C, 512] f32
+    sh_out: ArenaSlice,        // [C, 2048] f32
+    sh_scalar: ArenaSlice,     // [C] f32
     // Logits & sampler (GPU0 only, dummy on GPU1)
     logits: Buf,        // [MAXT, 248320] f32
     samp_bv: Buf,       // [MAXT, 128] f32
@@ -403,20 +433,20 @@ struct Scratch {
     samp_top_p: Buf,    // [MAXT, 64] f32 (GPU top-k pass 2 normalized probs)
     samp_top_i: Buf,    // [MAXT, 64] i32 (GPU top-k pass 2 token ids)
     // DFlash2 taps & scratch (GPU0 only)
-    df2_taps: Buf,      // [C, 10240] f32
-    df2_ctx: Buf,       // [C, 2048] f32
-    df2_h: Buf,         // [8, 2048] f32
-    df2_norm: Buf,      // [8, 2048] f32
-    df2_conv_dyn: Buf,  // [8, 512] f32
-    df2_conv_tmp: Buf,  // [8, 2048] f32
-    df2_q: Buf,         // [8, 2048] f32
-    df2_k: Buf,         // [8, 256] f32
-    df2_v: Buf,         // [8, 256] f32
-    df2_attn: Buf,      // [8, 2048] f32
-    df2_o: Buf,         // [8, 2048] f32
-    df2_gate: Buf,      // [8, 6144] f32
-    df2_up: Buf,        // [8, 6144] f32
-    df2_mlp: Buf,       // [8, 2048] f32
+    df2_taps: Buf,         // [C, 10240] f32 (live across layers 0..39 on GPU0)
+    df2_ctx: ArenaSlice,   // [C, 2048] f32 (Phase F, after layer 39)
+    df2_h: Buf,            // [8, 2048] f32
+    df2_norm: Buf,         // [8, 2048] f32
+    df2_conv_dyn: Buf,     // [8, 512] f32
+    df2_conv_tmp: Buf,     // [8, 2048] f32
+    df2_q: Buf,            // [8, 2048] f32
+    df2_k: Buf,            // [8, 256] f32
+    df2_v: Buf,            // [8, 256] f32
+    df2_attn: Buf,         // [8, 2048] f32
+    df2_o: Buf,            // [8, 2048] f32
+    df2_gate: Buf,         // [8, 6144] f32
+    df2_up: Buf,           // [8, 6144] f32
+    df2_mlp: Buf,          // [8, 2048] f32
     df2_draft_logits: Buf, // [8, 248320] f32 (or 40960)
 }
 
@@ -426,73 +456,185 @@ impl Scratch {
         let max_blocks = (max_ctx / QSA_POOL).max(16);
         let logit_elems = if is_gpu0 { MAX_EXCHANGE_TOKENS * vocab_size } else { 16 };
         let df2_elems = if is_gpu0 { 8 * vocab_size } else { 16 };
-        let qsa_part_slots = (MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS).max(c * 4);
+        let df2_tap_bytes = if is_gpu0 { c * 5 * HIDDEN_DIM * 4 } else { 16 };
+        // Sparse >2048 prefill now uses Tensor-Core `qsa_attn_sparse_prefill_mma` (zero part_o!),
+        // so `qsa_attn_splitkv` only runs for `t_len <= MAX_EXCHANGE_TOKENS` (4 MB vs 128 MB!).
+        let qsa_part_slots = MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS;
         let moe_h_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * 512 * 4).max(c * MAX_TOPK * 512 * 2);
-        let moe_xhad_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
+        let moe_xhad_bytes =
+            (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
+        let moe_gu_bytes = c * MAX_TOPK * 1024 * 4;
+        let moe_dn_bytes = c * MAX_TOPK * HIDDEN_DIM * 4;
         let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS).max(c * MAX_TOPK);
+
+        // Compute mutually-exclusive phase layouts inside `_work_arena` (all 256B-aligned).
+        // Phase A: PLE (112 KB/tok)
+        let off_ple_key = 0usize;
+        let sz_ple_key = c * HC_DIM * 4;
+        let off_ple_val = align256(off_ple_key + sz_ple_key);
+        let sz_ple_val = c * HIDDEN_DIM * 4;
+        let off_ple_emb_f32 = align256(off_ple_val + sz_ple_val);
+        let sz_ple_emb_f32 = c * HIDDEN_DIM * 4;
+        let off_ple_gated = align256(off_ple_emb_f32 + sz_ple_emb_f32);
+        let sz_ple_gated = c * HC_DIM * 4;
+        let off_ple_conv_in = align256(off_ple_gated + sz_ple_gated);
+        let sz_ple_conv_in = c * HC_DIM * 4;
+        let end_phase_a = align256(off_ple_conv_in + sz_ple_conv_in);
+
+        // Phase B: HC up_out (32 KB/tok)
+        let off_hc_up_out = 0usize;
+        let sz_hc_up_out = c * HC_DIM * 4;
+        let end_phase_b = align256(off_hc_up_out + sz_hc_up_out);
+
+        // Phase C: GDN (96.5 KB/tok; gdn_y aliases dead gdn_qkv after conv1d)
+        let off_gdn_qkv = 0usize;
+        let sz_gdn_qkv = c * GDN_CONV_CH * 4;
+        let off_gdn_qkv_conv = align256(off_gdn_qkv + sz_gdn_qkv);
+        let sz_gdn_qkv_conv = c * GDN_CONV_CH * 4;
+        let off_gdn_z = align256(off_gdn_qkv_conv + sz_gdn_qkv_conv);
+        let sz_gdn_z = c * 4096 * 4;
+        let off_gdn_o = align256(off_gdn_z + sz_gdn_z);
+        let sz_gdn_o = c * 4096 * 4;
+        let off_gdn_a = align256(off_gdn_o + sz_gdn_o);
+        let sz_gdn_a = c * GDN_NV * 4;
+        let off_gdn_b = align256(off_gdn_a + sz_gdn_a);
+        let sz_gdn_b = c * GDN_NV * 4;
+        let off_gdn_y = off_gdn_qkv;
+        let sz_gdn_y = c * 4096 * 4;
+        let end_phase_c = align256(off_gdn_b + sz_gdn_b);
+
+        // Phase D: QSA (82 KB/tok)
+        let off_qsa_q_full = 0usize;
+        let sz_qsa_q_full = c * 8192 * 4;
+        let off_qsa_q = align256(off_qsa_q_full + sz_qsa_q_full);
+        let sz_qsa_q = c * 4096 * 4;
+        let off_qsa_k = align256(off_qsa_q + sz_qsa_q);
+        let sz_qsa_k = c * 512 * 4;
+        let off_qsa_v = align256(off_qsa_k + sz_qsa_k);
+        let sz_qsa_v = c * 512 * 4;
+        let off_qsa_idx_qk = align256(off_qsa_v + sz_qsa_v);
+        let sz_qsa_idx_qk = c * 640 * 4;
+        let off_qsa_idx_q = align256(off_qsa_idx_qk + sz_qsa_idx_qk);
+        let sz_qsa_idx_q = c * 512 * 4;
+        let off_qsa_sel_pos = align256(off_qsa_idx_q + sz_qsa_idx_q);
+        let sz_qsa_sel_pos = c * 2052 * 4;
+        let off_qsa_n_sel = align256(off_qsa_sel_pos + sz_qsa_sel_pos);
+        let sz_qsa_n_sel = c * 4;
+        let off_qsa_attn_out = align256(off_qsa_n_sel + sz_qsa_n_sel);
+        let sz_qsa_attn_out = c * 4096 * 4;
+        let end_phase_d = align256(off_qsa_attn_out + sz_qsa_attn_out);
+
+        // Phase E: MoE + Shared Expert (~96 KB/tok; moe_dn_inner aliases dead moe_x_had + moe_gu_inner!)
+        let off_router_logits = 0usize;
+        let sz_router_logits = c * 256 * 4;
+        let off_moe_sel = align256(off_router_logits + sz_router_logits);
+        let sz_moe_sel = c * MAX_TOPK * 4;
+        let off_moe_wts = align256(off_moe_sel + sz_moe_sel);
+        let sz_moe_wts = c * MAX_TOPK * 4;
+        let off_moe_y = align256(off_moe_wts + sz_moe_wts);
+        let sz_moe_y = c * HIDDEN_DIM * 4;
+        let off_sh_gate = align256(off_moe_y + sz_moe_y);
+        let sz_sh_gate = c * 512 * 4;
+        let off_sh_up = align256(off_sh_gate + sz_sh_gate);
+        let sz_sh_up = c * 512 * 4;
+        let off_sh_h = align256(off_sh_up + sz_sh_up);
+        let sz_sh_h = c * 512 * 4;
+        let off_sh_out = align256(off_sh_h + sz_sh_h);
+        let sz_sh_out = c * HIDDEN_DIM * 4;
+        let off_sh_scalar = align256(off_sh_out + sz_sh_out);
+        let sz_sh_scalar = c * 4;
+        let off_moe_h = align256(off_sh_scalar + sz_sh_scalar);
+        let off_moe_x_had = align256(off_moe_h + moe_h_bytes);
+        let off_moe_gu_inner = align256(off_moe_x_had + moe_xhad_bytes);
+        let end_moe_gu = align256(off_moe_gu_inner + moe_gu_bytes);
+        let off_moe_dn_inner = off_moe_x_had; // strictly disjoint in time from x_had & gu_inner!
+        let end_moe_dn = align256(off_moe_dn_inner + moe_dn_bytes);
+        let end_phase_e = end_moe_gu.max(end_moe_dn);
+
+        // Phase F: DFlash2 context ingest (runs after layer 39; uses qsa_k/v at 48..52 KB/tok, disjoint from 0..8 KB/tok!)
+        let off_df2_ctx = 0usize;
+        let sz_df2_ctx = c * HIDDEN_DIM * 4;
+        debug_assert!(off_df2_ctx + sz_df2_ctx <= off_qsa_k);
+
+        // Tail of arena: `mixed_f16` / `mixed_bf16` (`[C, 10240] * 2B = 20 KB/tok`), disjoint from ALL phases A..F!
+        let off_mixed_16 = end_phase_a
+            .max(end_phase_b)
+            .max(end_phase_c)
+            .max(end_phase_d)
+            .max(end_phase_e);
+        let sz_mixed_16 = c * 10240 * 2;
+        let arena_bytes = align256(off_mixed_16 + sz_mixed_16);
+        let work_arena = g.alloc(arena_bytes)?;
+        let base = work_arena.ptr;
+        let view = |off: usize, bytes: usize| ArenaSlice {
+            ptr: base + off as u64,
+            bytes,
+        };
+
         Ok(Self {
+            _work_arena: work_arena,
             pos_dev: g.alloc_zeroed(4)?,
             embed_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
+            ple_emb_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
             streams: g.alloc(c * HC_DIM * 4)?,
             hc_normed: g.alloc(c * HC_DIM * 4)?,
             hc_normed_bf16: g.alloc(c * HC_DIM * 2)?,
             hc_lo: g.alloc(c * 256 * 4)?,
             hc_lo_bf16: g.alloc(c * 256 * 2)?,
-            hc_up_out: g.alloc(c * HC_DIM * 4)?,
             hc_post: g.alloc(c * 4 * 4)?,
             mixed: g.alloc(c * HIDDEN_DIM * 4)?,
-            act_q8: g.alloc(c * 10240)?,
-            act_d8: g.alloc(c * 320 * 4)?,
+            sub_out: g.alloc(c * HIDDEN_DIM * 4)?,
+            act_q8: g.alloc(MAX_EXCHANGE_TOKENS * 10240)?,
+            act_d8: g.alloc(MAX_EXCHANGE_TOKENS * 320 * 4)?,
             moe_hq: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 512)?,
             moe_hd: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 16 * 4)?,
-            mixed_f16: g.alloc(c * HC_DIM * 2)?,
-            mixed_bf16: g.alloc(c * HC_DIM * 2)?,
-            w_dequant_f16: g.alloc(8192 * 2048 * 2)?, // 32 MB reusable cuBLAS weight buffer
-            sub_out: g.alloc(c * HIDDEN_DIM * 4)?,
-            ple_emb_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
-            ple_emb_f32: g.alloc(c * HIDDEN_DIM * 4)?,
-            ple_key: g.alloc(c * HC_DIM * 4)?,
-            ple_val: g.alloc(c * HIDDEN_DIM * 4)?,
-            ple_gated: g.alloc(c * HC_DIM * 4)?,
-            ple_conv_in: g.alloc(c * HC_DIM * 4)?,
-            gdn_qkv: g.alloc(c * GDN_CONV_CH * 4)?,
-            gdn_qkv_conv: g.alloc(c * GDN_CONV_CH * 4)?,
-            gdn_z: g.alloc(c * 4096 * 4)?,
-            gdn_a: g.alloc(c * GDN_NV * 4)?,
-            gdn_b: g.alloc(c * GDN_NV * 4)?,
-            gdn_o: g.alloc(c * 4096 * 4)?,
-            gdn_y: g.alloc(c * 4096 * 4)?,
-            qsa_q_full: g.alloc(c * 8192 * 4)?,
-            qsa_q: g.alloc(c * 4096 * 4)?,
-            qsa_k: g.alloc(c * 512 * 4)?,
-            qsa_v: g.alloc(c * 512 * 4)?,
-            qsa_idx_qk: g.alloc(c * 640 * 4)?,
-            qsa_idx_q: g.alloc(c * 512 * 4)?,
+            w_dequant_f16: g.alloc(10240 * 2048 * 2)?, // 40 MB reusable cuBLAS weight buffer
             qsa_scores: g.alloc(QSA_SCORE_BATCH * max_blocks * 4)?,
-            qsa_sel_pos: g.alloc(c * 2052 * 4)?,
-            qsa_n_sel: g.alloc(c * 4)?,
             qsa_part_o: g.alloc(qsa_part_slots * QSA_NH * QSA_HD * 4)?,
             qsa_part_m: g.alloc(qsa_part_slots * QSA_NH * 4)?,
             qsa_part_l: g.alloc(qsa_part_slots * QSA_NH * 4)?,
-            qsa_attn_out: g.alloc(c * 4096 * 4)?,
-            router_logits: g.alloc(c * 256 * 4)?,
-            moe_sel: g.alloc(c * MAX_TOPK * 4)?,
-            moe_wts: g.alloc(c * MAX_TOPK * 4)?,
-            moe_h: g.alloc(moe_h_bytes)?,
-            moe_y: g.alloc(c * HIDDEN_DIM * 4)?,
-            moe_x_had: g.alloc(moe_xhad_bytes)?,
-            moe_gu_inner: g.alloc(c * MAX_TOPK * 1024 * 4)?,
-            moe_dn_inner: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
             moe_n_uniq: g.alloc_zeroed(4)?,
             moe_uniq_e: g.alloc(256 * 4)?,
             moe_uniq_cnt: g.alloc(256 * 4)?,
             moe_uniq_offsets: g.alloc(256 * 4)?,
             moe_uniq_slots: g.alloc(uniq_slots_elems * 4)?,
-            sh_gate: g.alloc(c * 512 * 4)?,
-            sh_up: g.alloc(c * 512 * 4)?,
-            sh_h: g.alloc(c * 512 * 4)?,
-            sh_out: g.alloc(c * HIDDEN_DIM * 4)?,
-            sh_scalar: g.alloc(c * 4)?,
+            mixed_f16: view(off_mixed_16, sz_mixed_16),
+            mixed_bf16: view(off_mixed_16, sz_mixed_16),
+            hc_up_out: view(off_hc_up_out, sz_hc_up_out),
+            ple_emb_f32: view(off_ple_emb_f32, sz_ple_emb_f32),
+            ple_key: view(off_ple_key, sz_ple_key),
+            ple_val: view(off_ple_val, sz_ple_val),
+            ple_gated: view(off_ple_gated, sz_ple_gated),
+            ple_conv_in: view(off_ple_conv_in, sz_ple_conv_in),
+            gdn_qkv: view(off_gdn_qkv, sz_gdn_qkv),
+            gdn_qkv_conv: view(off_gdn_qkv_conv, sz_gdn_qkv_conv),
+            gdn_z: view(off_gdn_z, sz_gdn_z),
+            gdn_a: view(off_gdn_a, sz_gdn_a),
+            gdn_b: view(off_gdn_b, sz_gdn_b),
+            gdn_o: view(off_gdn_o, sz_gdn_o),
+            gdn_y: view(off_gdn_y, sz_gdn_y),
+            qsa_q_full: view(off_qsa_q_full, sz_qsa_q_full),
+            qsa_q: view(off_qsa_q, sz_qsa_q),
+            qsa_k: view(off_qsa_k, sz_qsa_k),
+            qsa_v: view(off_qsa_v, sz_qsa_v),
+            qsa_idx_qk: view(off_qsa_idx_qk, sz_qsa_idx_qk),
+            qsa_idx_q: view(off_qsa_idx_q, sz_qsa_idx_q),
+            qsa_sel_pos: view(off_qsa_sel_pos, sz_qsa_sel_pos),
+            qsa_n_sel: view(off_qsa_n_sel, sz_qsa_n_sel),
+            qsa_attn_out: view(off_qsa_attn_out, sz_qsa_attn_out),
+            router_logits: view(off_router_logits, sz_router_logits),
+            moe_sel: view(off_moe_sel, sz_moe_sel),
+            moe_wts: view(off_moe_wts, sz_moe_wts),
+            moe_h: view(off_moe_h, moe_h_bytes),
+            moe_y: view(off_moe_y, sz_moe_y),
+            moe_x_had: view(off_moe_x_had, moe_xhad_bytes),
+            moe_gu_inner: view(off_moe_gu_inner, moe_gu_bytes),
+            moe_dn_inner: view(off_moe_dn_inner, moe_dn_bytes),
+            sh_gate: view(off_sh_gate, sz_sh_gate),
+            sh_up: view(off_sh_up, sz_sh_up),
+            sh_h: view(off_sh_h, sz_sh_h),
+            sh_out: view(off_sh_out, sz_sh_out),
+            sh_scalar: view(off_sh_scalar, sz_sh_scalar),
             logits: g.alloc(logit_elems * 4)?,
             samp_bv: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
             samp_bi: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
@@ -501,8 +643,8 @@ impl Scratch {
             samp_part_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 64 * 4 } else { 16 })?,
             samp_top_p: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
             samp_top_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
-            df2_taps: g.alloc(c * 5 * HIDDEN_DIM * 4)?,
-            df2_ctx: g.alloc(c * HIDDEN_DIM * 4)?,
+            df2_taps: g.alloc(df2_tap_bytes)?,
+            df2_ctx: view(off_df2_ctx, sz_df2_ctx),
             df2_h: g.alloc(8 * HIDDEN_DIM * 4)?,
             df2_norm: g.alloc(8 * HIDDEN_DIM * 4)?,
             df2_conv_dyn: g.alloc(8 * 512 * 4)?,
@@ -520,8 +662,9 @@ impl Scratch {
     }
 }
 
-/// GPU1 minimal MoE scratch for `Topology::ExpertSplit` (only ~50 MB!)
+/// GPU1 minimal MoE scratch for `Topology::ExpertSplit` (aliases `dn_inner` over `x_had + gu_inner`!).
 struct AuxMoeScratch {
+    _work_arena: Buf,
     sel: Buf,
     wts: Buf,
     x_f32: Buf,
@@ -530,9 +673,9 @@ struct AuxMoeScratch {
     h: Buf,
     hq: Buf,
     hd: Buf,
-    x_had: Buf,
-    gu_inner: Buf,
-    dn_inner: Buf,
+    x_had: ArenaSlice,
+    gu_inner: ArenaSlice,
+    dn_inner: ArenaSlice,
     n_uniq: Buf,
     uniq_e: Buf,
     uniq_cnt: Buf,
@@ -544,9 +687,19 @@ impl AuxMoeScratch {
     fn alloc(g: &Gpu) -> Result<Self> {
         let c = PREFILL_CHUNK;
         let h_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * 512 * 4).max(c * MAX_TOPK * 512 * 2);
-        let xhad_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
+        let xhad_bytes =
+            (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
+        let gu_bytes = c * MAX_TOPK * 1024 * 4;
+        let dn_bytes = c * MAX_TOPK * HIDDEN_DIM * 4;
         let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS).max(c * MAX_TOPK);
+
+        let off_xhad = 0usize;
+        let off_gu = align256(off_xhad + xhad_bytes);
+        let arena_bytes = align256((off_gu + gu_bytes).max(dn_bytes));
+        let work_arena = g.alloc(arena_bytes)?;
+        let base = work_arena.ptr;
         Ok(Self {
+            _work_arena: work_arena,
             sel: g.alloc(c * MAX_TOPK * 4)?,
             wts: g.alloc(c * MAX_TOPK * 4)?,
             x_f32: g.alloc(c * HIDDEN_DIM * 4)?,
@@ -555,9 +708,9 @@ impl AuxMoeScratch {
             h: g.alloc(h_bytes)?,
             hq: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 512)?,
             hd: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 16 * 4)?,
-            x_had: g.alloc(xhad_bytes)?,
-            gu_inner: g.alloc(c * MAX_TOPK * 1024 * 4)?,
-            dn_inner: g.alloc(c * MAX_TOPK * HIDDEN_DIM * 4)?,
+            x_had: ArenaSlice { ptr: base + off_xhad as u64, bytes: xhad_bytes },
+            gu_inner: ArenaSlice { ptr: base + off_gu as u64, bytes: gu_bytes },
+            dn_inner: ArenaSlice { ptr: base, bytes: dn_bytes },
             n_uniq: g.alloc_zeroed(4)?,
             uniq_e: g.alloc(256 * 4)?,
             uniq_cnt: g.alloc(256 * 4)?,
@@ -2985,23 +3138,43 @@ impl Q4xEngine {
             ],
         )?;
 
-        gpu.launch(
-            k.gdn_recurrent_f16,
-            ((GDN_NV * 4) as u32, 1, 1),
-            128,
-            0,
-            &[
-                Arg::P(sc.gdn_qkv_conv.ptr),
-                Arg::P(sc.gdn_a.ptr),
-                Arg::P(sc.gdn_b.ptr),
-                Arg::P(w.a_log.ptr),
-                Arg::P(w.dt_bias.ptr),
-                Arg::P(st.s_f16.ptr),
-                Arg::P(sc.gdn_o.ptr),
-                Arg::P(if save_spec_snap { st.snap_s.ptr } else { 0 }),
-                Arg::I(t_len as i32),
-            ],
-        )?;
+        if t_len >= 16 && !save_spec_snap {
+            // High-throughput Key-Head Grouped prefill kernel (16 K-heads x 8 col-blocks = 128 CTAs!)
+            gpu.launch(
+                k.gdn_keyhead_f16,
+                (((GDN_NV / 2) * 8) as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv_conv.ptr),
+                    Arg::P(sc.gdn_a.ptr),
+                    Arg::P(sc.gdn_b.ptr),
+                    Arg::P(w.a_log.ptr),
+                    Arg::P(w.dt_bias.ptr),
+                    Arg::P(st.s_f16.ptr),
+                    Arg::P(sc.gdn_o.ptr),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+        } else {
+            gpu.launch(
+                k.gdn_recurrent_f16,
+                ((GDN_NV * 4) as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv_conv.ptr),
+                    Arg::P(sc.gdn_a.ptr),
+                    Arg::P(sc.gdn_b.ptr),
+                    Arg::P(w.a_log.ptr),
+                    Arg::P(w.dt_bias.ptr),
+                    Arg::P(st.s_f16.ptr),
+                    Arg::P(sc.gdn_o.ptr),
+                    Arg::P(if save_spec_snap { st.snap_s.ptr } else { 0 }),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+        }
 
         let out_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(w.out_proj, WeightMat::Q8R { .. });
         gpu.launch(
@@ -3301,8 +3474,10 @@ impl Q4xEngine {
 
         // 4. Attention:
         //    - Dense causal prefill (`!use_sparse && pos_ptr == 0 && t_len >= 16`): SM86 FP16 Tensor Core
-        //      FlashAttention (`qsa_attn_prefill_mma`) — 15-20x faster than split-KV + fuses Q sigmoid gate!
-        //    - Decode / verify / sparse (>2048 ctx): Split-KV GQA-8 Shared-KV + Reduce + Q8_INPLACE!
+        //      FlashAttention (`qsa_attn_prefill_mma`) — fuses Q sigmoid gate, zero `part_o`!
+        //    - Sparse prefill (`use_sparse && pos_ptr == 0 && t_len >= 16`): SM86 FP16 Tensor Core
+        //      GQA-8 Sparse Prefill (`qsa_attn_sparse_prefill_mma`) — fuses Q sigmoid gate, zero `part_o`!
+        //    - Decode / verify (`t_len <= MAX_EXCHANGE_TOKENS`): Split-KV GQA-8 Shared-KV + Reduce + Q8_INPLACE!
         let o_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(w.o_proj, WeightMat::Q8R { .. });
         if !use_sparse && pos_ptr == 0 && t_len >= 16 && !o_q8_inplace {
             gpu.launch(
@@ -3320,6 +3495,26 @@ impl Q4xEngine {
                     Arg::P(sc.qsa_attn_out.ptr),
                     Arg::I(pos0 as i32),
                     Arg::I(t_len as i32),
+                    Arg::I(st.kv_mode.as_i32()),
+                ],
+            )?;
+        } else if use_sparse && pos_ptr == 0 && t_len >= 16 && !o_q8_inplace {
+            gpu.launch(
+                k.qsa_attn_sparse_prefill_mma,
+                (t_len as u32, QSA_NKV as u32, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.qsa_q.ptr),
+                    Arg::P(sc.qsa_q_full.ptr),
+                    Arg::P(st.k_cache.ptr),
+                    Arg::P(st.v_cache.ptr),
+                    Arg::P(st.k_scales.ptr),
+                    Arg::P(st.v_scales.ptr),
+                    Arg::P(sc.qsa_sel_pos.ptr),
+                    Arg::P(sc.qsa_n_sel.ptr),
+                    Arg::P(sc.qsa_attn_out.ptr),
+                    Arg::I(pos0 as i32),
                     Arg::I(st.kv_mode.as_i32()),
                 ],
             )?;
@@ -3418,6 +3613,8 @@ impl Q4xEngine {
         uniq_slots_ptr: u64,
         y_out_ptr: u64,
         y_out_bf16_ptr: u64,
+        y_out_q8_ptr: u64,
+        y_out_q8_d_ptr: u64,
         t_len: usize,
     ) -> Result<()> {
         debug_assert!(t_len >= 1 && t_len <= PREFILL_CHUNK);
@@ -3589,9 +3786,14 @@ impl Q4xEngine {
 
         if pool.has_trellis {
             let use_mma = use_grouped;
+            let use_prefill_n64 = use_csr && pool.only_mul1_10_12;
             let max_uniq = (t_len * MAX_TOPK).min(pool.n_resident).max(1) as u32;
             let mma_kern = if pool.only_mul1_10_12 {
-                k.moe_trellis_inner_mma_mul1
+                if use_csr {
+                    k.moe_trellis_inner_mma_prefill_mul1
+                } else {
+                    k.moe_trellis_inner_mma_mul1
+                }
             } else {
                 k.moe_trellis_inner_mma_grouped
             };
@@ -3615,9 +3817,14 @@ impl Q4xEngine {
                 ],
             )?;
             if use_mma {
+                let gu_grid = if use_prefill_n64 {
+                    ((1024 / 64) as u32, max_uniq, 4)
+                } else {
+                    ((1024 / 16) as u32, max_uniq, 1)
+                };
                 gpu.launch(
                     mma_kern,
-                    ((1024 / 16) as u32, max_uniq, 1),
+                    gu_grid,
                     128,
                     0,
                     &[
@@ -3667,9 +3874,14 @@ impl Q4xEngine {
                 ],
             )?;
             if use_mma {
+                let dn_grid = if use_prefill_n64 {
+                    ((HIDDEN_DIM / 64) as u32, max_uniq, 4)
+                } else {
+                    ((HIDDEN_DIM / 16) as u32, max_uniq, 1)
+                };
                 gpu.launch(
                     mma_kern,
-                    ((HIDDEN_DIM / 16) as u32, max_uniq, 1),
+                    dn_grid,
                     128,
                     0,
                     &[
@@ -3703,6 +3915,7 @@ impl Q4xEngine {
                     ],
                 )?;
             }
+            let y_f32_arg = if y_out_bf16_ptr != 0 || y_out_q8_ptr != 0 { 0 } else { y_out_ptr };
             gpu.launch(
                 k.moe_trellis_down_reduce,
                 ((HIDDEN_DIM / 512) as u32, t_len as u32, 1),
@@ -3712,8 +3925,10 @@ impl Q4xEngine {
                     Arg::P(pool.slots_dev.ptr),
                     Arg::P(sel_ptr),
                     Arg::P(dn_inner_ptr),
-                    Arg::P(if y_out_bf16_ptr != 0 { 0 } else { y_out_ptr }),
+                    Arg::P(y_f32_arg),
                     Arg::P(y_out_bf16_ptr),
+                    Arg::P(y_out_q8_ptr),
+                    Arg::P(y_out_q8_d_ptr),
                     Arg::I(dim),
                     Arg::I(if wrote_y { 1 } else { 0 }),
                 ],
@@ -3984,39 +4199,86 @@ impl Q4xEngine {
             let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
             let sel_ptr = self.s0.moe_sel.ptr + (off * MAX_TOPK * 4) as u64;
             let wts_ptr = self.s0.moe_wts.ptr + (off * MAX_TOPK * 4) as u64;
-            let h_ptr = self.s0.moe_h.ptr + (off * MAX_TOPK * 512 * 4) as u64;
+            let h_ptr = self.s0.moe_h.ptr;
             let y0_ptr = self.s0.moe_y.ptr + (off * HIDDEN_DIM * 4) as u64;
             let st_ptr = self.s0.streams.ptr + (off * HC_DIM * 4) as u64;
             let post_ptr = self.s0.hc_post.ptr + (off * 4 * 4) as u64;
             let sh_out_ptr = self.s0.sh_out.ptr + (off * HIDDEN_DIM * 4) as u64;
             let sh_sc_ptr = self.s0.sh_scalar.ptr + (off * 4) as u64;
 
+            let use_q8_xch = sub >= 64 && g1_y_bf16 && next_hc_layer.is_none();
+            let xch_x_q8 = xch.x_bf16_dev();
+            let xch_x_d = xch.x_bf16_dev() + (sub * HIDDEN_DIM) as u64;
+            let xch_y1_q8 = xch.y_gpu1_dev();
+            let xch_y1_d = xch.y_gpu1_dev() + (sub * HIDDEN_DIM) as u64;
+
             // 1. GPU0: Softmax top-8 + zero-copy publish to WC mapped host memory + signal ROUTE FIRST
-            self.gpu0.launch(
-                self.k0.router_topk8_publish,
-                (sub as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(rlog_ptr),
-                    Arg::P(x_ptr),
-                    Arg::P(sel_ptr),
-                    Arg::P(wts_ptr),
-                    Arg::P(xch.ntok_dev()),
-                    Arg::P(xch.sel_dev()),
-                    Arg::P(xch.wts_dev()),
-                    Arg::P(xch.x_bf16_dev()),
-                    Arg::I(sub as i32),
-                    Arg::I(HIDDEN_DIM as i32),
-                ],
-            )?;
+            if use_q8_xch {
+                self.gpu0.launch(
+                    self.k0.router_topk8_publish_q8,
+                    (sub as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rlog_ptr),
+                        Arg::P(x_ptr),
+                        Arg::P(sel_ptr),
+                        Arg::P(wts_ptr),
+                        Arg::P(xch.ntok_dev()),
+                        Arg::P(xch.sel_dev()),
+                        Arg::P(xch.wts_dev()),
+                        Arg::P(xch_x_q8),
+                        Arg::P(xch_x_d),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+            } else {
+                self.gpu0.launch(
+                    self.k0.router_topk8_publish,
+                    (sub as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(rlog_ptr),
+                        Arg::P(x_ptr),
+                        Arg::P(sel_ptr),
+                        Arg::P(wts_ptr),
+                        Arg::P(xch.ntok_dev()),
+                        Arg::P(xch.sel_dev()),
+                        Arg::P(xch.wts_dev()),
+                        Arg::P(xch.x_bf16_dev()),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+            }
             self.gpu0.write_value(route_flag, seq)?;
 
             // 2. GPU1 (async, overlapping GPU0's shared_expert + resident experts!):
-            //    Copies x_bf16 (uint4) + sel + wts into GPU1 local VRAM ONCE -> zero repeated PCIe x4 reads!
+            //    Copies x (Q8_0 for prefill / BF16 for decode) + sel + wts into GPU1 local VRAM ONCE!
             g1.wait_value(route_flag, seq)?;
             let g1_preq = pool1.has_q8 && !pool1.has_trellis && !pool1.has_other_non_trellis;
-            if g1_preq {
+            if use_q8_xch {
+                let n4 = (sub * HIDDEN_DIM) / 4;
+                g1.launch(
+                    k1.moe_unpack_x_q8,
+                    ((n4 as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(xch_x_q8),
+                        Arg::P(xch_x_d),
+                        Arg::P(aux1.x_f32.ptr),
+                        Arg::P(xch.sel_dev()),
+                        Arg::P(xch.wts_dev()),
+                        Arg::P(aux1.sel.ptr),
+                        Arg::P(aux1.wts.ptr),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+            } else if g1_preq {
                 let nb_x = sub * (HIDDEN_DIM / 32);
                 g1.launch(
                     k1.moe_unpack_x_bf16_to_q8,
@@ -4076,7 +4338,9 @@ impl Q4xEngine {
                 aux1.uniq_offsets.ptr,
                 aux1.uniq_slots.ptr,
                 if g1_y_bf16 { 0 } else { xch.y_gpu1_dev() },
-                if g1_y_bf16 { xch.y_gpu1_dev() } else { 0 },
+                if g1_y_bf16 && !use_q8_xch { xch.y_gpu1_dev() } else { 0 },
+                if use_q8_xch { xch_y1_q8 } else { 0 },
+                if use_q8_xch { xch_y1_d } else { 0 },
                 sub,
             )?;
             g1.write_value(gpu1_flag, seq)?;
@@ -4104,6 +4368,8 @@ impl Q4xEngine {
                 self.s0.moe_uniq_offsets.ptr,
                 self.s0.moe_uniq_slots.ptr,
                 y0_ptr,
+                0,
+                0,
                 0,
                 sub,
             )?;
@@ -4144,7 +4410,9 @@ impl Q4xEngine {
             }
 
             let y1_f32 = if g1_y_bf16 { 0 } else { xch.y_gpu1_dev() };
-            let y1_bf16 = if g1_y_bf16 { xch.y_gpu1_dev() } else { 0 };
+            let y1_bf16 = if g1_y_bf16 && !use_q8_xch { xch.y_gpu1_dev() } else { 0 };
+            let y1_q8 = if use_q8_xch { xch_y1_q8 } else { 0 };
+            let y1_q8_d = if use_q8_xch { xch_y1_d } else { 0 };
             if let Some(nl) = next_hc_layer.filter(|_| off == 0 && sub == t_len) {
                 let nhc = &self.weights.layers[nl].attn_hc;
                 let both_bf16 = matches!((&nhc.down, &nhc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
@@ -4185,6 +4453,8 @@ impl Q4xEngine {
                         Arg::P(y0_ptr),
                         Arg::P(y1_f32),
                         Arg::P(y1_bf16),
+                        Arg::P(y1_q8),
+                        Arg::P(y1_q8_d),
                         Arg::P(sh_out_ptr),
                         Arg::P(sh_sc_ptr),
                         Arg::I(sub as i32),
@@ -4299,6 +4569,8 @@ impl Q4xEngine {
                 sc.moe_uniq_slots.ptr,
                 sc.moe_y.ptr + (off * HIDDEN_DIM * 4) as u64,
                 0,
+                0,
+                0,
                 sub,
             )?;
             off += sub;
@@ -4342,6 +4614,8 @@ impl Q4xEngine {
                     Arg::P(sc.streams.ptr),
                     Arg::P(sc.hc_post.ptr),
                     Arg::P(sc.moe_y.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
                     Arg::P(0),
                     Arg::P(0),
                     Arg::P(sc.sh_out.ptr),

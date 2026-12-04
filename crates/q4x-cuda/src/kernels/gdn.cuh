@@ -288,6 +288,245 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
     }
 }
 
+// High-throughput Prefill Gated DeltaNet Key-Head Grouped Kernel (`T >= 16`, `snap_S == nullptr`)!
+//   Inspired by Strata's `gdn_keyhead`:
+//   - Groups BOTH V-heads (`hv0 = 2*kh`, `hv1 = 2*kh + 1`) sharing K-head `kh` in ONE CTA -> 2x less Q/K traffic!
+//   - 16 K-heads x 8 col-blocks (16 cols each) = 128 CTAs saturating all 82 SMs (4 CTAs/SM, ~20 KB smem)!
+//   - Double-buffered `cp.async.ca.shared.global` (16B vectorized) prefetch of `GDN_TB = 8` tokens!
+//   - 8 k-parts (16 rows/thread) x 2 V-heads = 32 state regs/thread (zero register spill!), warp-shuffle
+//     pair reduction (`xor 16`) + 4-warp smem combine + 4-way split FMA chains -> ONLY 2 `__syncthreads()`/token!
+//
+// grid (GDN_NK * 8 = 128), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) gdn_keyhead_f16(
+    const float* __restrict__ qkv_conv,   // [T, 8192] f32
+    const float* __restrict__ a_proj,     // [T, 32] f32
+    const float* __restrict__ b_proj,     // [T, 32] f32
+    const uint16_t* __restrict__ A_log,   // [32] bf16
+    const uint16_t* __restrict__ dt_bias, // [32] bf16
+    __half* __restrict__ S,               // [32, 128, 128] f16 (in/out)
+    float* __restrict__ o_out,            // [T, 4096] f32
+    int T
+) {
+    constexpr int GDN_TB = 8;
+    const int kh = blockIdx.x >> 3;          // 0..15
+    const int col_blk = blockIdx.x & 7;      // 0..7
+    const int hv0 = kh * 2;
+    const int hv1 = kh * 2 + 1;
+    const int dv0 = col_blk * 16;            // 0, 16, ..., 112
+
+    const int tid = threadIdx.x;             // 0..127
+    const int warp = tid >> 5;               // 0..3
+    const int lane = tid & 31;               // 0..31
+    const int part = tid >> 4;               // 0..7 (8 k-parts of 16 rows each)
+    const int col_local = tid & 15;          // 0..15
+    const int dv = dv0 + col_local;          // 0..127
+    const int dk0 = part * 16;               // 0, 16, ..., 112
+
+    __shared__ __align__(16) float q_buf[2][GDN_TB][GDN_HD]; // 8 KB
+    __shared__ __align__(16) float k_buf[2][GDN_TB][GDN_HD]; // 8 KB
+    __shared__ __align__(16) float v0_buf[2][GDN_TB][16];    // 1 KB
+    __shared__ __align__(16) float v1_buf[2][GDN_TB][16];    // 1 KB
+    __shared__ float g_buf[2][GDN_TB][2];                    // 128 B
+    __shared__ float b_buf[2][GDN_TB][2];                    // 128 B
+    __shared__ float red_k0[2][4][16];                       // 512 B
+    __shared__ float red_k1[2][4][16];                       // 512 B
+    __shared__ float red_o0[2][4][16];                       // 512 B
+    __shared__ float red_o1[2][4][16];                       // 512 B
+
+    double neg_exp_a0 = 0.0, neg_exp_a1 = 0.0;
+    float dtb0 = 0.0f, dtb1 = 0.0f;
+    if (tid >= 64 && tid < 80) {
+        neg_exp_a0 = -exp((double)bf16_to_f32(A_log[hv0]));
+        neg_exp_a1 = -exp((double)bf16_to_f32(A_log[hv1]));
+        dtb0 = bf16_to_f32(dt_bias[hv0]);
+        dtb1 = bf16_to_f32(dt_bias[hv1]);
+    }
+
+    // Load both V-heads' 16x16 state slices ONCE from FP16 into FP32 registers (32 regs/thread!)
+    __half* S_hv0 = S + (size_t)hv0 * GDN_HD * GDN_HD;
+    __half* S_hv1 = S + (size_t)hv1 * GDN_HD * GDN_HD;
+    float s0[16], s1[16];
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        s0[r] = __half2float(S_hv0[(dk0 + r) * GDN_HD + dv]);
+        s1[r] = __half2float(S_hv1[(dk0 + r) * GDN_HD + dv]);
+    }
+
+    auto prefetch_block = [&](int t_base, int stage) {
+        // 256 float4s for Q[8][128] and 256 float4s for K[8][128] (2 cp.async/thread each)
+#pragma unroll
+        for (int it = 0; it < 2; ++it) {
+            const int idx = it * 128 + tid;
+            const int bt = idx >> 5;
+            const int c4 = (idx & 31) << 2;
+            const int t = t_base + bt;
+            if (t < T) {
+                const float* qkv_t = qkv_conv + (size_t)t * GDN_CONV_CH;
+                const uint32_t q_dst = __cvta_generic_to_shared(&q_buf[stage][bt][c4]);
+                const uint32_t k_dst = __cvta_generic_to_shared(&k_buf[stage][bt][c4]);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                             : : "r"(q_dst), "l"(qkv_t + kh * GDN_HD + c4));
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n"
+                             : : "r"(k_dst), "l"(qkv_t + (GDN_NK + kh) * GDN_HD + c4));
+            }
+        }
+        // 32 float4s for V0[8][16] (tid 0..31) and 32 float4s for V1[8][16] (tid 32..63)
+        if (tid < 32) {
+            const int bt = tid >> 2;
+            const int c4 = (tid & 3) << 2;
+            const int t = t_base + bt;
+            if (t < T) {
+                const float* src = qkv_conv + (size_t)t * GDN_CONV_CH + (2 * GDN_NK + hv0) * GDN_HD + dv0 + c4;
+                const uint32_t dst = __cvta_generic_to_shared(&v0_buf[stage][bt][c4]);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(src));
+            }
+        } else if (tid < 64) {
+            const int idx = tid - 32;
+            const int bt = idx >> 2;
+            const int c4 = (idx & 3) << 2;
+            const int t = t_base + bt;
+            if (t < T) {
+                const float* src = qkv_conv + (size_t)t * GDN_CONV_CH + (2 * GDN_NK + hv1) * GDN_HD + dv0 + c4;
+                const uint32_t dst = __cvta_generic_to_shared(&v1_buf[stage][bt][c4]);
+                asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" : : "r"(dst), "l"(src));
+            }
+        } else if (tid < 80) {
+            // 16 threads compute all 8 x 2 exact FP64 decay + beta scalars in parallel!
+            const int idx = tid - 64;
+            const int bt = idx >> 1;
+            const int vi = idx & 1;
+            const int t = t_base + bt;
+            if (t < T) {
+                const int hv = vi ? hv1 : hv0;
+                const double neg_ea = vi ? neg_exp_a1 : neg_exp_a0;
+                const float dtb = vi ? dtb1 : dtb0;
+                const float ax = a_proj[(size_t)t * GDN_NV + hv] + dtb;
+                const double sp = (ax > 20.0f) ? (double)ax : log1p(exp((double)ax));
+                g_buf[stage][bt][vi] = (float)exp(neg_ea * sp);
+                b_buf[stage][bt][vi] = sigmoidf(b_proj[(size_t)t * GDN_NV + hv]);
+            }
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    if (T <= 0) return;
+    prefetch_block(0, 0);
+
+    int step_idx = 0;
+    for (int t_base = 0, blk = 0; t_base < T; t_base += GDN_TB, ++blk) {
+        const int cur = blk & 1;
+        const int nxt = cur ^ 1;
+        const int tb_rem = min(GDN_TB, T - t_base);
+        if (t_base + GDN_TB < T) {
+            prefetch_block(t_base + GDN_TB, nxt);
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncthreads();
+
+        for (int bt = 0; bt < tb_rem; ++bt, ++step_idx) {
+            const int p = step_idx & 1;
+            const float g0 = g_buf[cur][bt][0];
+            const float g1 = g_buf[cur][bt][1];
+            const float4* kp4 = reinterpret_cast<const float4*>(&k_buf[cur][bt][dk0]);
+
+            // 1. Decay S0 & S1 + 4-way split FMA dot with shared k[dk0..dk0+15]
+            float kv0_0 = 0.0f, kv0_1 = 0.0f, kv0_2 = 0.0f, kv0_3 = 0.0f;
+            float kv1_0 = 0.0f, kv1_1 = 0.0f, kv1_2 = 0.0f, kv1_3 = 0.0f;
+#pragma unroll
+            for (int r4 = 0; r4 < 4; ++r4) {
+                const float4 kv = kp4[r4];
+                const int r = r4 << 2;
+                s0[r + 0] *= g0; s0[r + 1] *= g0; s0[r + 2] *= g0; s0[r + 3] *= g0;
+                s1[r + 0] *= g1; s1[r + 1] *= g1; s1[r + 2] *= g1; s1[r + 3] *= g1;
+                kv0_0 = fmaf(s0[r + 0], kv.x, kv0_0);
+                kv0_1 = fmaf(s0[r + 1], kv.y, kv0_1);
+                kv0_2 = fmaf(s0[r + 2], kv.z, kv0_2);
+                kv0_3 = fmaf(s0[r + 3], kv.w, kv0_3);
+                kv1_0 = fmaf(s1[r + 0], kv.x, kv1_0);
+                kv1_1 = fmaf(s1[r + 1], kv.y, kv1_1);
+                kv1_2 = fmaf(s1[r + 2], kv.z, kv1_2);
+                kv1_3 = fmaf(s1[r + 3], kv.w, kv1_3);
+            }
+            float kv0 = (kv0_0 + kv0_1) + (kv0_2 + kv0_3);
+            float kv1 = (kv1_0 + kv1_1) + (kv1_2 + kv1_3);
+            kv0 += __shfl_xor_sync(0xffffffffu, kv0, 16);
+            kv1 += __shfl_xor_sync(0xffffffffu, kv1, 16);
+            if (lane < 16) {
+                red_k0[p][warp][col_local] = kv0;
+                red_k1[p][warp][col_local] = kv1;
+            }
+            __syncthreads(); // Barrier #1
+
+            const float kv_mem0 = (red_k0[p][0][col_local] + red_k0[p][1][col_local])
+                                + (red_k0[p][2][col_local] + red_k0[p][3][col_local]);
+            const float kv_mem1 = (red_k1[p][0][col_local] + red_k1[p][1][col_local])
+                                + (red_k1[p][2][col_local] + red_k1[p][3][col_local]);
+            const float delta0 = (v0_buf[cur][bt][col_local] - kv_mem0) * b_buf[cur][bt][0];
+            const float delta1 = (v1_buf[cur][bt][col_local] - kv_mem1) * b_buf[cur][bt][1];
+
+            // 2. Rank-1 state update + 4-way split FMA output dot with shared q[dk0..dk0+15]
+            const float4* qp4 = reinterpret_cast<const float4*>(&q_buf[cur][bt][dk0]);
+            float o0_0 = 0.0f, o0_1 = 0.0f, o0_2 = 0.0f, o0_3 = 0.0f;
+            float o1_0 = 0.0f, o1_1 = 0.0f, o1_2 = 0.0f, o1_3 = 0.0f;
+#pragma unroll
+            for (int r4 = 0; r4 < 4; ++r4) {
+                const float4 kv = kp4[r4];
+                const float4 qv = qp4[r4];
+                const int r = r4 << 2;
+                s0[r + 0] = fmaf(kv.x, delta0, s0[r + 0]);
+                s0[r + 1] = fmaf(kv.y, delta0, s0[r + 1]);
+                s0[r + 2] = fmaf(kv.z, delta0, s0[r + 2]);
+                s0[r + 3] = fmaf(kv.w, delta0, s0[r + 3]);
+                s1[r + 0] = fmaf(kv.x, delta1, s1[r + 0]);
+                s1[r + 1] = fmaf(kv.y, delta1, s1[r + 1]);
+                s1[r + 2] = fmaf(kv.z, delta1, s1[r + 2]);
+                s1[r + 3] = fmaf(kv.w, delta1, s1[r + 3]);
+                o0_0 = fmaf(s0[r + 0], qv.x, o0_0);
+                o0_1 = fmaf(s0[r + 1], qv.y, o0_1);
+                o0_2 = fmaf(s0[r + 2], qv.z, o0_2);
+                o0_3 = fmaf(s0[r + 3], qv.w, o0_3);
+                o1_0 = fmaf(s1[r + 0], qv.x, o1_0);
+                o1_1 = fmaf(s1[r + 1], qv.y, o1_1);
+                o1_2 = fmaf(s1[r + 2], qv.z, o1_2);
+                o1_3 = fmaf(s1[r + 3], qv.w, o1_3);
+            }
+            float oo0 = (o0_0 + o0_1) + (o0_2 + o0_3);
+            float oo1 = (o1_0 + o1_1) + (o1_2 + o1_3);
+            oo0 += __shfl_xor_sync(0xffffffffu, oo0, 16);
+            oo1 += __shfl_xor_sync(0xffffffffu, oo1, 16);
+            if (lane < 16) {
+                red_o0[p][warp][col_local] = oo0;
+                red_o1[p][warp][col_local] = oo1;
+            }
+            __syncthreads(); // Barrier #2
+
+            // Warp 0 writes both V-heads' 16 outputs (16 threads each = coalesced 64B writes!)
+            if (warp == 0) {
+                const int t = t_base + bt;
+                const size_t base = (size_t)t * (GDN_NV * GDN_HD);
+                if (lane < 16) {
+                    const float tot = (red_o0[p][0][col_local] + red_o0[p][1][col_local])
+                                    + (red_o0[p][2][col_local] + red_o0[p][3][col_local]);
+                    o_out[base + hv0 * GDN_HD + dv] = tot;
+                } else {
+                    const float tot = (red_o1[p][0][col_local] + red_o1[p][1][col_local])
+                                    + (red_o1[p][2][col_local] + red_o1[p][3][col_local]);
+                    o_out[base + hv1 * GDN_HD + dv] = tot;
+                }
+            }
+        }
+    }
+
+    // Store updated FP16 states ONCE back to HBM!
+#pragma unroll
+    for (int r = 0; r < 16; ++r) {
+        S_hv0[(dk0 + r) * GDN_HD + dv] = __float2half_rn(s0[r]);
+        S_hv1[(dk0 + r) * GDN_HD + dv] = __float2half_rn(s1[r]);
+    }
+}
+
 // Step 5: Gated RMSNorm with `output_gate_type = "sigmoid"` and `constant_bias = 0.0`
 //   + Optional In-Place Q8 Activation Quantization (`Q8_INPLACE`, eliminates `quantize_f32_to_q8`
 //   launch and `gdn_y` FP32 HBM round-trip before `out_proj`!).

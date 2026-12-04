@@ -140,6 +140,155 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish(
     }
 }
 
+// Prefill Block-32 Q8 Router + Zero-Copy WC Publish (`T >= 64`):
+//   Cuts GPU0 -> GPU1 PCIe 3.0 x4 activation transfer in HALF (`8.0 MB` BF16 -> `4.25 MB` Q8_0)!
+//   Layout inside `xch_x_q8` buffer: `qs [T, D] i8` followed at `T * D` by `d [T, D/32] f16`!
+// grid (T), block 256 (warp 0 = top-8 router, warps 1..7 = coalesced block-32 Q8 quant + WC stores!)
+extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
+    const float* __restrict__ router_logits, // [T, 256]
+    const float* __restrict__ x_f32,         // [T, 2048]
+    int* __restrict__ sel_dev,               // [T, 8]
+    float* __restrict__ wts_dev,             // [T, 8]
+    int* __restrict__ xch_ntok,
+    int* __restrict__ xch_sel,
+    float* __restrict__ xch_wts,
+    int8_t* __restrict__ xch_x_q8,           // mapped host: [T, D] i8
+    __half* __restrict__ xch_x_d,            // mapped host: [T, D/32] f16
+    int T,
+    int D
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+
+    if (warp == 0) {
+        const float* row = router_logits + (size_t)t * MOE_E;
+        float vals[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            float v = row[lane + i * 32];
+            vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+        }
+        float sel_logit = -3.402823466e+38f;
+        float top0_logit = -3.402823466e+38f;
+        int sel_eid = 0;
+#pragma unroll
+        for (int rank = 0; rank < MOE_K; ++rank) {
+            float best = vals[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                if (vals[i] > best) {
+                    best = vals[i];
+                    expert = lane + i * 32;
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, mask);
+                const int oi = __shfl_xor_sync(0xffffffffu, expert, mask);
+                if (ov > best || (ov == best && oi < expert)) {
+                    best = ov;
+                    expert = oi;
+                }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (lane + i * 32 == expert) vals[i] = -INFINITY;
+                }
+            }
+            if (rank == lane) {
+                sel_logit = best;
+                sel_eid = expert;
+            }
+        }
+        const float w_raw = (lane < MOE_K) ? __expf(sel_logit - top0_logit) : 0.0f;
+        const float w_sum = fmaxf(warp_sum(w_raw), 1e-30f);
+        if (lane < MOE_K) {
+            const float w_norm = __fdividef(w_raw, w_sum);
+            sel_dev[(size_t)t * MOE_K + lane] = sel_eid;
+            wts_dev[(size_t)t * MOE_K + lane] = w_norm;
+            if (xch_sel && xch_wts) {
+                xch_sel[(size_t)t * MOE_K + lane] = sel_eid;
+                xch_wts[(size_t)t * MOE_K + lane] = w_norm;
+            }
+        }
+        if (t == 0 && lane == 0 && xch_ntok) *xch_ntok = T;
+    } else {
+        // Warps 1..7: each warp processes 128-element chunks (`4` block-32 groups: 8 lanes/group, 4 elems/lane!)
+        // 32 lanes x 4 bytes = 128B coalesced WC store per warp!
+        const int n_chunks128 = D >> 7;
+        const float4* xt4 = reinterpret_cast<const float4*>(x_f32 + (size_t)t * D);
+        uint32_t* dst_q = reinterpret_cast<uint32_t*>(xch_x_q8 + (size_t)t * D);
+        __half* dst_d = xch_x_d + (size_t)t * (D >> 5);
+        for (int ch = warp - 1; ch < n_chunks128; ch += 7) {
+            const int idx4 = ch * 32 + lane;
+            const float4 v = xt4[idx4];
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+            const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+            const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+            const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+            const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+            const uint32_t packed = ((uint32_t)(uint8_t)(int8_t)q0)
+                                  | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                                  | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                                  | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            dst_q[idx4] = packed;
+            if ((lane & 7) == 0) {
+                dst_d[ch * 4 + (lane >> 3)] = __float2half_rn(sc);
+            }
+        }
+    }
+}
+
+// GPU1 Coalesced Block-32 Q8 Unpack from mapped host memory -> GPU1 local `x_f32[T, D]` + local sel/wts!
+// Cuts GPU1 PCIe 3.0 x4 read traffic in HALF (`8.0 MB` -> `4.25 MB`, saving ~100 ms/4K prefill!).
+// grid (ceil((T * D / 4) / 256)), block 256
+extern "C" __global__ void __launch_bounds__(256) moe_unpack_x_q8(
+    const int8_t* __restrict__ xch_x_q8,
+    const __half* __restrict__ xch_x_d,
+    float* __restrict__ x_f32,
+    const int* __restrict__ xch_sel,
+    const float* __restrict__ xch_wts,
+    int* __restrict__ sel_local,
+    float* __restrict__ wts_local,
+    int T,
+    int D
+) {
+    const int tid = threadIdx.x;
+    if (blockIdx.x == 0 && xch_sel && sel_local) {
+        const int n_meta = T * MOE_K;
+        for (int i = tid; i < n_meta; i += 256) {
+            sel_local[i] = xch_sel[i];
+            wts_local[i] = xch_wts[i];
+        }
+    }
+    const int idx4 = blockIdx.x * 256 + tid;
+    const int n4 = (T * D) >> 2;
+    if (idx4 < n4) {
+        const uint32_t packed = reinterpret_cast<const uint32_t*>(xch_x_q8)[idx4];
+        const float sc = __half2float(xch_x_d[idx4 >> 3]);
+        const int8_t q0 = (int8_t)(packed & 255u);
+        const int8_t q1 = (int8_t)((packed >> 8) & 255u);
+        const int8_t q2 = (int8_t)((packed >> 16) & 255u);
+        const int8_t q3 = (int8_t)(packed >> 24);
+        reinterpret_cast<float4*>(x_f32)[idx4] = make_float4(
+            (float)q0 * sc,
+            (float)q1 * sc,
+            (float)q2 * sc,
+            (float)q3 * sc
+        );
+    }
+}
+
 // Helper: vectorized uint4 unpack of mapped `xch_x_bf16[T, D]` -> GPU1 local `x_f32[T, D]`
 // AND single-pass copy of `xch_sel[T*8]` / `xch_wts[T*8]` -> GPU1 local VRAM so GPU1 never
 // re-reads sel/wts over PCIe 3.0 x4 in subsequent MoE kernels!
@@ -894,6 +1043,42 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1(
     else if (k2 == 12) trellis_splitk_mma_grouped_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
 }
 
+// High-throughput N=64, M=64 Smem-Tiled No-Split-K SM86 FP16 MMA Trellis Prefill kernel (`cb=2, k2 in {10, 12}`)!
+// grid (N / 64, max_uniq, 4), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) moe_trellis_inner_mma_prefill_mul1(
+    const ExpertSlot* __restrict__ tab,
+    const int* __restrict__ n_uniq,
+    const int* __restrict__ uniq_e,
+    const int* __restrict__ uniq_cnt,
+    const int* __restrict__ uniq_slots,
+    const int* __restrict__ uniq_offsets,
+    const __half* __restrict__ in_had_f16,
+    float* __restrict__ out_inner,
+    int N,
+    int K,
+    int is_down
+) {
+    const int u = blockIdx.y;
+    if (u >= *n_uniq) return;
+    const int cnt = uniq_cnt[u];
+    if ((int)blockIdx.z * 64 >= cnt) return;
+    const int e = uniq_e[u];
+    const ExpertSlot s = tab[e];
+    const uint64_t wptr = is_down ? s.dn_ptr : s.gu_ptr;
+    const int fmt = is_down ? s.dn_fmt : s.gu_fmt;
+    if (wptr == 0 || fmt != 1) return;
+
+    const int k2 = is_down ? s.dn_k2 : s.gu_k2;
+    const int* slots_u = uniq_offsets ? (uniq_slots + uniq_offsets[u]) : (uniq_slots + u * Q4X_MAXT);
+    const uint32_t* packed = reinterpret_cast<const uint32_t*>(wptr);
+    __shared__ __align__(16) uint32_t s_tile[4][2][48];
+    __shared__ __align__(16) __half s_x[2][64][16];
+    __shared__ int s_slots[64];
+
+    if (k2 == 10)      trellis_n64_mma_prefill64_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    else if (k2 == 12) trellis_n64_mma_prefill64_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+}
+
 // Lean low-register M=1 Split-K Trellis kernel specialized for Q4X EXL3 Amalgam (`cb=2, k2 in {10, 12}`)!
 // grid (N / 16, MOE_K, 1), block 128
 extern "C" __global__ void __launch_bounds__(128, 8) moe_trellis_inner_m1_mul1(
@@ -922,8 +1107,8 @@ extern "C" __global__ void __launch_bounds__(128, 8) moe_trellis_inner_m1_mul1(
 }
 
 // Compact unique resident experts into CSR (`uniq_e`, `uniq_cnt`, `uniq_offsets`, `uniq_slots`)
-// for arbitrary prefill chunk size `T <= 256` (`T * 8 <= 2048` slots) in ONE 256-thread block!
-// Uses O(T*8/256) = 8-iter parallel shared-memory histogram + scatter (~4 us vs 55 us!).
+// for ARBITRARY prefill chunk size `T` (e.g. `T = 2048` -> `16,384` slots) in ONE 256-thread block!
+// Uses only 2 KB shared memory (streams `sel` through L1/L2 cache with `__ldg` — zero smem cap!).
 // grid (1), block 256
 extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     const ExpertSlot* __restrict__ tab,
@@ -935,7 +1120,6 @@ extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     int* __restrict__ uniq_slots,       // [T * 8]
     int T
 ) {
-    __shared__ int s_sel[2048];
     __shared__ int s_cnt_e[256];
     __shared__ int s_wpos[256];
     __shared__ int s_cnt;
@@ -951,10 +1135,9 @@ extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     }
     __syncthreads();
 
-    // Pass 1 (8 iterations/thread): load sel into smem + parallel histogram!
+    // Pass 1: parallel shared-memory histogram over all `T * 8` slots!
     for (int i = tid; i < n_tot; i += 256) {
-        const int e = sel[i];
-        s_sel[i] = e;
+        const int e = __ldg(&sel[i]);
         atomicAdd(&s_cnt_e[e], 1);
     }
     __syncthreads();
@@ -972,9 +1155,9 @@ extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     }
     __syncthreads();
 
-    // Pass 2 (8 iterations/thread): scatter slot indices into CSR array!
+    // Pass 2: scatter slot indices into CSR array!
     for (int i = tid; i < n_tot; i += 256) {
-        const int e = s_sel[i];
+        const int e = __ldg(&sel[i]);
         if (s_wpos[e] >= 0) {
             const int dst = atomicAdd(&s_wpos[e], 1);
             uniq_slots[dst] = i;
@@ -1071,8 +1254,10 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
     const ExpertSlot* __restrict__ tab,
     const int* __restrict__ sel,
     const float* __restrict__ dn_inner, // [T, 8, D]
-    float* __restrict__ y_out,          // [T, D] f32 (or nullptr if y_out_bf16 != nullptr)
+    float* __restrict__ y_out,          // [T, D] f32 (or nullptr)
     uint16_t* __restrict__ y_out_bf16,  // [T, D] bf16 (mapped xch_y_gpu1) or nullptr
+    int8_t* __restrict__ y_out_q8,      // [T, D] i8 (mapped xch_y_gpu1 Q8 prefill) or nullptr
+    __half* __restrict__ y_out_q8_d,    // [T, D/32] f16 scales or nullptr
     int D,
     int add_mode
 ) {
@@ -1111,7 +1296,27 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
         s3 = fmaf(v3 * inv_s, __half2float(svh[col0 + 3]), s3);
     }
 
-    if (y_out_bf16) {
+    if (y_out_q8) {
+        // Block-32 Q8 WC return (8 lanes x 4 elems = 32 elems -> 128B coalesced WC store/warp, 2x less PCIe x4!)
+        float amax = fmaxf(fmaxf(fabsf(s0), fabsf(s1)), fmaxf(fabsf(s2), fabsf(s3)));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+        amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+        const float sc = amax * (1.0f / 127.0f);
+        const float inv = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+        const int q0 = max(-127, min(127, __float2int_rn(s0 * inv)));
+        const int q1 = max(-127, min(127, __float2int_rn(s1 * inv)));
+        const int q2 = max(-127, min(127, __float2int_rn(s2 * inv)));
+        const int q3 = max(-127, min(127, __float2int_rn(s3 * inv)));
+        const uint32_t packed = ((uint32_t)(uint8_t)(int8_t)q0)
+                              | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                              | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                              | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+        *reinterpret_cast<uint32_t*>(y_out_q8 + (size_t)t * D + col0) = packed;
+        if ((lane & 7) == 0) {
+            y_out_q8_d[(size_t)t * (D >> 5) + b * 4 + (lane >> 3)] = __float2half_rn(sc);
+        }
+    } else if (y_out_bf16) {
         uint16_t* dst = y_out_bf16 + (size_t)t * D + col0;
         const uint32_t p0 = (uint32_t)f32_to_bf16(s0) | ((uint32_t)f32_to_bf16(s1) << 16);
         const uint32_t p1 = (uint32_t)f32_to_bf16(s2) | ((uint32_t)f32_to_bf16(s3) << 16);
@@ -1141,7 +1346,7 @@ extern "C" __global__ void swiglu_f32(
 // Fused Combine + Shared Expert Sigmoid Gate + HC Residual Write!
 //   `mlp_out[t, d] = y_gpu0[t, d] + y_gpu1[t, d] + sigmoid(sh_gate[t]) * y_sh[t, d]`
 //   `streams[t, c, d] += post[t, c] * mlp_out[t, d]`
-//   Supports either `y_gpu1` (f32) or `y_gpu1_bf16` (bf16, 2x less PCIe traffic!).
+//   Supports `y_gpu1` (f32), `y_gpu1_bf16` (bf16), or `y_gpu1_q8` + `y_gpu1_q8_d` (block-32 Q8 prefill!).
 // grid (ceil(T * D / 256)), block 256
 extern "C" __global__ void moe_combine_hc(
     float* __restrict__ streams,              // [T, 4, D]
@@ -1149,6 +1354,8 @@ extern "C" __global__ void moe_combine_hc(
     const float* __restrict__ y_gpu0,         // [T, D]
     const float* __restrict__ y_gpu1,         // [T, D] f32 (mapped host or nullptr)
     const uint16_t* __restrict__ y_gpu1_bf16, // [T, D] bf16 (mapped host or nullptr)
+    const int8_t* __restrict__ y_gpu1_q8,     // [T, D] i8 (mapped host or nullptr)
+    const __half* __restrict__ y_gpu1_q8_d,   // [T, D/32] f16 scales (mapped host or nullptr)
     const float* __restrict__ y_sh,           // [T, D]
     const float* __restrict__ sh_gate,        // [T] (pre-sigmoid scalar per token)
     int T,
@@ -1160,7 +1367,8 @@ extern "C" __global__ void moe_combine_hc(
     const int t = idx / D;
     const int d = idx % D;
     float total = y_gpu0[idx];
-    if (y_gpu1_bf16) total += bf16_to_f32(y_gpu1_bf16[idx]);
+    if (y_gpu1_q8) total += (float)y_gpu1_q8[idx] * __half2float(y_gpu1_q8_d[idx >> 5]);
+    else if (y_gpu1_bf16) total += bf16_to_f32(y_gpu1_bf16[idx]);
     else if (y_gpu1) total += y_gpu1[idx];
     total = fmaf(sigmoidf(sh_gate[t]), y_sh[idx], total);
 
