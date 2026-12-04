@@ -45,7 +45,7 @@ flowchart TD
 1. **Hyper-Connections (`hc.cuh`):** 4 parallel residual streams (`hc_count=4`, `hc_lowrank=256`, `8192`-wide state) with learned low-rank down/up projections and branch injection gates before every attention and MoE block, plus a final `hyper_connection_mixer` feeding `lm_head` directly. Decode (`M=1`) uses 2-row/CTA bit-shift BF16 `hc_down_inject_t1` + 1 KB smem `hc_up_mix_t1`; speculative verify (`M=2..8`) uses **SM86 BF16 Tensor Core `mma.sync.m16n8k16`** (`hc_down_inject_mma_t8` + `hc_up_mix_mma_t8`, cutting HC from `4.58 ms` → **`2.20 ms`**) plus fused `hc_combine_and_norm` and `moe_combine_hc_and_norm` across layers 1–38.
 2. **Layer-1 PLE N-gram Injection (`ple.cuh` + `q4x-core::ple`):** Bigram/trigram hash lookup using `layer_multipliers`, `ngram_heads_offsets`, and `ngram_heads_vocab_sizes` across 128 host-RAM shards (`0/256` hash mismatches vs BF16 teacher), passed through a **dilated causal `conv1d` (`dilation=3, kernel=4`)**, `norm_query`, `key_proj [8192,2048]`, and `value_proj [2048,2048]` gated residual injection.
 3. **Gated DeltaNet (`gdn.cuh`):** 30 linear-attention layers (`16` QK heads × `128`, `32` V heads × `128`), fused `gdn_conv1d_silu_l2norm` (double-buffered, eliminating HBM round-trip), fused `gemv_bf16_dual_k2048` (`in_proj_a+b`), `A_log`/`dt_bias` decay (FP64 transcendentals hoisted to `tid == 0`, 128× fewer FP64 ops on SM86), **FP16** recurrent state update (`100%` coalesced 64B warp layout), gated RMSNorm with fused in-place `Q8_INPLACE` quantization (`gdn_gated_rmsnorm_sigmoid`), and fused dual-projection `gemv_q8r_dual_mma_t8` / coalesced `int4` `__dp4a` `out_proj`.
-4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE via zero-`pow()` `__constant__` `QSA_INV_FREQ_1E7`, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`). Supports `INT8`, QAT-native block-16 `E2M1` `NVFP4` (branchless register decode), and `FP16` KV, with **SM86 FP16 Tensor Core FlashAttention (`qsa_attn_prefill_mma`)** for dense causal prefill, **GQA-8 shared-KV split-KV attention** + fused `Q8_INPLACE` output gate for decode/verify, and device-side `pos_ptr` for static CUDA Graph capture.
+4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE via zero-`pow()` `__constant__` `QSA_INV_FREQ_1E7`, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`) via a persistent grid-stride `qsa_indexer_score` (`<= 128` X-blocks even at 1M ctx). Supports `INT8`, QAT-native block-16 `E2M1` `NVFP4` (branchless register decode), and `FP16` KV, with **SM86 FP16 Tensor Core FlashAttention (`qsa_attn_prefill_mma`)** for dense causal prefill and **SM86 Tensor Core `mma.sync.m16n8k16` split-KV (`qsa_attn_splitkv`, `341 → 107 µs/layer`)** + fused `Q8_INPLACE` output gate for decode/verify, with device-side `pos_ptr` for static CUDA Graph capture.
 5. **EXL3 Trellis & Unique-Expert Grouped MoE (`trellis.cuh`, `moe.cuh`):**
    - Fast `__funnelshift_r` EXL3 trellis unpacker supporting `k2 = 8..12` (4.0–6.0 bpw) across `mul1` (`0x83DCD12D`), `mcg`, and `t16` codebooks with Hadamard-128 (`suh`/`svh`).
    - 1-warp raw-logit top-8 router (`8 expf`, zero `__syncthreads()`) fused with shared-expert gate scalar (`gemv_bf16_aux1_k2048`).
@@ -76,39 +76,41 @@ Full **`M = 1..=8`** decode and speculative verify graphs are captured on demand
 
 - **Speculative Decoding (`crates/q4x-cuda/src/spec.rs`):**
   - **Prompt-Lookup Drafting:** Zero-cost (`0.00 ms`) n-gram continuation lookup from the request's own token history (verbatim/code edits).
-  - **RadixArk DFlash2 (`Qwen4-35B-A3B-Dflash2`):** 5-layer sliding-window block-size-8 drafter conditioned on target hidden states from layers `[19, 23, 27, 31, 35]`, with fused `Q+K+V` triple MMA, fused `gate+up+SwiGLU` MMA, 8/16-split block attention, and an INT8 Tensor-Core 40,960-token calibrated draft head (`draft_vocab_ids.json`, 99.86% held-out code/agent coverage; `~1.45 ms`/draft).
+  - **RadixArk DFlash2 (`Qwen4-35B-A3B-Dflash2`):** 5-layer sliding-window block-size-8 drafter conditioned on target hidden states from layers `[19, 23, 27, 31, 35]`, with fused `Q+K+V` triple MMA, fused `gate+up+SwiGLU` MMA, **FP16 sliding-window KV rings** (snapshotted/restored in the prefix cache) + **SM86 Tensor-Core `mma.sync.m16n8k16` block attention (`df2_block_attn`, `242 → 67 µs/layer`)**, and an INT8 Tensor-Core 40,960-token calibrated draft head (`draft_vocab_ids.json`, 99.86% held-out code/agent coverage).
   - **Native MTP (`--spec mtp`):** Built-in Qwen4 Layer-40 full-attention MoE drafter with fast KV-only prefill/accepted-token ingestion (`mtp_ingest_kv`) and `M = 5` CUDA Graphs.
-  - **Exact Lossless Verification:** Exact rejection sampling with `0.07–0.10 ms` rollback of GDN FP16 state, conv1d ring, QSA KV position, PLE conv1d ring, and indexer state.
+  - **Exact Lossless Verification & GPU Top-K Sampling:** Exact rejection sampling with GPU `sampler_topk_p1/p2` (`1.28 KB` D2H instead of `7.95 MB` FP32 logits for non-greedy `T > 0` verify) and `0.07–0.10 ms` rollback of GDN FP16 state, conv1d ring, QSA KV position, PLE conv1d ring, and indexer state.
 - **Serving & Hybrid Prefix Cache (`crates/q4x-server/`):**
-  - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), Anthropic (`/v1/messages` with `thinking` + `tool_use`), and embedded llama.cpp WebUI (`/`, `/props`, `/slots`, SSE `timings`) compiled directly into the binary via `rust-embed`.
+  - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), Anthropic (`/v1/messages` with `thinking` + `tool_use`), **incremental live-streaming `<tool_call>` JSON argument deltas**, and embedded llama.cpp WebUI (`/`, `/props`, `/slots`, SSE `timings`) compiled directly into the binary via `rust-embed`.
   - Exact `encoding_qwen4.py` segment tokenizer (`allow_special` anti-injection isolation, `reasoning_effort`: `xhigh|high|low|off|none`, `parse_assistant_response_ids`).
-  - Bounded host-RAM LRU multi-session prefix cache snapshotting both GDN FP16 recurrent+conv1d states and QSA KV+Indexer K at prompt and periodic anchor boundaries.
+  - Bounded host-RAM LRU multi-session prefix cache snapshotting GDN FP16 recurrent+conv1d states, QSA KV+Indexer K, and the compact FP16 DFlash2 KV ring at prompt and periodic anchor boundaries.
 
 ---
 
 ## 5. Verified Hardware Benchmarks (2× RTX 3090, SM86, CUDA 13.5)
 
-Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 PCH, full **`--ctx 1048576 --kv-mode nvfp4`** 1M context, `qwen4-35b-a3b-amalgam.q4x`, Dual-GPU CUDA Graphs enabled):
+Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 PCH, full **`--ctx 1048576 --kv-mode nvfp4`** 1M context, `qwen4-35b-a3b-amalgam.q4x`, Dual-GPU CUDA Graphs enabled, `16/16` 100% golden top-1 parity):
 
-| Workload / Config | Topology | VRAM (GPU0 / GPU1 + 1M KV) | Prefill (`pp512` / `pp2048` / `pp8192`) | Decode Throughput |
+| Workload / Config | Topology | VRAM (GPU0 / GPU1 + 1M KV) | Prefill | Decode Throughput |
 |---|---|---:|---:|---:|
-| **Raw `M=1` Decode** (`--spec none`) | `pp2` | 11.74 / 11.40 GB (+9.63 GB split) | 1,483 / 1,736 tok/s | **136.7 tok/s** (`7.31 ms/tok`) |
-| **Raw `M=1` Decode** (`--spec none`) | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,550 / 1,805 / 1,271 tok/s** | **127.7 tok/s** (`7.83 ms/tok`) |
-| **DFlash2-Q8 (`M=8`, math/code `seq 2`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 1,425–1,805 tok/s | **184.4 tok/s** (`3.15 tok/step`, `17.1 ms/step`) |
+| **Raw `M=1` Decode** (`--spec none`) | `pp2` | 11.74 / 11.40 GB (+9.63 GB split) | 1,483 / 1,736 tok/s (`pp512`/`pp2048`) | **136.7 tok/s** (`7.31 ms/tok`) |
+| **Raw `M=1` Decode** (`--spec none`) | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,550 / 1,805 / 1,271 tok/s** (`pp512`/`2K`/`8K`) | **127.7 tok/s** (`7.83 ms/tok`) |
+| **DFlash2-Q8 (`q4x bench`, `pp4096`, `M=8`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,796.2 tok/s** (`4,096` tok in `2.28 s`) | **261.7 tok/s** (`4.50 tok/step`, `17.2 ms/step`) |
 | **Native MTP (`M=5`, `seq 1` / `seq 2`)** | `expert-split` (`0.40`) | 11.35 / 12.40 GB (+9.63 GB) | 1,655–1,684 tok/s | **147.6–152.0 tok/s** (`15.0 ms/step`) |
-| **Live Server API — Python Code (`temp=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 744 tok/s (`57` tok) | **161.7 tok/s** (`384` tok in `2.45 s`) |
-| **Live Server API — Rust Code (`temp=0.6`, non-greedy)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 681 tok/s (`53` tok) | **142.9 tok/s** (`384` tok in `2.76 s`) |
-| **Live Server API — Technical Prose (`temp=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | 793 tok/s (`64` tok) | **122.0 tok/s** (`384` tok in `3.22 s`) |
-| **Live Server API — Long Context (`5,445` tok prompt)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,313.0 tok/s** (`4.15 s`) | 84.2 tok/s (`128` tok) |
+| **Live Server API — Python Code (`pt=37`, `T=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | — | **235.9 tok/s** (`256` tok) |
+| **Live Server API — Thinking (`pt=37`, `T=1.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | — | **160.9 tok/s** (`256` tok) |
+| **Live Server API — Agent Context (`pt=1,807`, `T=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | — | **169.8 tok/s** (`256` tok) |
+| **Live Server API — Sparse Context (`pt=2,212` & `6,037`, `T=0.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | — | **141.2 tok/s** (flat `2K → 6K+`) |
+| **Live Server API — Sparse Thinking (`pt=6,037`, `T=1.0`)** | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | — | **126.3 tok/s** (up from `90.7` before TC-KV + GPU top-k) |
 
-### Graphed `M=8` Verify `nsys` Breakdown (`qwen4-35b-a3b-amalgam.q4x`, `expert-split 0.48`)
-- **40-layer graphed `M=8` forward = `13.75 ms`** (down from `20.8 ms`, `97.3%` GPU0 utilization, `GPU0 wait_gpu1 = 0.09 ms` total across all 40 layers!):
-  - `moe_trellis_inner_mma_mul1`: `2.80 ms` (`1.77 ms` gate_up + `1.03 ms` down; GPU1 `2.40 ms` overlapped in parallel)
-  - `hc` BF16 MMA (`hc_down_inject_mma_t8` + `hc_up_mix_mma_t8`): `2.20 ms` (down from `4.56 ms`)
-  - `gdn`: `2.49 ms` (`gemv_q8r_dual_mma_t8`, `gdn_recurrent_f16`, `gemv_bf16_dual_k2048`, `gdn_conv1d_silu_l2norm`)
-  - `qsa`: `1.10 ms` (`gemv_q8r_triple_mma_t8`, `qsa_attn_splitkv`, `qsa_attn_reduce_gate`)
-  - `shared_expert` + `router` + `moe_combine_hc_and_norm`: `~1.6 ms`
-  - `lm_head` (`gemv_q8r_dp4a_t8` coalesced `int4`): `~0.75 ms`; `draft_dflash2`: `~1.45 ms`; `rollback`: `0.08 ms`.
+### Graphed `M=8` Sparse Verify `nsys` Breakdown (`4,096` ctx, `qwen4-35b-a3b-amalgam.q4x`, `expert-split 0.48`)
+- **40-layer graphed `M=8` sparse forward + DFlash2 draft = `~15.9 ms/step` (`97%+` GPU0 util, `0.09 ms` GPU1 wait):**
+  - `moe_trellis_inner_mma_mul1`: `2.36 ms` (GPU1 overlapped in parallel)
+  - `gemv_q8r_dp4a_t8` + `gemv_q8r_dual_mma_t8`: `3.36 ms` (QSA/GDN/lm_head projections)
+  - `hc` BF16 MMA (`hc_down_inject_mma_t8` + `hc_up_mix_mma_t8`): `2.24 ms`
+  - `qsa_attn_splitkv` (SM86 FP16 Tensor Core `mma.sync.m16n8k16`, `2,052` sparse NVFP4 KV): **`1.07 ms`** (`107.0 µs/layer`, down from `3.41 ms`)
+  - `gdn_recurrent_f16`: `0.88 ms` (`29.3 µs/layer`)
+  - `df2_block_attn` (SM86 FP16 Tensor Core `mma.sync.m16n8k16`, `2,048` FP16 ring): **`0.33 ms`** (`66.6 µs/layer`, down from `1.21 ms`)
+  - `qsa_indexer_select`: `0.24 ms`; `qsa_indexer_score` (persistent grid): `< 0.15 ms`; `rollback`: `0.08 ms`.
 
 ---
 
