@@ -361,7 +361,7 @@ extern "C" __global__ void qsa_indexer_score(
     const int b = blockIdx.x * blockDim.x + threadIdx.x;
     const int pos = pos0 + t;
     const int n_comp = (pos + 1) / QSA_POOL;
-    if (n_comp <= QSA_TOP_BLOCKS) return; // dense path, scores not needed
+    if (n_comp <= QSA_TOP_BLOCKS || (int)(blockIdx.x * blockDim.x) >= n_comp) return; // dense or out-of-range block
 
     const float* q_t = iq + (size_t)t * (QSA_IDX_NH * QSA_IDX_HD);
     for (int i = threadIdx.x; i < QSA_IDX_NH * QSA_IDX_HD; i += blockDim.x) {
@@ -524,18 +524,18 @@ extern "C" __global__ void qsa_indexer_select(
     }
 }
 
-// Split-KV Multi-Query Attention Pass 1:
-//   Computes online softmax `(m, l, o[256])` for token `t`, Q head `h`, split `sp in 0..n_splits-1`.
-//   Works seamlessly for BOTH dense (`n_sel[t] < 0`) and sparse (`n_sel[t] > 0`) modes,
-//   BOTH FP16 (`kv_mode == 0`) and INT8 (`kv_mode == 1`) KV cache, and `T = 1..16` or prefill!
+// Split-KV GQA-8 Shared-KV Multi-Query Attention Pass 1:
+//   One 256-thread block handles ALL 8 Q heads sharing KV head `kvh` (`h = kvh*8 .. kvh*8+7`),
+//   reading K/V ONCE instead of 8x (8x lower KV bandwidth!) and using double-buffered
+//   `sh[2][8][8]` for ONLY ONE `__syncthreads()` per KV token (3x fewer barriers!).
 //
-// grid (n_splits, QSA_NH = 16, T), block 256 (1 thread per head_dim element!)
+// grid (n_splits, QSA_NKV = 2, T), block 256 (1 thread per head_dim element!)
 extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     const float* __restrict__ q,          // [T, 16, 256] f32
-    const void* __restrict__ k_cache,     // [max_ctx, 2, 256] f16 or i8
-    const void* __restrict__ v_cache,     // [max_ctx, 2, 256] f16 or i8
-    const __half* __restrict__ k_scales,  // [max_ctx, 2] f16 (kv_mode == 1)
-    const __half* __restrict__ v_scales,  // [max_ctx, 2] f16 (kv_mode == 1)
+    const void* __restrict__ k_cache,     // [max_ctx, 2, 256] f16, i8, or packed u8 (nvfp4)
+    const void* __restrict__ v_cache,     // [max_ctx, 2, 256] f16, i8, or packed u8 (nvfp4)
+    const __half* __restrict__ k_scales,  // [max_ctx, 2] or [max_ctx, 2, 16] f16
+    const __half* __restrict__ v_scales,  // [max_ctx, 2] or [max_ctx, 2, 16] f16
     const int* __restrict__ sel_pos,      // [T, 2052] or nullptr (dense)
     const int* __restrict__ n_sel,        // [T] or nullptr (dense)
     float* __restrict__ part_o,           // [T, 16, n_splits, 256] f32
@@ -544,15 +544,15 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     int pos0,
     const int* __restrict__ pos_ptr,      // optional device pos0 for CUDA Graph capture
     int n_splits,
-    int kv_mode                           // 0 = FP16, 1 = INT8
+    int kv_mode                           // 0 = FP16, 1 = INT8, 2 = NVFP4
 ) {
     if (pos_ptr) pos0 = *pos_ptr;
-    __shared__ float sh[2][8];
+    __shared__ float sh[2][QSA_GQA][8];
     const int sp = blockIdx.x;
-    const int h = blockIdx.y;
+    const int kvh = blockIdx.y; // 0..1
     const int t = blockIdx.z;
-    const int d = threadIdx.x; // 0..255
-    const int kvh = h / QSA_GQA; // 0..1
+    const int d = threadIdx.x;  // 0..255
+    const int h0 = kvh * QSA_GQA;
 
     const int pos = pos0 + t;
     const int ns = n_sel ? n_sel[t] : -1;
@@ -563,23 +563,32 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     const int k_start = sp * chunk;
     const int k_end = min(total_keys, k_start + chunk);
 
-    const size_t meta_idx = ((size_t)t * QSA_NH + h) * n_splits + sp;
     if (k_start >= k_end) {
-        if (d == 0) {
-            part_m[meta_idx] = -INFINITY;
-            part_l[meta_idx] = 0.0f;
+#pragma unroll
+        for (int g = 0; g < QSA_GQA; ++g) {
+            const size_t meta_idx = ((size_t)t * QSA_NH + (h0 + g)) * n_splits + sp;
+            if (d == 0) {
+                part_m[meta_idx] = -INFINITY;
+                part_l[meta_idx] = 0.0f;
+            }
+            part_o[meta_idx * QSA_HD + d] = 0.0f;
         }
-        part_o[meta_idx * QSA_HD + d] = 0.0f;
         return;
     }
 
     const float scale = rsqrtf((float)QSA_HD); // 1/16
-    const float qv = q[((size_t)t * QSA_NH + h) * QSA_HD + d] * scale;
+    float qv[QSA_GQA];
+    float m_i[QSA_GQA];
+    float l_i[QSA_GQA];
+    float o_i[QSA_GQA];
+#pragma unroll
+    for (int g = 0; g < QSA_GQA; ++g) {
+        qv[g] = q[((size_t)t * QSA_NH + (h0 + g)) * QSA_HD + d] * scale;
+        m_i[g] = -INFINITY;
+        l_i[g] = 0.0f;
+        o_i[g] = 0.0f;
+    }
     const int* my_sel = sparse ? (sel_pos + (size_t)t * (QSA_TOP_BLOCKS * QSA_POOL + QSA_POOL)) : nullptr;
-
-    float m_i = -INFINITY;
-    float l_i = 0.0f;
-    float o_i = 0.0f;
 
     const __half* kc_f16 = reinterpret_cast<const __half*>(k_cache);
     const __half* vc_f16 = reinterpret_cast<const __half*>(v_cache);
@@ -587,6 +596,8 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     const int8_t* vc_i8 = reinterpret_cast<const int8_t*>(v_cache);
     const uint8_t* kc_u8 = reinterpret_cast<const uint8_t*>(k_cache);
     const uint8_t* vc_u8 = reinterpret_cast<const uint8_t*>(v_cache);
+    const int warp = d >> 5;
+    const int lane = d & 31;
 
     for (int idx = k_start; idx < k_end; ++idx) {
         const int kp = sparse ? my_sel[idx] : idx;
@@ -614,33 +625,36 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
             vv_val = e2m1_to_f32((vb >> shift) & 15u) * sv;
         }
 
-        // Dot product across 256 threads (double-buffered sh[2][8] -> 2 barriers instead of 3!)
         const int buf = idx & 1;
-        float dot = warp_sum(qv * kv_val);
-        if ((d & 31) == 0) sh[buf][d >> 5] = dot;
-        __syncthreads();
-        float score = (d < 8) ? sh[buf][d] : 0.0f;
-        if (d < 32) {
-            score = warp_sum(score);
-            if (d == 0) sh[buf][0] = score;
+#pragma unroll
+        for (int g = 0; g < QSA_GQA; ++g) {
+            float dot = warp_sum(qv[g] * kv_val);
+            if (lane == 0) sh[buf][g][warp] = dot;
         }
         __syncthreads();
-        score = sh[buf][0];
 
-        // Online softmax update
-        const float m_new = fmaxf(m_i, score);
-        const float alpha = (m_i == -INFINITY) ? 0.0f : expf(m_i - m_new);
-        const float p = expf(score - m_new);
-        l_i = l_i * alpha + p;
-        o_i = o_i * alpha + p * vv_val;
-        m_i = m_new;
+#pragma unroll
+        for (int g = 0; g < QSA_GQA; ++g) {
+            const float score = sh[buf][g][0] + sh[buf][g][1] + sh[buf][g][2] + sh[buf][g][3]
+                              + sh[buf][g][4] + sh[buf][g][5] + sh[buf][g][6] + sh[buf][g][7];
+            const float m_new = fmaxf(m_i[g], score);
+            const float alpha = (m_i[g] == -INFINITY) ? 0.0f : expf(m_i[g] - m_new);
+            const float p = expf(score - m_new);
+            l_i[g] = l_i[g] * alpha + p;
+            o_i[g] = o_i[g] * alpha + p * vv_val;
+            m_i[g] = m_new;
+        }
     }
 
-    if (d == 0) {
-        part_m[meta_idx] = m_i;
-        part_l[meta_idx] = l_i;
+#pragma unroll
+    for (int g = 0; g < QSA_GQA; ++g) {
+        const size_t meta_idx = ((size_t)t * QSA_NH + (h0 + g)) * n_splits + sp;
+        if (d == 0) {
+            part_m[meta_idx] = m_i[g];
+            part_l[meta_idx] = l_i[g];
+        }
+        part_o[meta_idx * QSA_HD + d] = o_i[g];
     }
-    part_o[meta_idx * QSA_HD + d] = o_i;
 }
 
 // Split-KV Reduce + Fused Q Sigmoid Output Gate:

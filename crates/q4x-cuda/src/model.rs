@@ -183,6 +183,7 @@ struct Kernels {
     df2_norm_rope: Kernel,
     df2_store_v_ring: Kernel,
     df2_block_attn: Kernel,
+    df2_block_attn_reduce: Kernel,
     df2_tap_streams_mean: Kernel,
 }
 
@@ -255,6 +256,7 @@ impl Kernels {
             df2_norm_rope: g.kernel("df2_norm_rope")?,
             df2_store_v_ring: g.kernel("df2_store_v_ring")?,
             df2_block_attn: g.kernel("df2_block_attn")?,
+            df2_block_attn_reduce: g.kernel("df2_block_attn_reduce")?,
             df2_tap_streams_mean: g.kernel("df2_tap_streams_mean")?,
         })
     }
@@ -2815,29 +2817,29 @@ impl Q4xEngine {
             )?;
         }
 
-        // 4. Split-KV Multi-Query Attention + Reduce + Fused Q Sigmoid Gate
+        // 4. Split-KV GQA-8 Shared-KV Multi-Query Attention + Reduce + Fused Q Sigmoid Gate
         let n_splits = if pos_ptr != 0 {
             if use_sparse {
-                QSA_MAX_SPLITS.min(8)
+                QSA_MAX_SPLITS
             } else {
-                4
+                8
             }
         } else {
             let attended_est = if use_sparse { 2052 } else { pos0 + t_len };
             if t_len >= 16 {
-                2
-            } else if attended_est >= 512 {
-                QSA_MAX_SPLITS.min(8)
-            } else if attended_est >= 128 {
                 4
+            } else if attended_est >= 512 {
+                QSA_MAX_SPLITS
+            } else if attended_est >= 128 {
+                8
             } else {
-                1
+                2
             }
         };
 
         gpu.launch(
             k.qsa_attn_splitkv,
-            (n_splits as u32, QSA_NH as u32, t_len as u32),
+            (n_splits as u32, 2, t_len as u32),
             QSA_HD as u32,
             0,
             &[
@@ -3783,9 +3785,16 @@ impl Q4xEngine {
                     Arg::F(eps),
                 ],
             )?;
+            let df_splits: usize = if ctx_len >= 512 {
+                16
+            } else if ctx_len >= 128 {
+                8
+            } else {
+                2
+            };
             self.gpu0.launch(
                 self.k0.df2_block_attn,
-                (block_size as u32, 16, 1),
+                (df_splits as u32, 2, block_size as u32),
                 128,
                 0,
                 &[
@@ -3794,11 +3803,27 @@ impl Q4xEngine {
                     Arg::P(df_st.v_rings[l].ptr),
                     Arg::P(self.s0.df2_k.ptr),
                     Arg::P(self.s0.df2_v.ptr),
-                    Arg::P(self.s0.df2_attn.ptr),
+                    Arg::P(self.s0.qsa_part_o.ptr),
+                    Arg::P(self.s0.qsa_part_m.ptr),
+                    Arg::P(self.s0.qsa_part_l.ptr),
                     Arg::I(ctx_start as i32),
                     Arg::I(ctx_len as i32),
                     Arg::I(df_st.ring_cap as i32),
                     Arg::I(block_size as i32),
+                    Arg::I(df_splits as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_block_attn_reduce,
+                (block_size as u32, 16, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.qsa_part_o.ptr),
+                    Arg::P(self.s0.qsa_part_m.ptr),
+                    Arg::P(self.s0.qsa_part_l.ptr),
+                    Arg::P(self.s0.df2_attn.ptr),
+                    Arg::I(df_splits as i32),
                 ],
             )?;
             Self::run_linear(

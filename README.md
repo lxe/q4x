@@ -22,7 +22,7 @@
 - **Built for an asymmetric PCIe 3.0 x4 second GPU:** Zero CPU experts and zero weight streaming over PCIe. Every routed expert lives permanently in VRAM, load-balanced to an exact **50.00% / 50.00%** traffic split across GPU0 and GPU1 via lock-free `cuStreamWaitValue32_v2` mapped write-combined handoffs (`24.2 µs` @ 4 KB, `3.1 µs` GPU1 wait at verify) and **full Dual-GPU CUDA Graphs**.
 - **22 GB free VRAM for 1M+ context & multi-session caching:** Leaving ~22 GB free on dual 3090s enables native **1M+ context** with Qwen4's hybrid Gated DeltaNet (`FP16` recurrent state, `32.9 MB`/session) + Qwen Sparse Attention (`INT8` or QAT-native block-16 `NVFP4` KV cache) and a bounded host-RAM LRU prefix cache across concurrent agent sessions.
 - **Native Speculative Decoding:** Combines zero-cost **prompt-lookup**, **RadixArk DFlash2** (block-size-8 parallel drafting with a calibrated 40K draft vocabulary and unique-expert MoE deduplication for ~3.2× HBM reduction during verify), and native **MTP**, with exact lossless rejection and state rollback.
-- **Drop-in Server + Embedded WebUI:** Single static binary serving **OpenAI** (`/v1/chat/completions`, `/v1/responses`), **Anthropic** (`/v1/messages` with `thinking` + `tool_use`), and the embedded **llama.cpp WebUI** (`/`), with exact `encoding_qwen4.py` segment tokenization and `reasoning_effort` (`xhigh | high | low | off`).
+- **Drop-in Server + Embedded WebUI + Single-File Amalgam:** Single static binary serving **OpenAI** (`/v1/chat/completions`, `/v1/responses`), **Anthropic** (`/v1/messages` with `thinking` + `tool_use`), live `/slots` tok/s telemetry, and the embedded **llama.cpp WebUI** (`/`), loading either modular checkpoints (`24.5 GB`) or one self-contained **single-amalgam `.q4x`** (`67.9 GB` with backbone, lossless RAM PLE, DFlash2-Q8, expert rank, draft vocab, and tokenizer bundled inside).
 
 ---
 
@@ -32,20 +32,14 @@
 # 1. Build (CUDA sm_86 for RTX 3090)
 CUDA_ARCHS=86 cargo build --release --workspace --features cuda
 
-# 2. Download pre-quantized checkpoint (~25 GB total)
-hf download lxe/Qwen4-35B-A3B-q4x --local-dir ./qwen4-q4x
+# 2. Download the self-contained single-amalgam checkpoint (67.9 GB)
+hf download lxe/Qwen4-35B-A3B-q4x qwen4-35b-a3b-amalgam.q4x --local-dir ./qwen4-q4x
 
-# 3. Serve OpenAI + Anthropic APIs & embedded WebUI on :8090
-./target/release/q4x serve \
-  --model ./qwen4-q4x/qwen4-best.q4x \
-  --ple /path/to/Qwen4-35B-A3B \
-  --dflash2 ./qwen4-q4x/qwen4-dflash2-q8.q4x \
-  --draft-vocab ./qwen4-q4x/draft_vocab_ids.json \
-  --rank ./qwen4-q4x/expert-rank.json \
-  --topology expert-split --spec dflash2 --ctx 262144 --port 8090
+# 3. Serve OpenAI + Anthropic APIs & embedded WebUI on :8090 (auto-enables expert-split + DFlash2-Q8)
+./target/release/q4x serve --model ./qwen4-q4x/qwen4-35b-a3b-amalgam.q4x --ctx 131072 --port 8090
 ```
 
-`q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher logits) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
+Prefer modular files (if you already have `Qwen/Qwen4-35B-A3B` locally)? Download `qwen4-best.q4x` (`24.5 GB`) + `qwen4-dflash2-q8.q4x` (`0.55 GB`) and pass `--ple /path/to/Qwen4-35B-A3B --dflash2 ... --rank ... --draft-vocab ...`. `q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
 
 ---
 
@@ -53,7 +47,7 @@ hf download lxe/Qwen4-35B-A3B-q4x --local-dir ./qwen4-q4x
 
 - **[Architecture & Hardware Benchmarks](docs/ARCHITECTURE.md)** — model anatomy, operators (`HC`, `PLE`, `GDN`, `QSA`, `EXL3 Trellis`), asymmetric dual-GPU handoff, CUDA graphs, benchmarks, and repo layout.
 - **[Quantization & KL Pareto Study](docs/QUANTIZATION.md)** — sensitivity hierarchy, full KL/Top-1 Pareto table, chat-template KL floor analysis, and the `Q4X` v1 binary format (see also [quant/PARETO_REPORT.md](quant/PARETO_REPORT.md)).
-- **[Pre-Quantized Weights](https://huggingface.co/lxe/Qwen4-35B-A3B-q4x)** — `qwen4-best.q4x`, `qwen4-dflash2-q8.q4x`, `expert-rank.json`, and `draft_vocab_ids.json`.
+- **[Pre-Quantized Weights](https://huggingface.co/lxe/Qwen4-35B-A3B-q4x)** — self-contained `qwen4-35b-a3b-amalgam.q4x` (67.9 GB) plus modular `qwen4-best.q4x`, `qwen4-dflash2-q8.q4x`, `expert-rank.json`, and `draft_vocab_ids.json`.
 
 ## License
 

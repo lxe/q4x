@@ -1,7 +1,8 @@
 //! HTTP server state, router assembly, health endpoint, and shared request helpers.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
@@ -60,10 +61,49 @@ impl Default for ServerConfig {
     }
 }
 
+#[derive(Debug, Clone, Default)]
+pub struct LiveTelemetry {
+    pub state: &'static str,
+    pub prompt_tokens: usize,
+    pub cached_prompt_tokens: usize,
+    pub cache_hit_pct: f64,
+    pub decoded_tokens: usize,
+    pub prefill_tok_per_sec: f64,
+    pub decode_tok_per_sec: f64,
+    pub instant_tok_per_sec: f64,
+    pub last_decode_tok_per_sec: f64,
+    pub last_prefill_tok_per_sec: f64,
+    pub last_cache_hit_pct: f64,
+    pub total_tokens_served: u64,
+    pub total_requests: u64,
+}
+
+pub struct LiveStats(Mutex<LiveTelemetry>);
+
+impl LiveStats {
+    pub fn new() -> Arc<Self> {
+        Arc::new(Self(Mutex::new(LiveTelemetry {
+            state: "idle",
+            ..Default::default()
+        })))
+    }
+
+    pub fn snapshot(&self) -> LiveTelemetry {
+        self.0.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut LiveTelemetry)) {
+        if let Ok(mut g) = self.0.lock() {
+            f(&mut g);
+        }
+    }
+}
+
 pub struct AppState {
     pub engine: EngineHandle,
     pub tok: Arc<dyn ChatTokenizer>,
     pub cfg: ServerConfig,
+    pub live: Arc<LiveStats>,
 }
 
 impl AppState {
@@ -81,7 +121,12 @@ impl AppState {
         } else {
             tracing::info!("api key authentication disabled (open)");
         }
-        Arc::new(Self { engine, tok, cfg })
+        Arc::new(Self {
+            engine,
+            tok,
+            cfg,
+            live: LiveStats::new(),
+        })
     }
 }
 
@@ -124,14 +169,17 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
         .into_response()
 }
 
-/// Request timing tracker for llama.cpp WebUI compatible `timings` SSE payload.
-#[derive(Debug, Clone)]
+/// Request timing tracker for llama.cpp WebUI compatible `timings` SSE payload
+/// and live `/slots` streaming tok/s telemetry.
 pub struct RequestTiming {
     pub start: Instant,
     pub first_token: Option<Instant>,
     pub last_token: Option<Instant>,
     pub predicted_n: usize,
     pub cached_prompt_n: usize,
+    prompt_n: usize,
+    recent: VecDeque<Instant>,
+    live: Option<Arc<LiveStats>>,
 }
 
 impl RequestTiming {
@@ -142,6 +190,56 @@ impl RequestTiming {
             last_token: None,
             predicted_n: 0,
             cached_prompt_n: 0,
+            prompt_n: 0,
+            recent: VecDeque::new(),
+            live: None,
+        }
+    }
+
+    pub fn for_request(live: Arc<LiveStats>, prompt_n: usize) -> Self {
+        live.update(|s| {
+            s.state = "prefill";
+            s.prompt_tokens = prompt_n;
+            s.cached_prompt_tokens = 0;
+            s.cache_hit_pct = 0.0;
+            s.decoded_tokens = 0;
+            s.decode_tok_per_sec = 0.0;
+            s.instant_tok_per_sec = 0.0;
+        });
+        Self {
+            start: Instant::now(),
+            first_token: None,
+            last_token: None,
+            predicted_n: 0,
+            cached_prompt_n: 0,
+            prompt_n,
+            recent: VecDeque::with_capacity(128),
+            live: Some(live),
+        }
+    }
+
+    pub fn record_prefill(&mut self, cached_prompt_tokens: usize) {
+        self.cached_prompt_n = cached_prompt_tokens.min(self.prompt_n);
+        let dt_s = self.start.elapsed().as_secs_f64();
+        let eval_prompt = self.prompt_n.saturating_sub(self.cached_prompt_n);
+        let pf_tps = if dt_s > 1e-4 {
+            eval_prompt.max(1) as f64 / dt_s
+        } else {
+            0.0
+        };
+        let hit_pct = if self.prompt_n > 0 {
+            100.0 * (self.cached_prompt_n as f64) / (self.prompt_n as f64)
+        } else {
+            0.0
+        };
+        if let Some(live) = &self.live {
+            live.update(|s| {
+                s.cached_prompt_tokens = self.cached_prompt_n;
+                s.cache_hit_pct = hit_pct;
+                s.prefill_tok_per_sec = pf_tps;
+                s.last_prefill_tok_per_sec = pf_tps;
+                s.last_cache_hit_pct = hit_pct;
+            });
         }
     }
 
@@ -150,6 +248,46 @@ impl RequestTiming {
         self.first_token.get_or_insert(now);
         self.last_token = Some(now);
         self.predicted_n += 1;
+        self.recent.push_back(now);
+        while self
+            .recent
+            .front()
+            .is_some_and(|t| now.saturating_duration_since(*t) > Duration::from_millis(600))
+        {
+            self.recent.pop_front();
+        }
+        if let Some(live) = &self.live {
+            let decode_n = self.predicted_n.saturating_sub(1);
+            let req_dt = self
+                .first_token
+                .map_or(0.0, |f| now.saturating_duration_since(f).as_secs_f64());
+            let req_tps = if decode_n > 0 && req_dt > 1e-4 {
+                decode_n as f64 / req_dt
+            } else {
+                0.0
+            };
+            let inst_tps = if self.recent.len() >= 2 {
+                let span = now
+                    .saturating_duration_since(*self.recent.front().unwrap())
+                    .as_secs_f64();
+                if span > 1e-4 {
+                    (self.recent.len() - 1) as f64 / span
+                } else {
+                    req_tps
+                }
+            } else {
+                req_tps
+            };
+            live.update(|s| {
+                s.state = "decode";
+                s.decoded_tokens = self.predicted_n;
+                s.decode_tok_per_sec = req_tps;
+                s.instant_tok_per_sec = inst_tps;
+                if req_tps > 0.0 {
+                    s.last_decode_tok_per_sec = req_tps;
+                }
+            });
+        }
     }
 
     /// llama.cpp WebUI compatible `timings` JSON object.
@@ -171,6 +309,33 @@ impl RequestTiming {
             "predicted_ms": predicted_ms,
             "predicted_per_second": if predicted_ms > 0.0 { decode_n as f64 * 1e3 / predicted_ms } else { 0.0 },
         })
+    }
+}
+
+impl Drop for RequestTiming {
+    fn drop(&mut self) {
+        if let Some(live) = &self.live {
+            let decode_n = self.predicted_n.saturating_sub(1);
+            let req_dt = match (self.first_token, self.last_token) {
+                (Some(f), Some(l)) => l.saturating_duration_since(f).as_secs_f64(),
+                _ => 0.0,
+            };
+            let final_tps = if decode_n > 0 && req_dt > 1e-4 {
+                decode_n as f64 / req_dt
+            } else {
+                0.0
+            };
+            live.update(|s| {
+                s.state = "idle";
+                s.instant_tok_per_sec = 0.0;
+                if final_tps > 0.0 {
+                    s.decode_tok_per_sec = final_tps;
+                    s.last_decode_tok_per_sec = final_tps;
+                }
+                s.total_tokens_served += self.predicted_n as u64;
+                s.total_requests += 1;
+            });
+        }
     }
 }
 

@@ -248,6 +248,44 @@ enum Cmd {
 }
 
 #[cfg(feature = "cuda")]
+fn extract_amalgam_tokenizer(q4x: &q4x_core::format::Q4xFile) -> Option<PathBuf> {
+    use base64::Engine as _;
+    use std::process::Command;
+
+    let emb = q4x.header.metadata.get("embedded")?;
+    let gz_b64 = emb.get("tiktoken_model_gz_b64")?.as_str()?;
+    let gz_bytes = base64::engine::general_purpose::STANDARD
+        .decode(gz_b64.trim())
+        .ok()?;
+    let dir = std::env::temp_dir().join("q4x-amalgam-tok");
+    let _ = std::fs::create_dir_all(&dir);
+    let tk_path = dir.join("tiktoken.model");
+    if !tk_path.is_file() || std::fs::metadata(&tk_path).map(|m| m.len()).unwrap_or(0) == 0 {
+        let gz_path = dir.join("tiktoken.model.gz");
+        std::fs::write(&gz_path, &gz_bytes).ok()?;
+        let out = Command::new("gzip").arg("-dc").arg(&gz_path).output().ok()?;
+        let _ = std::fs::remove_file(&gz_path);
+        if !out.status.success() || out.stdout.is_empty() {
+            return None;
+        }
+        std::fs::write(&tk_path, &out.stdout).ok()?;
+    }
+    if let Some(tc) = emb.get("tokenizer_config") {
+        let tc_path = dir.join("tokenizer_config.json");
+        if let Ok(s) = serde_json::to_string_pretty(tc) {
+            let _ = std::fs::write(tc_path, s);
+        }
+    }
+    if let Some(gc) = emb.get("generation_config") {
+        let gc_path = dir.join("generation_config.json");
+        if let Ok(s) = serde_json::to_string_pretty(gc) {
+            let _ = std::fs::write(gc_path, s);
+        }
+    }
+    Some(dir)
+}
+
+#[cfg(feature = "cuda")]
 fn resolve_tokenizer_dir(ple: Option<&Path>, model: Option<&Path>) -> Option<PathBuf> {
     if let Some(p) = ple {
         if p.join("tiktoken.model").is_file() {
@@ -260,6 +298,9 @@ fn resolve_tokenizer_dir(ple: Option<&Path>, model: Option<&Path>) -> Option<Pat
         }
         if m.is_file() {
             if let Ok(q4x) = q4x_core::format::Q4xFile::open(m) {
+                if let Some(dir) = extract_amalgam_tokenizer(&q4x) {
+                    return Some(dir);
+                }
                 let src = q4x
                     .header
                     .external_assets
@@ -331,11 +372,24 @@ async fn main() -> Result<()> {
             mock,
         } => {
             let topo: Topology = topology.into();
-            let spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+            #[allow(unused_mut)]
+            let mut spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
                 SpecMode::Dflash2
             } else {
                 spec.into()
             };
+            #[cfg(feature = "cuda")]
+            if !mock && matches!(spec, CliSpecMode::None) && dflash2.is_none() {
+                if let Some(m) = &model {
+                    if m.is_file() {
+                        if let Ok(q) = q4x_core::format::Q4xFile::open(m) {
+                            if q.contains("dflash2.fc.weight") {
+                                spec_mode = SpecMode::Dflash2;
+                            }
+                        }
+                    }
+                }
+            }
             let budget_bytes = ((session_cache_gb.max(0.0)) * (1024.0 * 1024.0 * 1024.0)) as usize;
             let cache_cfg = PrefixCacheConfig {
                 max_sessions: cache_sessions,
@@ -558,11 +612,24 @@ async fn main() -> Result<()> {
             ctx,
             mock,
         } => {
-            let spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+            #[allow(unused_mut)]
+            let mut spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
                 SpecMode::Dflash2
             } else {
                 spec.into()
             };
+            #[cfg(feature = "cuda")]
+            if !mock && matches!(spec, CliSpecMode::None) && dflash2.is_none() {
+                if let Some(m) = &model {
+                    if m.is_file() {
+                        if let Ok(q) = q4x_core::format::Q4xFile::open(m) {
+                            if q.contains("dflash2.fc.weight") {
+                                spec_mode = SpecMode::Dflash2;
+                            }
+                        }
+                    }
+                }
+            }
             let bcfg = BenchConfig {
                 prompt_len,
                 gen_len,

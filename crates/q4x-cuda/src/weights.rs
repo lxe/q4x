@@ -216,10 +216,38 @@ pub struct DFlash2Weights {
     pub norm: Buf,                // [2048] bf16
 }
 
+/// Backing zero-copy mmap store for host-RAM PLE N-gram shards + `embed_tokens`
+/// (either an external HF sharded SafeTensors directory or a self-contained single-amalgam `.q4x`).
+pub enum HostTensorStore {
+    SafeTensors(Arc<SafeTensors>),
+    Q4x(Arc<Q4xFile>),
+}
+
+impl HostTensorStore {
+    pub fn tensor_bytes(&self, name: &str) -> Result<&[u8]> {
+        match self {
+            Self::SafeTensors(st) => Ok(st.tensor_bytes(name)?.1),
+            Self::Q4x(q) => Ok(q.tensor_bytes(name)?.1),
+        }
+    }
+
+    pub fn shape(&self, name: &str) -> Result<&[usize]> {
+        match self {
+            Self::SafeTensors(st) => Ok(&st.get(name)?.shape),
+            Self::Q4x(q) => Ok(&q
+                .header
+                .tensors
+                .get(name)
+                .with_context(|| format!("missing tensor {name} in amalgam Q4X"))?
+                .shape),
+        }
+    }
+}
+
 /// Host-RAM zero-copy PLE N-gram table (40.96 GB lossless BF16 across 128 shards)
 /// + `embed_tokens` (1.02 GB lossless BF16), plus persistent prefetch worker thread!
 pub struct HostEmbedPle {
-    pub st: Arc<SafeTensors>,
+    pub store: HostTensorStore,
     pub embed_name: String,
     pub embed_dim: usize,
     pub vocab_size: usize,
@@ -236,6 +264,45 @@ pub struct HostEmbedPle {
 }
 
 impl HostEmbedPle {
+    pub fn open_from_q4x(q4x: Arc<Q4xFile>, cfg: &Qwen4TextConfig) -> Result<Self> {
+        let ple_pfx = "model.language_model.layers.1.ple.ple_embedding";
+        let read_i64_vec = |name: &str| -> Result<Vec<u64>> {
+            let bytes = q4x.tensor_bytes(name)?.1;
+            Ok(bytes
+                .chunks_exact(8)
+                .map(|c| i64::from_le_bytes(c.try_into().unwrap()) as u64)
+                .collect())
+        };
+        let multipliers = read_i64_vec(&format!("{ple_pfx}.layer_multipliers"))?;
+        let head_offsets = read_i64_vec(&format!("{ple_pfx}.ngram_heads_offsets"))?;
+        let head_vocab_sizes = read_i64_vec(&format!("{ple_pfx}.ngram_heads_vocab_sizes"))?;
+
+        let mut shard_names = Vec::with_capacity(128);
+        for s in 0..128 {
+            shard_names.push(format!("{ple_pfx}.ngram_embedding.shard_{s}.weight"));
+        }
+        let store = HostTensorStore::Q4x(q4x);
+        let s0_shape = store.shape(&shard_names[0])?;
+        let shard_rows = s0_shape[0];
+        let head_dim = s0_shape[1];
+
+        Ok(Self {
+            store,
+            embed_name: "model.language_model.embed_tokens.weight".to_string(),
+            embed_dim: cfg.hidden_size,
+            vocab_size: cfg.vocab_size,
+            multipliers,
+            head_offsets,
+            head_vocab_sizes,
+            shard_rows,
+            head_dim,
+            ngram_size: cfg.ngram_size,
+            heads_per_ngram: cfg.heads_per_ngram,
+            eos_token_id: cfg.eos_token_id,
+            shard_names,
+        })
+    }
+
     pub fn open(
         source_dir: &Path,
         cfg: &Qwen4TextConfig,
@@ -289,7 +356,7 @@ impl HostEmbedPle {
         let head_dim = s0_meta.shape[1];
 
         Ok(Self {
-            st: Arc::new(st),
+            store: HostTensorStore::SafeTensors(Arc::new(st)),
             embed_name: "model.language_model.embed_tokens.weight".to_string(),
             embed_dim: cfg.hidden_size,
             vocab_size: cfg.vocab_size,
@@ -307,7 +374,7 @@ impl HostEmbedPle {
 
     /// Gather `[tokens.len(), 2048]` BF16 embeddings into `out_u16`.
     pub fn gather_embed_bf16(&self, tokens: &[u32], out_u16: &mut Vec<u16>) -> Result<()> {
-        let (_, raw) = self.st.tensor_bytes(&self.embed_name)?;
+        let raw = self.store.tensor_bytes(&self.embed_name)?;
         let row_bytes = self.embed_dim * 2;
         out_u16.clear();
         out_u16.reserve(tokens.len() * self.embed_dim);
@@ -395,7 +462,7 @@ impl HostEmbedPle {
         for &row in ids {
             let shard = (row as usize) / self.shard_rows;
             let local = (row as usize) % self.shard_rows;
-            let (_, raw) = self.st.tensor_bytes(&self.shard_names[shard])?;
+            let raw = self.store.tensor_bytes(&self.shard_names[shard])?;
             let slice = &raw[local * row_bytes..(local + 1) * row_bytes];
             let u16s: &[u16] = bytemuck::cast_slice(slice);
             out_u16.extend_from_slice(u16s);
@@ -428,7 +495,7 @@ impl HostEmbedPle {
         let work = move || {
             let t0 = std::time::Instant::now();
             let mut sum = 0u64;
-            if let Ok((_, raw)) = h.st.tensor_bytes(&h.embed_name) {
+            if let Ok(raw) = h.store.tensor_bytes(&h.embed_name) {
                 for off in (0..raw.len()).step_by(4096) {
                     sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(raw.as_ptr().add(off)) } as u64);
                 }
@@ -447,7 +514,7 @@ impl HostEmbedPle {
                 handles.push(std::thread::spawn(move || {
                     let mut local = 0u64;
                     for s in start..end {
-                        if let Ok((_, raw)) = ht.st.tensor_bytes(&ht.shard_names[s]) {
+                        if let Ok(raw) = ht.store.tensor_bytes(&ht.shard_names[s]) {
                             // Sequential 4 KiB page touch pulls shard into Linux page cache at NVMe speed
                             for off in (0..raw.len()).step_by(4096) {
                                 local = local.wrapping_add(
@@ -1172,11 +1239,18 @@ impl ModelWeights {
                 .map(|s| s.eq_ignore_ascii_case("q4x"))
                 .unwrap_or(false);
 
-        let q4x_holder = if is_q4x {
-            Some(Q4xFile::open(&opts.model_path)?)
+        let q4x_holder: Option<Arc<Q4xFile>> = if is_q4x {
+            Some(Arc::new(Q4xFile::open(&opts.model_path)?))
         } else {
             None
         };
+
+        let is_amalgam = q4x_holder.as_ref().is_some_and(|q| {
+            q.contains("model.language_model.embed_tokens.weight")
+                && q.contains(
+                    "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight",
+                )
+        });
 
         // Resolve HF source directory for config.json + external BF16 PLE/embed_tokens
         let source_dir = if let Some(d) = &opts.source_dir {
@@ -1192,7 +1266,12 @@ impl ModelWeights {
             opts.model_path.clone()
         };
 
-        let cfg = Qwen4Config::from_dir(&source_dir)?;
+        let cfg = if let Some(cfg_val) = q4x_holder.as_ref().and_then(|q| q.header.config.as_ref()) {
+            serde_json::from_value::<Qwen4Config>(cfg_val.clone())
+                .or_else(|_| Qwen4Config::from_dir(&source_dir))?
+        } else {
+            Qwen4Config::from_dir(&source_dir)?
+        };
         let tc = &cfg.text_config;
 
         // Open full safetensors only if loading raw BF16 directory (otherwise Q4X + external PLE/embed)
@@ -1203,7 +1282,7 @@ impl ModelWeights {
         };
 
         let src = if let Some(q) = &q4x_holder {
-            WeightSource::Q4x(q)
+            WeightSource::Q4x(q.as_ref())
         } else {
             WeightSource::Bf16St(bf16_st_holder.as_ref().unwrap())
         };
@@ -1217,7 +1296,11 @@ impl ModelWeights {
         // Determine expert split fraction dynamically based on total expert size & GPU1 VRAM!
         let rank = match &opts.expert_rank_path {
             Some(p) if p.exists() => Some(ExpertRank::from_file(p)?),
-            _ => None,
+            _ => q4x_holder
+                .as_ref()
+                .and_then(|q| q.header.metadata.get("embedded"))
+                .and_then(|e| e.get("expert_rank"))
+                .and_then(|v| serde_json::from_value::<ExpertRank>(v.clone()).ok()),
         };
 
         let est_total_expert_bytes: usize = if let Some(q) = &q4x_holder {
@@ -1319,7 +1402,7 @@ impl ModelWeights {
         )?;
         let lm_head = src.upload_mat(gpu0, repack0, "lm_head.weight")?;
 
-        // Optional calibrated 40K draft vocabulary
+        // Optional calibrated 40K draft vocabulary (external file or embedded in amalgam header)
         let (draft_vocab_ids, draft_vocab_dev) = match &opts.draft_vocab_path {
             Some(p) if p.exists() => {
                 let ids = DraftVocabFile::from_file(p)?;
@@ -1327,7 +1410,24 @@ impl ModelWeights {
                 let dev = gpu0.upload(&ids_i32)?;
                 (Some(ids), Some(dev))
             }
-            _ => (None, None),
+            _ => {
+                let emb_ids = q4x_holder
+                    .as_ref()
+                    .and_then(|q| q.header.metadata.get("embedded"))
+                    .and_then(|e| e.get("draft_vocab_ids"))
+                    .and_then(|v| serde_json::from_value::<DraftVocabFile>(v.clone()).ok())
+                    .map(|f| match f {
+                        DraftVocabFile::Plain(v) => v,
+                        DraftVocabFile::Structured { token_ids, .. } => token_ids,
+                    });
+                if let Some(ids) = emb_ids {
+                    let ids_i32: Vec<i32> = ids.iter().map(|&x| x as i32).collect();
+                    let dev = gpu0.upload(&ids_i32)?;
+                    (Some(ids), Some(dev))
+                } else {
+                    (None, None)
+                }
+            }
         };
 
         // Optional native Qwen4 MTP layer
@@ -1367,7 +1467,7 @@ impl ModelWeights {
             None
         };
 
-        // Optional RadixArk DFlash2 drafter (0.55 GB Q8_0 or 0.79 GB BF16 on GPU0)
+        // Optional RadixArk DFlash2 drafter (external file OR embedded under `dflash2.*` in amalgam)
         let dflash2 = match &opts.dflash2_path {
             Some(p) if p.exists() => Some(load_dflash2(
                 gpu0,
@@ -1375,10 +1475,36 @@ impl ModelWeights {
                 p,
                 opts.dflash2_config_dir.as_deref(),
             )?),
-            _ => None,
+            _ => {
+                if let Some(q) = &q4x_holder {
+                    if q.contains("dflash2.fc.weight") {
+                        Some(load_dflash2_embedded(
+                            gpu0,
+                            repack0,
+                            q.as_ref(),
+                            opts.dflash2_config_dir.as_deref(),
+                        )?)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
         };
 
-        let host = Arc::new(HostEmbedPle::open(&source_dir, tc, q4x_holder.as_ref())?);
+        let host = if is_amalgam {
+            Arc::new(HostEmbedPle::open_from_q4x(
+                Arc::clone(q4x_holder.as_ref().unwrap()),
+                tc,
+            )?)
+        } else {
+            Arc::new(HostEmbedPle::open(
+                &source_dir,
+                tc,
+                q4x_holder.as_deref(),
+            )?)
+        };
         HostEmbedPle::maybe_prewarm_ram(&host);
         let ple_prefetch = PlePrefetcher::spawn(Arc::clone(&host));
 
@@ -1405,6 +1531,79 @@ impl ModelWeights {
             gpu1_weight_bytes: free1_before.saturating_sub(free1_after),
         })
     }
+}
+
+fn load_dflash2_from_src(
+    gpu0: &Gpu,
+    repack0: Kernel,
+    src: &WeightSource<'_>,
+    cfg: DFlash2Config,
+    pfx: &str,
+) -> Result<DFlash2Weights> {
+    let fc = src.upload_mat(gpu0, repack0, &format!("{pfx}fc.weight"))?;
+    let hidden_norm = src.upload_bf16(gpu0, &format!("{pfx}hidden_norm.weight"))?;
+    let norm = src.upload_bf16(gpu0, &format!("{pfx}norm.weight"))?;
+
+    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
+    for l in 0..cfg.num_hidden_layers {
+        let p = format!("{pfx}layers.{l}");
+        layers.push(DFlash2LayerWeights {
+            input_ln: src.upload_bf16(gpu0, &format!("{p}.input_layernorm.weight"))?,
+            post_attn_ln: src.upload_bf16(gpu0, &format!("{p}.post_attention_layernorm.weight"))?,
+            attn_conv_base: src.upload_bf16(gpu0, &format!("{p}.attention_conv.base_kernel"))?,
+            attn_conv_proj: src.upload_bf16(
+                gpu0,
+                &format!("{p}.attention_conv.kernel_projection.weight"),
+            )?,
+            mlp_conv_base: src.upload_bf16(gpu0, &format!("{p}.mlp_conv.base_kernel"))?,
+            mlp_conv_proj: src.upload_bf16(
+                gpu0,
+                &format!("{p}.mlp_conv.kernel_projection.weight"),
+            )?,
+            q_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.q_proj.weight"))?,
+            k_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.k_proj.weight"))?,
+            v_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.v_proj.weight"))?,
+            o_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.o_proj.weight"))?,
+            q_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.q_norm.weight"))?,
+            k_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.k_norm.weight"))?,
+            gate_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.gate_proj.weight"))?,
+            up_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.up_proj.weight"))?,
+            down_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.down_proj.weight"))?,
+        });
+    }
+
+    Ok(DFlash2Weights {
+        cfg,
+        fc,
+        hidden_norm,
+        layers,
+        norm,
+    })
+}
+
+fn load_dflash2_embedded(
+    gpu0: &Gpu,
+    repack0: Kernel,
+    q4x: &Q4xFile,
+    cfg_dir: Option<&Path>,
+) -> Result<DFlash2Weights> {
+    let cfg = if let Some(cv) = q4x
+        .header
+        .metadata
+        .get("embedded")
+        .and_then(|e| e.get("dflash2_config"))
+    {
+        serde_json::from_value::<DFlash2Config>(cv.clone())
+            .context("parse embedded dflash2_config")?
+    } else if let Some(d) = cfg_dir {
+        DFlash2Config::from_file(&d.join("config.json"))?
+    } else {
+        DFlash2Config::from_file(Path::new(
+            "/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2/config.json",
+        ))?
+    };
+    let src = WeightSource::Q4x(q4x);
+    load_dflash2_from_src(gpu0, repack0, &src, cfg, "dflash2.")
 }
 
 fn load_dflash2(
@@ -1440,52 +1639,25 @@ fn load_dflash2(
         WeightSource::Bf16St(st_holder.as_ref().unwrap())
     };
 
-    let cfg_path = if let Some(d) = cfg_dir {
-        d.join("config.json")
-    } else if path.is_dir() {
-        path.join("config.json")
+    let cfg = if let Some(cv) = q4x_holder.as_ref().and_then(|q| q.header.config.as_ref()) {
+        serde_json::from_value::<DFlash2Config>(cv.clone()).or_else(|_| {
+            let cfg_path = if let Some(d) = cfg_dir {
+                d.join("config.json")
+            } else {
+                PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2/config.json")
+            };
+            DFlash2Config::from_file(&cfg_path)
+        })?
     } else {
-        PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2/config.json")
+        let cfg_path = if let Some(d) = cfg_dir {
+            d.join("config.json")
+        } else if path.is_dir() {
+            path.join("config.json")
+        } else {
+            PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2/config.json")
+        };
+        DFlash2Config::from_file(&cfg_path)?
     };
-    let cfg = DFlash2Config::from_file(&cfg_path)?;
 
-    let fc = src.upload_mat(gpu0, repack0, "fc.weight")?;
-    let hidden_norm = src.upload_bf16(gpu0, "hidden_norm.weight")?;
-    let norm = src.upload_bf16(gpu0, "norm.weight")?;
-
-    let mut layers = Vec::with_capacity(cfg.num_hidden_layers);
-    for l in 0..cfg.num_hidden_layers {
-        let p = format!("layers.{l}");
-        layers.push(DFlash2LayerWeights {
-            input_ln: src.upload_bf16(gpu0, &format!("{p}.input_layernorm.weight"))?,
-            post_attn_ln: src.upload_bf16(gpu0, &format!("{p}.post_attention_layernorm.weight"))?,
-            attn_conv_base: src.upload_bf16(gpu0, &format!("{p}.attention_conv.base_kernel"))?,
-            attn_conv_proj: src.upload_bf16(
-                gpu0,
-                &format!("{p}.attention_conv.kernel_projection.weight"),
-            )?,
-            mlp_conv_base: src.upload_bf16(gpu0, &format!("{p}.mlp_conv.base_kernel"))?,
-            mlp_conv_proj: src.upload_bf16(
-                gpu0,
-                &format!("{p}.mlp_conv.kernel_projection.weight"),
-            )?,
-            q_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.q_proj.weight"))?,
-            k_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.k_proj.weight"))?,
-            v_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.v_proj.weight"))?,
-            o_proj: src.upload_mat(gpu0, repack0, &format!("{p}.self_attn.o_proj.weight"))?,
-            q_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.q_norm.weight"))?,
-            k_norm: src.upload_bf16(gpu0, &format!("{p}.self_attn.k_norm.weight"))?,
-            gate_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.gate_proj.weight"))?,
-            up_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.up_proj.weight"))?,
-            down_proj: src.upload_mat(gpu0, repack0, &format!("{p}.mlp.down_proj.weight"))?,
-        });
-    }
-
-    Ok(DFlash2Weights {
-        cfg,
-        fc,
-        hidden_norm,
-        layers,
-        norm,
-    })
+    load_dflash2_from_src(gpu0, repack0, &src, cfg, "")
 }

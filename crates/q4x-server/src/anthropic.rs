@@ -191,7 +191,7 @@ async fn complete_anthropic_json(
     prefilled_think_open: bool,
 ) -> Response {
     let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-    let mut timing = RequestTiming::new();
+    let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
     let mut finish = FinishReason::Stop;
 
     while let Some(ev) = rx.recv().await {
@@ -199,7 +199,7 @@ async fn complete_anthropic_json(
             EngineEvent::Prefilled {
                 cached_prompt_tokens,
                 ..
-            } => timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt),
+            } => timing.record_prefill(cached_prompt_tokens),
             EngineEvent::Token(t) => {
                 timing.record_token();
                 let _ = parser.push_token(t);
@@ -284,7 +284,7 @@ fn stream_anthropic_sse(
 
     tokio::spawn(async move {
         let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-        let mut timing = RequestTiming::new();
+        let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut started = false;
         let mut active = ActiveBlock::None;
         let mut next_block_idx = 0usize;
@@ -335,7 +335,7 @@ fn stream_anthropic_sse(
                     cached_prompt_tokens,
                     ..
                 } => {
-                    timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt);
+                    timing.record_prefill(cached_prompt_tokens);
                     if !started {
                         started = true;
                         let v = message_start_json(&msg_id, &model, n_prompt, timing.cached_prompt_n);

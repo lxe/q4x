@@ -208,7 +208,7 @@ async fn complete_chat_json(
     prefilled_think_open: bool,
 ) -> Response {
     let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-    let mut timing = RequestTiming::new();
+    let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
     let mut finish = FinishReason::Stop;
 
     while let Some(ev) = rx.recv().await {
@@ -217,7 +217,7 @@ async fn complete_chat_json(
                 cached_prompt_tokens,
                 ..
             } => {
-                timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt);
+                timing.record_prefill(cached_prompt_tokens);
             }
             EngineEvent::Token(t) => {
                 timing.record_token();
@@ -314,7 +314,7 @@ fn stream_chat_sse(
 
     tokio::spawn(async move {
         let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-        let mut timing = RequestTiming::new();
+        let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut sent_role = false;
         let mut tool_idx = 0usize;
         let mut finish = FinishReason::Stop;
@@ -342,7 +342,7 @@ fn stream_chat_sse(
                     cached_prompt_tokens,
                     ..
                 } => {
-                    timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt);
+                    timing.record_prefill(cached_prompt_tokens);
                     if !sent_role {
                         sent_role = true;
                         let chunk = json!({
@@ -646,14 +646,14 @@ async fn complete_responses_json(
     prefilled_think_open: bool,
 ) -> Response {
     let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-    let mut timing = RequestTiming::new();
+    let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
 
     while let Some(ev) = rx.recv().await {
         match ev {
             EngineEvent::Prefilled {
                 cached_prompt_tokens,
                 ..
-            } => timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt),
+            } => timing.record_prefill(cached_prompt_tokens),
             EngineEvent::Token(t) => {
                 timing.record_token();
                 let _ = parser.push_token(t);
@@ -726,7 +726,7 @@ fn stream_responses_sse(
 
     tokio::spawn(async move {
         let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
-        let mut timing = RequestTiming::new();
+        let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
 
         let send_ev = |tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, event: &str, v: &Value| {
             let msg = format!("event: {event}\ndata: {v}\n\n");
@@ -764,7 +764,7 @@ fn stream_responses_sse(
                 EngineEvent::Prefilled {
                     cached_prompt_tokens,
                     ..
-                } => timing.cached_prompt_n = cached_prompt_tokens.min(n_prompt),
+                } => timing.record_prefill(cached_prompt_tokens),
                 EngineEvent::Token(t) => {
                     timing.record_token();
                     for delta in parser.push_token(t) {

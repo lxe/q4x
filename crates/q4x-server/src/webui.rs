@@ -176,13 +176,30 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Response {
     .into_response()
 }
 
-/// llama.cpp's `/slots` endpoint.
+/// llama.cpp's `/slots` endpoint, extended with real-time `live` streaming telemetry.
 pub async fn slots(State(st): State<Arc<AppState>>) -> Response {
+    let live = st.live.snapshot();
     axum::Json(json!([{
         "id": 0,
         "n_ctx": st.cfg.ctx,
-        "is_processing": st.engine.pending() > 0,
-        "speculative": st.engine.spec_mode() != SpecMode::None
+        "is_processing": st.engine.pending() > 0 || live.state != "idle",
+        "speculative": st.engine.spec_mode() != SpecMode::None,
+        "spec_mode": st.engine.spec_mode().as_str(),
+        "live": {
+            "state": live.state,
+            "prompt_tokens": live.prompt_tokens,
+            "cached_prompt_tokens": live.cached_prompt_tokens,
+            "cache_hit_pct": live.cache_hit_pct,
+            "decoded_tokens": live.decoded_tokens,
+            "prefill_tok_per_sec": live.prefill_tok_per_sec,
+            "decode_tok_per_sec": live.decode_tok_per_sec,
+            "instant_tok_per_sec": live.instant_tok_per_sec,
+            "last_decode_tok_per_sec": live.last_decode_tok_per_sec,
+            "last_prefill_tok_per_sec": live.last_prefill_tok_per_sec,
+            "last_cache_hit_pct": live.last_cache_hit_pct,
+            "total_tokens_served": live.total_tokens_served,
+            "total_requests": live.total_requests,
+        }
     }]))
     .into_response()
 }
