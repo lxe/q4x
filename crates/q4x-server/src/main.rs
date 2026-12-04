@@ -1,3 +1,619 @@
-fn main() {
-    println!("q4x-server stub");
+//! `q4x` CLI binary: `serve`, `eval`, and `bench` subcommands.
+
+use std::net::SocketAddr;
+#[cfg(feature = "cuda")]
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+#[cfg(feature = "cuda")]
+use anyhow::Context;
+#[cfg(not(feature = "cuda"))]
+use anyhow::bail;
+use anyhow::Result;
+use clap::{Parser, Subcommand, ValueEnum};
+use tracing_subscriber::EnvFilter;
+
+use q4x_server::bench::{BenchConfig, run_bench};
+use q4x_server::chat::{ChatTokenizer, MockTokenizer};
+use q4x_server::engine::{EngineHandle, SpecMode, Topology};
+use q4x_server::eval::{TeacherEvalSet, build_teacher_from_engine, run_eval};
+use q4x_server::http::{AppState, ServerConfig, router};
+use q4x_server::mock::{MockEngine, MockEngineConfig};
+use q4x_server::prefix_cache::{CacheContextFingerprint, PrefixCacheConfig};
+use q4x_server::webui::resolve_webui_dir;
+
+#[cfg(feature = "cuda")]
+use q4x_server::cuda_adapter::{CudaEngine, CudaEngineOptions, KvMode};
+
+#[derive(Parser)]
+#[command(
+    name = "q4x",
+    version,
+    about = "Native Rust+CUDA inference engine for Qwen/Qwen4-35B-A3B on dual asymmetric RTX 3090s"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliTopology {
+    ExpertSplit,
+    Pp2,
+    Single,
+}
+
+impl From<CliTopology> for Topology {
+    fn from(v: CliTopology) -> Self {
+        match v {
+            CliTopology::ExpertSplit => Topology::ExpertSplit,
+            CliTopology::Pp2 => Topology::Pp2,
+            CliTopology::Single => Topology::Single,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliSpecMode {
+    None,
+    Dflash2,
+    Mtp,
+    Lookup,
+}
+
+impl From<CliSpecMode> for SpecMode {
+    fn from(v: CliSpecMode) -> Self {
+        match v {
+            CliSpecMode::None => SpecMode::None,
+            CliSpecMode::Dflash2 => SpecMode::Dflash2,
+            CliSpecMode::Mtp => SpecMode::Mtp,
+            CliSpecMode::Lookup => SpecMode::Lookup,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliKvMode {
+    Int8,
+    Fp16,
+}
+
+#[cfg(feature = "cuda")]
+impl From<CliKvMode> for KvMode {
+    fn from(v: CliKvMode) -> Self {
+        match v {
+            CliKvMode::Int8 => KvMode::Int8,
+            CliKvMode::Fp16 => KvMode::Fp16,
+        }
+    }
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Start the OpenAI + Anthropic + llama.cpp WebUI HTTP server.
+    Serve {
+        /// Path to Q4X checkpoint (.q4x) or HF safetensors directory.
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// External lossless BF16/Q8_0 PLE N-gram table / HF model directory.
+        #[arg(long)]
+        ple: Option<PathBuf>,
+        /// Quantized DFlash2 speculative draft model (.q4x or directory).
+        #[arg(long)]
+        dflash2: Option<PathBuf>,
+        /// Optional HF directory holding DFlash2 config.json.
+        #[arg(long)]
+        dflash2_config: Option<PathBuf>,
+        /// Calibrated 40K draft vocabulary JSON (`draft_vocab_ids.json`).
+        #[arg(long)]
+        draft_vocab: Option<PathBuf>,
+        /// Per-expert routing frequency ranking JSON (`expert-rank.json`) for 50/50 GPU split.
+        #[arg(long)]
+        rank: Option<PathBuf>,
+        /// Dual-GPU execution topology.
+        #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
+        topology: CliTopology,
+        /// Speculative decoding backend.
+        #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
+        spec: CliSpecMode,
+        /// QSA KV cache precision (`int8` or `fp16`).
+        #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
+        kv_mode: CliKvMode,
+        /// Optional GPU0 routed expert fraction override (0.0..1.0).
+        #[arg(long)]
+        gpu0_expert_frac: Option<f32>,
+        /// Context window length (tokens).
+        #[arg(long, default_value_t = 262_144)]
+        ctx: usize,
+        /// Bind host address.
+        #[arg(long, default_value = "0.0.0.0")]
+        host: String,
+        /// HTTP listen port.
+        #[arg(long, default_value_t = 8090)]
+        port: u16,
+        /// Reported model name in /v1/models and /props.
+        #[arg(long, default_value = "Qwen4-35B-A3B")]
+        model_name: String,
+        /// Optional API key required via `Authorization: Bearer` or `x-api-key`.
+        #[arg(long)]
+        api_key: Option<String>,
+        /// Maximum number of retained multi-session prefix cache lineages (0 disables cache).
+        #[arg(long, default_value_t = 4)]
+        cache_sessions: usize,
+        /// Hard host-RAM budget (GiB) for parked GDN+KV prefix cache states.
+        #[arg(long, default_value_t = 16.0)]
+        session_cache_gb: f64,
+        /// Token stride between periodic prefix anchors for cross-agent prefix sharing.
+        #[arg(long, default_value_t = 4096)]
+        anchor_stride: usize,
+        /// Directory containing built llama.cpp WebUI static files (auto-detects DSX webui/dist).
+        #[arg(long)]
+        webui_dir: Option<PathBuf>,
+        /// Run with deterministic MockEngine (for local HTTP/protocol testing without GPUs).
+        #[arg(long)]
+        mock: bool,
+    },
+
+    /// Evaluate KL divergence, NLL, perplexity, and top-1 agreement against BF16 teacher logits.
+    Eval {
+        /// Path to Q4X checkpoint (.q4x).
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// External PLE N-gram table / HF checkpoint directory.
+        #[arg(long)]
+        ple: Option<PathBuf>,
+        /// Expert ranking JSON for GPU0/GPU1 split.
+        #[arg(long)]
+        rank: Option<PathBuf>,
+        /// Dual-GPU topology.
+        #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
+        topology: CliTopology,
+        /// QSA KV cache precision (`int8` or `fp16`).
+        #[arg(long, value_enum, default_value_t = CliKvMode::Fp16)]
+        kv_mode: CliKvMode,
+        /// Optional GPU0 routed expert fraction override.
+        #[arg(long)]
+        gpu0_expert_frac: Option<f32>,
+        /// Context window length.
+        #[arg(long, default_value_t = 8192)]
+        ctx: usize,
+        /// Path to BF16 teacher fixture (`teacher_eval.bin`).
+        #[arg(long)]
+        teacher: Option<PathBuf>,
+        /// Optional TSV output path for per-position (nll, kl, top1_agree).
+        #[arg(long)]
+        per_pos: Option<PathBuf>,
+        /// Limit evaluation to first N sequences.
+        #[arg(long)]
+        max_seqs: Option<usize>,
+        /// Run with deterministic MockEngine (for local verification).
+        #[arg(long)]
+        mock: bool,
+    },
+
+    /// Benchmark prefill tok/s, TTFT, decode tok/s, speculative acceptance, and GPU0/GPU1 wait.
+    Bench {
+        /// Path to Q4X checkpoint (.q4x).
+        #[arg(long)]
+        model: Option<PathBuf>,
+        /// External PLE N-gram table / HF checkpoint directory.
+        #[arg(long)]
+        ple: Option<PathBuf>,
+        /// Quantized DFlash2 draft model.
+        #[arg(long)]
+        dflash2: Option<PathBuf>,
+        /// Optional HF directory holding DFlash2 config.json.
+        #[arg(long)]
+        dflash2_config: Option<PathBuf>,
+        /// Calibrated 40K draft vocabulary JSON.
+        #[arg(long)]
+        draft_vocab: Option<PathBuf>,
+        /// Expert ranking JSON.
+        #[arg(long)]
+        rank: Option<PathBuf>,
+        /// Dual-GPU topology.
+        #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
+        topology: CliTopology,
+        /// QSA KV cache precision (`int8` or `fp16`).
+        #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
+        kv_mode: CliKvMode,
+        /// Optional GPU0 routed expert fraction override.
+        #[arg(long)]
+        gpu0_expert_frac: Option<f32>,
+        /// Prompt length in tokens.
+        #[arg(long, default_value_t = 4096)]
+        prompt_len: usize,
+        /// Number of tokens to generate.
+        #[arg(long, default_value_t = 512)]
+        gen_len: usize,
+        /// Speculative decoding backend (`dflash2`, `mtp`, `lookup`, `none`).
+        #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
+        spec: CliSpecMode,
+        /// Maximum draft tokens per speculative step.
+        #[arg(long, default_value_t = 8)]
+        max_draft: usize,
+        /// Number of timed runs to average.
+        #[arg(long, default_value_t = 1)]
+        runs: usize,
+        /// Context window length.
+        #[arg(long, default_value_t = 262_144)]
+        ctx: usize,
+        /// Run with deterministic MockEngine (for local verification).
+        #[arg(long)]
+        mock: bool,
+    },
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_tokenizer_dir(ple: Option<&Path>, model: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = ple {
+        if p.join("tiktoken.model").is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Some(m) = model {
+        if m.join("tiktoken.model").is_file() {
+            return Some(m.to_path_buf());
+        }
+        if m.is_file() {
+            if let Ok(q4x) = q4x_core::format::Q4xFile::open(m) {
+                let src = q4x
+                    .header
+                    .external_assets
+                    .as_ref()
+                    .and_then(|e| e.source_dir.as_deref())
+                    .or_else(|| q4x.header.metadata.get("source_dir").and_then(|v| v.as_str()));
+                if let Some(src) = src {
+                    let p = PathBuf::from(src);
+                    if p.join("tiktoken.model").is_file() {
+                        return Some(p);
+                    }
+                }
+            }
+        }
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let default_hf = PathBuf::from(home).join("ai/qwen4/Qwen4-35B-A3B");
+        if default_hf.join("tiktoken.model").is_file() {
+            return Some(default_hf);
+        }
+    }
+    None
+}
+
+#[cfg(feature = "cuda")]
+fn resolve_dflash2_config_dir(explicit: Option<PathBuf>) -> Option<PathBuf> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = PathBuf::from(home).join("ai/qwen4/Qwen4-35B-A3B-Dflash2");
+        if p.join("config.json").is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    tracing_subscriber::fmt()
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
+        .init();
+
+    let cli = Cli::parse();
+    match cli.cmd {
+        Cmd::Serve {
+            model,
+            ple,
+            dflash2,
+            dflash2_config,
+            draft_vocab,
+            rank,
+            topology,
+            spec,
+            kv_mode,
+            gpu0_expert_frac,
+            ctx,
+            host,
+            port,
+            model_name,
+            api_key,
+            cache_sessions,
+            session_cache_gb,
+            anchor_stride,
+            webui_dir,
+            mock,
+        } => {
+            let topo: Topology = topology.into();
+            let spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+                SpecMode::Dflash2
+            } else {
+                spec.into()
+            };
+            let budget_bytes = ((session_cache_gb.max(0.0)) * (1024.0 * 1024.0 * 1024.0)) as usize;
+            let cache_cfg = PrefixCacheConfig {
+                max_sessions: cache_sessions,
+                budget_bytes,
+                anchor_stride,
+                ..Default::default()
+            };
+            let fp = CacheContextFingerprint::build(
+                &model_name,
+                model.as_deref(),
+                false,
+                &format!("{}:{}", topo.as_str(), spec_mode.as_str()),
+            );
+
+            let (engine, tok): (EngineHandle, Arc<dyn ChatTokenizer>) = if mock {
+                tracing::info!(
+                    topology = topo.as_str(),
+                    spec = spec_mode.as_str(),
+                    ctx,
+                    "starting q4x serve with deterministic MockEngine"
+                );
+                let real_tok_dir = ple
+                    .as_deref()
+                    .filter(|p| p.join("tiktoken.model").is_file())
+                    .or_else(|| model.as_deref().filter(|p| p.join("tiktoken.model").is_file()));
+                let (tok, vocab_size): (Arc<dyn ChatTokenizer>, usize) =
+                    if let Some(dir) = real_tok_dir {
+                        let t = q4x_core::tokenizer::Qwen4Tokenizer::from_dir(dir)?;
+                        let v = t.vocab_size;
+                        tracing::info!(dir = %dir.display(), vocab_size = v, "loaded real Qwen4Tokenizer");
+                        (Arc::new(t), v)
+                    } else {
+                        (Arc::new(MockTokenizer::new()), 4096)
+                    };
+                let mcfg = MockEngineConfig {
+                    vocab_size,
+                    context_limit: ctx,
+                    spec_mode,
+                    ..Default::default()
+                };
+                let handle = EngineHandle::spawn(move || Ok(MockEngine::new(mcfg)), cache_cfg, fp)?;
+                (handle, tok)
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    let model_path = model
+                        .clone()
+                        .context("`--model <PATH>` is required when not using `--mock`")?;
+                    let tok_dir = resolve_tokenizer_dir(ple.as_deref(), Some(&model_path))
+                        .context("could not locate Qwen4 tokenizer directory (pass `--ple <HF_DIR>`)")?;
+                    let tokenizer = q4x_core::tokenizer::Qwen4Tokenizer::from_dir(&tok_dir)?;
+                    tracing::info!(
+                        dir = %tok_dir.display(),
+                        vocab_size = tokenizer.vocab_size,
+                        "loaded Qwen4Tokenizer"
+                    );
+                    let dflash2_cfg_dir = if dflash2.is_some() {
+                        resolve_dflash2_config_dir(dflash2_config)
+                    } else {
+                        None
+                    };
+                    let opts = CudaEngineOptions {
+                        model_path,
+                        ple_dir: ple.or(Some(tok_dir)),
+                        dflash2_path: dflash2,
+                        dflash2_config_dir: dflash2_cfg_dir,
+                        draft_vocab_path: draft_vocab,
+                        expert_rank_path: rank,
+                        topology: topo,
+                        spec_mode,
+                        kv_mode: kv_mode.into(),
+                        max_ctx: ctx,
+                        load_mtp: spec_mode == SpecMode::Mtp,
+                        gpu0_expert_frac,
+                    };
+                    tracing::info!(
+                        model = %opts.model_path.display(),
+                        topology = topo.as_str(),
+                        spec = spec_mode.as_str(),
+                        ctx,
+                        "loading CUDA Q4xEngine on dedicated worker thread"
+                    );
+                    let handle =
+                        EngineHandle::spawn(move || CudaEngine::load(opts), cache_cfg, fp)?;
+                    (handle, Arc::new(tokenizer))
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac);
+                    bail!(
+                        "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
+                    );
+                }
+            };
+
+            let resolved_webui = resolve_webui_dir(webui_dir.as_deref());
+            if let Some(dir) = &resolved_webui {
+                tracing::info!(webui_dir = %dir.display(), "serving llama.cpp WebUI assets from disk override");
+            } else {
+                tracing::info!("serving embedded llama.cpp WebUI assets at /");
+            }
+
+            let state = AppState::new(
+                engine,
+                tok,
+                ServerConfig {
+                    model_name,
+                    ctx,
+                    api_key,
+                    webui_dir: resolved_webui,
+                    ..Default::default()
+                },
+            );
+            let app = router(state);
+            let addr: SocketAddr = format!("{host}:{port}").parse()?;
+            tracing::info!("listening on http://{addr}");
+            let listener = tokio::net::TcpListener::bind(addr).await?;
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await?;
+        }
+
+        Cmd::Eval {
+            model,
+            ple,
+            rank,
+            topology,
+            kv_mode,
+            gpu0_expert_frac,
+            ctx,
+            teacher,
+            per_pos,
+            max_seqs,
+            mock,
+        } => {
+            if mock {
+                let (mut eng, eval_set) = match teacher {
+                    Some(p) => {
+                        let es = TeacherEvalSet::load(&p)?;
+                        let eng = MockEngine::new(MockEngineConfig {
+                            vocab_size: es.vocab_size,
+                            ..Default::default()
+                        });
+                        (eng, es)
+                    }
+                    None => {
+                        let mut eng = MockEngine::new(MockEngineConfig {
+                            vocab_size: 1024,
+                            ..Default::default()
+                        });
+                        let seqs = vec![
+                            ("mock_code", (16u32..80).collect::<Vec<_>>()),
+                            ("mock_tool", (100u32..164).collect::<Vec<_>>()),
+                        ];
+                        let es = build_teacher_from_engine(&mut eng, &seqs, 32)?;
+                        (eng, es)
+                    }
+                };
+                let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    let model_path = model
+                        .context("`--model <PATH>` is required for `q4x eval`")?;
+                    let teacher_path = teacher
+                        .context("`--teacher <PATH>` is required for `q4x eval`")?;
+                    let eval_set = TeacherEvalSet::load(&teacher_path)?;
+                    let max_seq_len = eval_set
+                        .sequences
+                        .iter()
+                        .map(|s| s.tokens.len())
+                        .max()
+                        .unwrap_or(2048);
+                    let opts = CudaEngineOptions {
+                        model_path,
+                        ple_dir: ple,
+                        dflash2_path: None,
+                        dflash2_config_dir: None,
+                        draft_vocab_path: None,
+                        expert_rank_path: rank,
+                        topology: topology.into(),
+                        spec_mode: SpecMode::None,
+                        kv_mode: kv_mode.into(),
+                        max_ctx: ctx.max(max_seq_len + 64),
+                        load_mtp: false,
+                        gpu0_expert_frac,
+                    };
+                    let mut eng = CudaEngine::load(opts)?;
+                    let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, ctx, teacher, per_pos, max_seqs);
+                    bail!(
+                        "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
+                    );
+                }
+            }
+        }
+
+        Cmd::Bench {
+            model,
+            ple,
+            dflash2,
+            dflash2_config,
+            draft_vocab,
+            rank,
+            topology,
+            kv_mode,
+            gpu0_expert_frac,
+            prompt_len,
+            gen_len,
+            spec,
+            max_draft,
+            runs,
+            ctx,
+            mock,
+        } => {
+            let spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+                SpecMode::Dflash2
+            } else {
+                spec.into()
+            };
+            let bcfg = BenchConfig {
+                prompt_len,
+                gen_len,
+                spec_mode,
+                max_draft,
+                runs,
+            };
+            if mock {
+                let mut eng = MockEngine::new(MockEngineConfig {
+                    context_limit: ctx.max(prompt_len + gen_len + 64),
+                    spec_mode,
+                    ..Default::default()
+                });
+                let report = run_bench(&mut eng, &bcfg)?;
+                println!("{}", serde_json::to_string_pretty(&report)?);
+            } else {
+                #[cfg(feature = "cuda")]
+                {
+                    let model_path = model
+                        .context("`--model <PATH>` is required for `q4x bench`")?;
+                    let dflash2_cfg_dir = if dflash2.is_some() {
+                        resolve_dflash2_config_dir(dflash2_config)
+                    } else {
+                        None
+                    };
+                    let opts = CudaEngineOptions {
+                        model_path,
+                        ple_dir: ple,
+                        dflash2_path: dflash2,
+                        dflash2_config_dir: dflash2_cfg_dir,
+                        draft_vocab_path: draft_vocab,
+                        expert_rank_path: rank,
+                        topology: topology.into(),
+                        spec_mode,
+                        kv_mode: kv_mode.into(),
+                        max_ctx: ctx.max(prompt_len + gen_len + 64),
+                        load_mtp: spec_mode == SpecMode::Mtp,
+                        gpu0_expert_frac,
+                    };
+                    let mut eng = CudaEngine::load(opts)?;
+                    let report = run_bench(&mut eng, &bcfg)?;
+                    println!("{}", serde_json::to_string_pretty(&report)?);
+                }
+                #[cfg(not(feature = "cuda"))]
+                {
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac);
+                    bail!(
+                        "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
+                    );
+                }
+            }
+        }
+    }
+
+    Ok(())
 }

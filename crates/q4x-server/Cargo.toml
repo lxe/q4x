@@ -3,6 +3,14 @@ name = "q4x-server"
 version.workspace = true
 edition.workspace = true
 
+[[bin]]
+name = "q4x"
+path = "src/main.rs"
+
+[lib]
+name = "q4x_server"
+path = "src/lib.rs"
+
 [features]
 default = []
 cuda = ["q4x-cuda/cuda"]
@@ -14,8 +22,16 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["full"] }
+tokio-stream = { version = "0.1", features = ["time"] }
 axum = "0.8"
-futures = "0.3"
 clap = { version = "4", features = ["derive"] }
 tracing = "0.1"
-tracing-subscriber = "0.3"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+base64 = "0.22"
+half = "2"
+rust-embed = { version = "8", features = ["mime-guess"] }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+tempfile = "3"

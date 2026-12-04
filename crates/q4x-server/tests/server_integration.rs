@@ -1,0 +1,440 @@
+use std::collections::VecDeque;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use http_body_util::BodyExt;
+use serde_json::{Value, json};
+use tower::ServiceExt;
+
+use q4x_server::bench::{BenchConfig, run_bench};
+use q4x_server::chat::MockTokenizer;
+use q4x_server::engine::{EngineHandle, SpecMode};
+use q4x_server::http::{AppState, ServerConfig, router};
+use q4x_server::mock::{MockEngine, MockEngineConfig};
+use q4x_server::prefix_cache::{CacheContextFingerprint, PrefixCacheConfig};
+
+fn build_test_app(replies: Vec<&str>, api_key: Option<&str>) -> axum::Router {
+    let tok = Arc::new(MockTokenizer::new());
+    let scripted: VecDeque<Vec<u32>> = replies
+        .into_iter()
+        .map(|r| tok.encode_with_special(r))
+        .collect();
+    let mcfg = MockEngineConfig {
+        vocab_size: 512,
+        context_limit: 16384,
+        scripted_replies: scripted,
+        ..Default::default()
+    };
+    let cache_cfg = PrefixCacheConfig {
+        max_sessions: 4,
+        budget_bytes: 64 * 1024 * 1024,
+        anchor_stride: 32,
+        ..Default::default()
+    };
+    let engine = EngineHandle::spawn(
+        move || Ok(MockEngine::new(mcfg)),
+        cache_cfg,
+        CacheContextFingerprint::mock(),
+    )
+    .unwrap();
+
+    let state = AppState::new(
+        engine,
+        tok,
+        ServerConfig {
+            model_name: "Qwen4-35B-A3B".into(),
+            ctx: 16384,
+            api_key: api_key.map(str::to_string),
+            ..Default::default()
+        },
+    );
+    router(state)
+}
+
+async fn post_json(app: &axum::Router, uri: &str, body: Value, auth: Option<(&str, &str)>) -> (StatusCode, String) {
+    let mut builder = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("content-type", "application/json");
+    if let Some((k, v)) = auth {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Body::from(body.to_string())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+async fn get_req(app: &axum::Router, uri: &str, auth: Option<(&str, &str)>) -> (StatusCode, String) {
+    let mut builder = Request::builder().method("GET").uri(uri);
+    if let Some((k, v)) = auth {
+        builder = builder.header(k, v);
+    }
+    let req = builder.body(Body::empty()).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8(bytes.to_vec()).unwrap())
+}
+
+#[tokio::test]
+async fn openai_chat_non_streaming_splits_reasoning_content_and_tool_calls() {
+    let reply = "Need weather API.</think>Checking now.<tool_call>\n<function=get_weather>\n<parameter=city>\nSan Francisco\n</parameter>\n<parameter=unit>\ncelsius\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let app = build_test_app(vec![reply], None);
+
+    let (status, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen4-35B-A3B",
+            "messages": [{"role": "user", "content": "Weather in SF?"}],
+            "reasoning_effort": "high",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    let choice = &j["choices"][0];
+    assert_eq!(choice["finish_reason"], "tool_calls");
+    assert_eq!(choice["message"]["reasoning_content"], "Need weather API.");
+    assert_eq!(choice["message"]["content"], "Checking now.");
+    let tc = &choice["message"]["tool_calls"][0];
+    assert_eq!(tc["function"]["name"], "get_weather");
+    let args: Value = serde_json::from_str(tc["function"]["arguments"].as_str().unwrap()).unwrap();
+    assert_eq!(args["city"], "San Francisco");
+    assert_eq!(args["unit"], "celsius");
+    assert!(j["timings"]["predicted_n"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn openai_chat_streaming_sse_emits_reasoning_content_tool_and_timings() {
+    let reply = "Thinking step.</think>Final answer.<tool_call>\n<function=calc>\n<parameter=x>\n42\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let app = build_test_app(vec![reply], None);
+
+    let (status, body) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Compute 42"}],
+            "stream": true,
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("data: [DONE]"));
+
+    let mut reasoning = String::new();
+    let mut content = String::new();
+    let mut tool_name = String::new();
+    let mut saw_timings = false;
+
+    for line in body.lines() {
+        let Some(data) = line.strip_prefix("data: ") else {
+            continue;
+        };
+        if data == "[DONE]" {
+            continue;
+        }
+        let chunk: Value = serde_json::from_str(data).unwrap();
+        if let Some(rc) = chunk["choices"][0]["delta"]["reasoning_content"].as_str() {
+            reasoning.push_str(rc);
+        }
+        if let Some(c) = chunk["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(c);
+        }
+        if let Some(name) = chunk["choices"][0]["delta"]["tool_calls"][0]["function"]["name"].as_str() {
+            tool_name = name.to_string();
+        }
+        if chunk.get("timings").is_some() {
+            saw_timings = true;
+        }
+    }
+
+    assert_eq!(reasoning, "Thinking step.");
+    assert_eq!(content, "Final answer.");
+    assert_eq!(tool_name, "calc");
+    assert!(saw_timings, "expected llama.cpp WebUI compatible timings in final SSE chunk");
+}
+
+#[tokio::test]
+async fn openai_reasoning_effort_off_and_none_start_directly_in_content() {
+    let app = build_test_app(
+        vec!["Direct concise answer.<|im_end|>", "Synonym none works.<|im_end|>"],
+        None,
+    );
+
+    let (status, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert!(j["choices"][0]["message"].get("reasoning_content").is_none());
+    assert_eq!(j["choices"][0]["message"]["content"], "Direct concise answer.");
+    assert_eq!(j["choices"][0]["finish_reason"], "stop");
+
+    let (status, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Hi again"}],
+            "reasoning_effort": "none",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert!(j["choices"][0]["message"].get("reasoning_content").is_none());
+    assert_eq!(j["choices"][0]["message"]["content"], "Synonym none works.");
+}
+
+#[tokio::test]
+async fn openai_responses_endpoint_streaming_and_non_streaming() {
+    let app = build_test_app(
+        vec!["Plan.</think>Hello from Responses!<|im_end|>", "Fast.</think>Streamed!<|im_end|>"],
+        None,
+    );
+
+    let (status, text) = post_json(
+        &app,
+        "/v1/responses",
+        json!({
+            "input": "Say hello",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["object"], "response");
+    assert_eq!(j["output_text"], "Hello from Responses!");
+    assert_eq!(j["output"][0]["type"], "reasoning");
+    assert_eq!(j["output"][1]["type"], "message");
+
+    let (status, sse) = post_json(
+        &app,
+        "/v1/responses",
+        json!({
+            "input": "Stream it",
+            "stream": true,
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse.contains("event: response.created"));
+    assert!(sse.contains("event: response.reasoning_summary_text.delta"));
+    assert!(sse.contains("event: response.output_text.delta"));
+    assert!(sse.contains("event: response.completed"));
+}
+
+#[tokio::test]
+async fn anthropic_messages_non_streaming_and_streaming_with_thinking_and_tool_use() {
+    let reply = "Check docs first.</think>Running lookup.<tool_call>\n<function=search>\n<parameter=q>\nqwen4\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let app = build_test_app(vec![reply, reply], None);
+
+    // Non-streaming
+    let (status, text) = post_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "Qwen4-35B-A3B",
+            "system": "Be helpful.",
+            "max_tokens": 256,
+            "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Search qwen4"}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["type"], "message");
+    assert_eq!(j["stop_reason"], "tool_use");
+    assert_eq!(j["content"][0]["type"], "thinking");
+    assert_eq!(j["content"][0]["thinking"], "Check docs first.");
+    assert_eq!(j["content"][1]["type"], "text");
+    assert_eq!(j["content"][1]["text"], "Running lookup.");
+    assert_eq!(j["content"][2]["type"], "tool_use");
+    assert_eq!(j["content"][2]["name"], "search");
+    assert_eq!(j["content"][2]["input"]["q"], "qwen4");
+
+    // Streaming SSE
+    let (status, sse) = post_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "model": "Qwen4-35B-A3B",
+            "system": "Be helpful.",
+            "max_tokens": 256,
+            "stream": true,
+            "temperature": 0.0,
+            "messages": [{"role": "user", "content": "Search qwen4"}]
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(sse.contains("event: message_start"));
+    assert!(sse.contains("thinking_delta"));
+    assert!(sse.contains("text_delta"));
+    assert!(sse.contains("input_json_delta"));
+    assert!(sse.contains("event: message_delta"));
+    assert!(sse.contains("event: message_stop"));
+    // Second identical prompt should hit the prefix cache!
+    assert!(
+        sse.contains("\"cache_read_input_tokens\":") && !sse.contains("\"cache_read_input_tokens\":0"),
+        "expected cached prompt tokens on retry, got:\n{sse}"
+    );
+}
+
+#[tokio::test]
+async fn api_key_auth_protects_api_routes_and_leaves_health_and_webui_open() {
+    let app = build_test_app(vec!["ok<|im_end|>", "ok<|im_end|>"], Some("sk-q4x-secret-key"));
+
+    // Open routes (embedded llama.cpp WebUI works standalone with zero external webui_dir)
+    let (s, _) = get_req(&app, "/health", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let (s, html) = get_req(&app, "/", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(html.contains("<!doctype html>") || html.contains("<!DOCTYPE html>") || html.contains("Llama Chat"));
+    let (s, manifest) = get_req(&app, "/manifest.webmanifest", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(manifest.contains("name"));
+
+    // Missing key -> 401 with protocol-specific error envelope
+    let (s, body) = get_req(&app, "/v1/models", None).await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("invalid_api_key"));
+
+    let (s, body) = post_json(
+        &app,
+        "/v1/messages",
+        json!({"messages": [{"role": "user", "content": "hi"}]}),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::UNAUTHORIZED);
+    assert!(body.contains("authentication_error"));
+
+    // Valid Bearer & x-api-key pass
+    let (s, models) = get_req(&app, "/v1/models", Some(("authorization", "Bearer sk-q4x-secret-key"))).await;
+    assert_eq!(s, StatusCode::OK);
+    assert!(models.contains("Qwen4-35B-A3B"));
+
+    let (s, _) = post_json(
+        &app,
+        "/v1/messages",
+        json!({"messages": [{"role": "user", "content": "hi"}], "temperature": 0.0}),
+        Some(("x-api-key", "sk-q4x-secret-key")),
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn webui_props_slots_and_prefix_cache_multi_turn() {
+    let app = build_test_app(vec!["First reply.<|im_end|>", "Second reply.<|im_end|>"], None);
+
+    let (s, props) = get_req(&app, "/props", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let pj: Value = serde_json::from_str(&props).unwrap();
+    assert_eq!(pj["model_alias"], "Qwen4-35B-A3B");
+    assert_eq!(pj["default_generation_settings"]["params"]["top_k"], 20);
+
+    let (s, slots) = get_req(&app, "/slots", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let sj: Value = serde_json::from_str(&slots).unwrap();
+    assert_eq!(sj[0]["id"], 0);
+
+    let (s, _) = get_req(&app, "/v1/tools", None).await;
+    assert_eq!(s, StatusCode::FORBIDDEN);
+    let (s, streams) = get_req(&app, "/v1/streams", None).await;
+    assert_eq!(s, StatusCode::OK);
+    assert_eq!(streams, "[]");
+
+    // Multi-turn prefix cache check via HTTP
+    let (s, r1) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "system", "content": "You are a coding assistant with a long shared system prompt."},
+                {"role": "user", "content": "Step 1"}
+            ],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let j1: Value = serde_json::from_str(&r1).unwrap();
+    assert_eq!(j1["usage"]["prompt_cache_hit_tokens"], 0);
+
+    // Exact retry hits the prompt checkpoint!
+    let (s, r2) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "system", "content": "You are a coding assistant with a long shared system prompt."},
+                {"role": "user", "content": "Step 1"}
+            ],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+    let j2: Value = serde_json::from_str(&r2).unwrap();
+    let cached = j2["usage"]["prompt_tokens_details"]["cached_tokens"].as_u64().unwrap();
+    let prompt_toks = j2["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert_eq!(cached, prompt_toks, "exact retry should serve 100% of prompt from prefix cache");
+}
+
+#[test]
+fn bench_runner_reports_speculative_acceptance_and_gpu_wait() {
+    let mut eng = MockEngine::new(MockEngineConfig {
+        vocab_size: 1024,
+        context_limit: 8192,
+        spec_mode: SpecMode::Dflash2,
+        mock_spec_accept: 3,
+        ..Default::default()
+    });
+    let report = run_bench(
+        &mut eng,
+        &BenchConfig {
+            prompt_len: 256,
+            gen_len: 64,
+            spec_mode: SpecMode::Dflash2,
+            max_draft: 8,
+            runs: 1,
+        },
+    )
+    .unwrap();
+    assert_eq!(report.prompt_len, 256);
+    assert_eq!(report.gen_len, 64);
+    assert!(report.mean_accepted_per_step > 3.0);
+    assert!(report.gpu0_wait_us_per_step > 0.0);
+    assert!(report.gpu1_wait_us_per_step > 0.0);
+}

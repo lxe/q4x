@@ -1,0 +1,209 @@
+//! `#[cfg(feature = "cuda")]` adapter bridging `q4x-cuda::Q4xEngine` to `q4x-server::InferenceEngine`.
+
+use std::path::PathBuf;
+
+use anyhow::Result;
+
+use crate::engine::{
+    EngineSnapshot, EngineStats, ImageInput, InferenceEngine, SpecMode, SpecStepOut, Topology,
+};
+use crate::sample::Sampler;
+
+pub use q4x_cuda::KvMode;
+
+/// Configuration for constructing a CUDA-backed `CudaEngine`.
+#[derive(Debug, Clone)]
+pub struct CudaEngineOptions {
+    pub model_path: PathBuf,
+    pub ple_dir: Option<PathBuf>,
+    pub dflash2_path: Option<PathBuf>,
+    pub dflash2_config_dir: Option<PathBuf>,
+    pub draft_vocab_path: Option<PathBuf>,
+    pub expert_rank_path: Option<PathBuf>,
+    pub topology: Topology,
+    pub spec_mode: SpecMode,
+    pub kv_mode: KvMode,
+    pub max_ctx: usize,
+    pub load_mtp: bool,
+    pub gpu0_expert_frac: Option<f32>,
+}
+
+/// Thin adapter implementing `InferenceEngine` over `q4x_cuda::Q4xEngine`.
+pub struct CudaEngine {
+    inner: q4x_cuda::Q4xEngine,
+    max_ctx: usize,
+    spec_mode: SpecMode,
+}
+
+impl CudaEngine {
+    pub fn load(opts: CudaEngineOptions) -> Result<Self> {
+        let cuda_topo = match opts.topology {
+            Topology::ExpertSplit => q4x_cuda::Topology::ExpertSplit,
+            Topology::Pp2 => q4x_cuda::Topology::Pp2,
+            Topology::Single => q4x_cuda::Topology::SingleGpu,
+        };
+        let gpu0_expert_frac = match opts.topology {
+            Topology::Single => Some(1.0),
+            _ => opts.gpu0_expert_frac,
+        };
+        let load_mtp = match opts.topology {
+            Topology::Single => opts.spec_mode == SpecMode::Mtp,
+            _ => opts.load_mtp || opts.spec_mode == SpecMode::Mtp,
+        };
+        let cuda_spec = match opts.spec_mode {
+            SpecMode::None => q4x_cuda::SpecMode::None,
+            SpecMode::Dflash2 => q4x_cuda::SpecMode::Dflash2,
+            SpecMode::Mtp => q4x_cuda::SpecMode::Mtp,
+            SpecMode::Lookup => q4x_cuda::SpecMode::Lookup,
+        };
+        let cfg = q4x_cuda::Q4xEngineConfig {
+            model_path: opts.model_path,
+            source_dir: opts.ple_dir,
+            dflash2_path: opts.dflash2_path,
+            dflash2_config_dir: opts.dflash2_config_dir,
+            draft_vocab_path: opts.draft_vocab_path,
+            expert_rank_path: opts.expert_rank_path,
+            topology: cuda_topo,
+            spec_mode: cuda_spec,
+            kv_mode: opts.kv_mode,
+            max_ctx: opts.max_ctx,
+            load_mtp,
+            gpu0_expert_frac,
+        };
+        let inner = q4x_cuda::Q4xEngine::load(cfg)?;
+        Ok(Self {
+            inner,
+            max_ctx: opts.max_ctx,
+            spec_mode: opts.spec_mode,
+        })
+    }
+}
+
+impl InferenceEngine for CudaEngine {
+    fn vocab_size(&self) -> usize {
+        self.inner.vocab_size()
+    }
+
+    fn context_limit(&self) -> usize {
+        self.max_ctx
+    }
+
+    fn supports_vision(&self) -> bool {
+        false
+    }
+
+    fn spec_mode(&self) -> SpecMode {
+        self.spec_mode
+    }
+
+    fn reset(&mut self) -> Result<()> {
+        self.inner.reset()
+    }
+
+    fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {
+        let cuda_imgs: Vec<q4x_cuda::ImageInput> = images
+            .iter()
+            .map(|i| q4x_cuda::ImageInput {
+                bytes: i.bytes.clone(),
+                mime_type: i.mime_type.clone(),
+                token_offset: i.token_offset,
+            })
+            .collect();
+        self.inner.prefill(tokens, &cuda_imgs)
+    }
+
+    fn decode(&mut self, token: u32) -> Result<Vec<f32>> {
+        self.inner.decode(token)
+    }
+
+    fn decode_greedy(&mut self, token: u32) -> Result<u32> {
+        self.inner.decode_greedy(token)
+    }
+
+    fn spec_step(
+        &mut self,
+        last_token: u32,
+        max_draft: usize,
+        sampler: &mut Sampler,
+    ) -> Result<SpecStepOut> {
+        let mut rng_state = sampler
+            .params
+            .seed
+            .unwrap_or_else(|| (sampler.uniform_draw() * (u64::MAX as f64)) as u64)
+            ^ 0x9e37_79b9_7f4a_7c15;
+        let cp = q4x_cuda::SamplerParams {
+            temperature: sampler.params.temperature,
+            top_p: sampler.params.top_p,
+            top_k: sampler.params.top_k,
+            presence_penalty: sampler.params.presence_penalty,
+            seed: rng_state,
+        };
+        let out = self.inner.spec_step(last_token, max_draft, &cp, &mut rng_state)?;
+        for &tok in &out.tokens {
+            sampler.observe(tok);
+        }
+        Ok(SpecStepOut {
+            tokens: out.tokens,
+            drafted: out.drafted,
+            accepted_draft: out.accepted_draft,
+            gpu0_wait_us: out.gpu0_wait_us,
+            gpu1_wait_us: out.gpu1_wait_us,
+        })
+    }
+
+    fn eval_logits_cb(
+        &mut self,
+        tokens: &[u32],
+        on_pos: &mut dyn FnMut(usize, &[f32]) -> Result<()>,
+    ) -> Result<()> {
+        self.inner.eval_logits_cb(tokens, |pos, logits| on_pos(pos, logits))
+    }
+
+    fn snapshot_state(&mut self, include_logits: bool) -> Result<EngineSnapshot> {
+        let s = self.inner.snapshot_state(include_logits)?;
+        Ok(EngineSnapshot {
+            pos: s.pos,
+            gdn_state: s.gdn_state,
+            qsa_kv_state: s.qsa_kv_state,
+            logits: s.logits,
+        })
+    }
+
+    fn restore_state(&mut self, snap: &EngineSnapshot) -> Result<Option<Vec<f32>>> {
+        let cs = q4x_cuda::EngineSnapshot {
+            pos: snap.pos,
+            gdn_state: snap.gdn_state.clone(),
+            qsa_kv_state: snap.qsa_kv_state.clone(),
+            logits: snap.logits.clone(),
+        };
+        self.inner.restore_state(&cs)
+    }
+
+    fn encode_image(&mut self, image: &ImageInput) -> Result<Vec<u8>> {
+        let ci = q4x_cuda::ImageInput {
+            bytes: image.bytes.clone(),
+            mime_type: image.mime_type.clone(),
+            token_offset: image.token_offset,
+        };
+        self.inner.encode_image(&ci)
+    }
+
+    fn stats(&self) -> EngineStats {
+        let s = self.inner.stats();
+        EngineStats {
+            prefill_tokens: s.total_prefill_tokens as usize,
+            prefill_ms: s.total_prefill_ms,
+            decode_tokens: s.total_decode_tokens as usize,
+            decode_ms: s.total_decode_ms,
+            spec_steps: s.spec_steps as usize,
+            spec_drafted: s.spec_drafted as usize,
+            spec_accepted_draft: s.spec_accepted as usize,
+            gpu0_wait_us: s.last_gpu0_wait_us,
+            gpu1_wait_us: s.last_gpu1_wait_us,
+            gpu0_vram_used_mb: s.gpu0_weight_mb + s.kv_vram_mb,
+            gpu1_vram_used_mb: s.gpu1_weight_mb,
+            kv_pos: s.kv_pos,
+            max_ctx: s.max_ctx,
+        }
+    }
+}
