@@ -77,6 +77,7 @@ impl From<CliSpecMode> for SpecMode {
 enum CliKvMode {
     Int8,
     Fp16,
+    Nvfp4,
 }
 
 #[cfg(feature = "cuda")]
@@ -85,6 +86,7 @@ impl From<CliKvMode> for KvMode {
         match v {
             CliKvMode::Int8 => KvMode::Int8,
             CliKvMode::Fp16 => KvMode::Fp16,
+            CliKvMode::Nvfp4 => KvMode::Nvfp4,
         }
     }
 }
@@ -117,7 +119,7 @@ enum Cmd {
         /// Speculative decoding backend.
         #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
         spec: CliSpecMode,
-        /// QSA KV cache precision (`int8` or `fp16`).
+        /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
         /// Optional GPU0 routed expert fraction override (0.0..1.0).
@@ -169,7 +171,7 @@ enum Cmd {
         /// Dual-GPU topology.
         #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
         topology: CliTopology,
-        /// QSA KV cache precision (`int8` or `fp16`).
+        /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Fp16)]
         kv_mode: CliKvMode,
         /// Optional GPU0 routed expert fraction override.
@@ -215,7 +217,7 @@ enum Cmd {
         /// Dual-GPU topology.
         #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
         topology: CliTopology,
-        /// QSA KV cache precision (`int8` or `fp16`).
+        /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
         /// Optional GPU0 routed expert fraction override.

@@ -35,6 +35,29 @@ constexpr int QSA_IDX_HD = 128;
 constexpr int QSA_POOL = 4;
 constexpr int QSA_TOP_BLOCKS = 512; // budget 2048 / compress_ratio 4
 
+// Exact OCP/NVFP4 E2M1 4-bit float encode & decode (`±{0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0}`).
+__device__ __forceinline__ uint8_t f32_to_e2m1(float x) {
+    uint8_t sign = (x < 0.0f) ? 8u : 0u;
+    float a = fabsf(x);
+    uint8_t mag = (a < 0.25f) ? 0u
+                : (a < 0.75f) ? 1u
+                : (a < 1.25f) ? 2u
+                : (a < 1.75f) ? 3u
+                : (a < 2.50f) ? 4u
+                : (a < 3.50f) ? 5u
+                : (a < 5.00f) ? 6u
+                :               7u;
+    return sign | mag;
+}
+
+__device__ __forceinline__ float e2m1_to_f32(uint8_t code) {
+    static constexpr float LUT[16] = {
+         0.0f,  0.5f,  1.0f,  1.5f,  2.0f,  3.0f,  4.0f,  6.0f,
+        -0.0f, -0.5f, -1.0f, -1.5f, -2.0f, -3.0f, -4.0f, -6.0f,
+    };
+    return LUT[code & 15u];
+}
+
 // Compute partial RoPE cos/sin for angle = pos * theta^(-2*i / 64) in double precision (no 1M-ctx drift)
 __device__ __forceinline__ void qsa_rope_sincos(int pos, int i, float theta, float& c, float& s) {
     const double inv = pow((double)theta, -(double)(2 * i) / (double)QSA_ROT);
@@ -151,7 +174,7 @@ extern "C" __global__ void qsa_append_kv(
     if (kv_mode == 0) {
         reinterpret_cast<__half*>(k_cache)[dst_off] = __float2half_rn(ky);
         reinterpret_cast<__half*>(v_cache)[dst_off] = __float2half_rn(vv);
-    } else {
+    } else if (kv_mode == 1) {
         // Symmetric per-(pos, head) INT8 quantization (race-free reductions!)
         __shared__ float sh_v[8];
         float ak = warp_max(fabsf(ky));
@@ -188,6 +211,32 @@ extern "C" __global__ void qsa_append_kv(
         qv = max(-127, min(127, qv));
         reinterpret_cast<int8_t*>(k_cache)[dst_off] = (int8_t)qk;
         reinterpret_cast<int8_t*>(v_cache)[dst_off] = (int8_t)qv;
+    } else {
+        // kv_mode == 2: QAT-native block-16 E2M1 NVFP4 (zero smem, pure half-warp shuffle!)
+        float ak = fabsf(ky);
+        float av = fabsf(vv);
+#pragma unroll
+        for (int off = 8; off >= 1; off >>= 1) {
+            ak = fmaxf(ak, __shfl_xor_sync(0xffffffffu, ak, off));
+            av = fmaxf(av, __shfl_xor_sync(0xffffffffu, av, off));
+        }
+        const float sk = fmaxf(ak / 6.0f, 1e-6f);
+        const float sv = fmaxf(av / 6.0f, 1e-6f);
+        const int g = d >> 4; // 0..15
+        if ((d & 15) == 0) {
+            const size_t sc_off = ((size_t)pos * QSA_NKV + h) * (QSA_HD >> 4) + g;
+            k_scales[sc_off] = __float2half_rn(sk);
+            v_scales[sc_off] = __float2half_rn(sv);
+        }
+        const uint8_t nk = f32_to_e2m1(ky / sk);
+        const uint8_t nv = f32_to_e2m1(vv / sv);
+        const uint8_t nk_hi = (uint8_t)__shfl_xor_sync(0xffffffffu, (int)nk, 1);
+        const uint8_t nv_hi = (uint8_t)__shfl_xor_sync(0xffffffffu, (int)nv, 1);
+        if ((d & 1) == 0) {
+            const size_t byte_off = ((size_t)pos * QSA_NKV + h) * (QSA_HD >> 1) + (d >> 1);
+            reinterpret_cast<uint8_t*>(k_cache)[byte_off] = (uint8_t)((nk & 15u) | ((nk_hi & 15u) << 4));
+            reinterpret_cast<uint8_t*>(v_cache)[byte_off] = (uint8_t)((nv & 15u) | ((nv_hi & 15u) << 4));
+        }
     }
 }
 
@@ -498,7 +547,7 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     int kv_mode                           // 0 = FP16, 1 = INT8
 ) {
     if (pos_ptr) pos0 = *pos_ptr;
-    __shared__ float sh[8];
+    __shared__ float sh[2][8];
     const int sp = blockIdx.x;
     const int h = blockIdx.y;
     const int t = blockIdx.z;
@@ -536,6 +585,8 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
     const __half* vc_f16 = reinterpret_cast<const __half*>(v_cache);
     const int8_t* kc_i8 = reinterpret_cast<const int8_t*>(k_cache);
     const int8_t* vc_i8 = reinterpret_cast<const int8_t*>(v_cache);
+    const uint8_t* kc_u8 = reinterpret_cast<const uint8_t*>(k_cache);
+    const uint8_t* vc_u8 = reinterpret_cast<const uint8_t*>(v_cache);
 
     for (int idx = k_start; idx < k_end; ++idx) {
         const int kp = sparse ? my_sel[idx] : idx;
@@ -545,25 +596,36 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_splitkv(
         if (kv_mode == 0) {
             kv_val = __half2float(kc_f16[kv_off]);
             vv_val = __half2float(vc_f16[kv_off]);
-        } else {
+        } else if (kv_mode == 1) {
             const float sk = __half2float(k_scales[(size_t)kp * QSA_NKV + kvh]);
             const float sv = __half2float(v_scales[(size_t)kp * QSA_NKV + kvh]);
             kv_val = (float)kc_i8[kv_off] * sk;
             vv_val = (float)vc_i8[kv_off] * sv;
+        } else {
+            // kv_mode == 2: block-16 E2M1 NVFP4
+            const size_t byte_off = ((size_t)kp * QSA_NKV + kvh) * (QSA_HD >> 1) + (d >> 1);
+            const size_t sc_off = ((size_t)kp * QSA_NKV + kvh) * (QSA_HD >> 4) + (d >> 4);
+            const uint8_t kb = kc_u8[byte_off];
+            const uint8_t vb = vc_u8[byte_off];
+            const int shift = (d & 1) << 2;
+            const float sk = __half2float(k_scales[sc_off]);
+            const float sv = __half2float(v_scales[sc_off]);
+            kv_val = e2m1_to_f32((kb >> shift) & 15u) * sk;
+            vv_val = e2m1_to_f32((vb >> shift) & 15u) * sv;
         }
 
-        // Dot product across 256 threads (race-free across loop iterations!)
+        // Dot product across 256 threads (double-buffered sh[2][8] -> 2 barriers instead of 3!)
+        const int buf = idx & 1;
         float dot = warp_sum(qv * kv_val);
-        if ((d & 31) == 0) sh[d >> 5] = dot;
+        if ((d & 31) == 0) sh[buf][d >> 5] = dot;
         __syncthreads();
-        float score = (d < 8) ? sh[d] : 0.0f;
+        float score = (d < 8) ? sh[buf][d] : 0.0f;
         if (d < 32) {
             score = warp_sum(score);
-            if (d == 0) sh[0] = score;
+            if (d == 0) sh[buf][0] = score;
         }
         __syncthreads();
-        score = sh[0];
-        __syncthreads();
+        score = sh[buf][0];
 
         // Online softmax update
         const float m_new = fmaxf(m_i, score);

@@ -1,7 +1,7 @@
 //! Hybrid sequence state management:
 //! - 30 GDN layers: FP16 recurrent state `S[32, 128, 128]` (30 MB) + conv1d hist `[3, 8192]` (2.9 MB)
 //! - Layer 1 PLE: dilated conv1d hist `[8192, 9]` (288 KB)
-//! - 10 QSA layers: KV cache (`KvMode::Fp16` or `KvMode::Int8`) + Indexer raw/pooled K cache
+//! - 10 QSA layers: KV cache (`KvMode::Fp16`, `KvMode::Int8`, or `KvMode::Nvfp4`) + Indexer raw/pooled K cache
 //! - Optional MTP QSA KV cache + DFlash2 sliding-window KV ring (`window = 2048`)
 //! - Speculative verify state snapshots & O(1) rollback on rejected draft tokens
 //! - Host-RAM `EngineSnapshot` serialization/restore for `@server-api`'s multi-session prefix cache!
@@ -28,6 +28,9 @@ pub const QSA_POOL: usize = 4;
 pub enum KvMode {
     Fp16,
     Int8,
+    /// QAT-native block-16 E2M1 FP4 KV cache (0.5 B/elem + 0.125 B/elem FP16 scale = 0.625 B/elem,
+    /// ~6.4 GB for full 1,048,576 context across 10 QSA layers).
+    Nvfp4,
 }
 
 impl Default for KvMode {
@@ -41,13 +44,30 @@ impl KvMode {
         match self {
             Self::Fp16 => 0,
             Self::Int8 => 1,
+            Self::Nvfp4 => 2,
         }
     }
-    pub fn elem_bytes(self) -> usize {
+    /// Bytes per `(pos, head)` row of `QSA_HD = 256` elements in `k_cache`/`v_cache`.
+    pub fn row_bytes(self) -> usize {
         match self {
-            Self::Fp16 => 2,
-            Self::Int8 => 1,
+            Self::Fp16 => QSA_HD * 2,
+            Self::Int8 => QSA_HD,
+            Self::Nvfp4 => QSA_HD / 2,
         }
+    }
+    /// Bytes per `(pos, head)` row in `k_scales`/`v_scales` (`__half`).
+    pub fn scale_row_bytes(self) -> usize {
+        match self {
+            Self::Fp16 => 0,
+            Self::Int8 => 2,            // 1 FP16 scale per 256-dim head
+            Self::Nvfp4 => (QSA_HD / 16) * 2, // 16 FP16 scales per 256-dim head (block-16)
+        }
+    }
+    pub fn kv_bytes_for(self, n_pos: usize) -> usize {
+        n_pos * QSA_NKV * self.row_bytes()
+    }
+    pub fn scale_bytes_for(self, n_pos: usize) -> usize {
+        n_pos * QSA_NKV * self.scale_row_bytes()
     }
 }
 
@@ -144,12 +164,8 @@ impl ModelState {
 
         let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
         let conv_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
-        let kv_bytes = max_ctx * QSA_NKV * QSA_HD * kv_mode.elem_bytes();
-        let sc_bytes = if kv_mode == KvMode::Int8 {
-            max_ctx * QSA_NKV * 2
-        } else {
-            16
-        };
+        let kv_bytes = kv_mode.kv_bytes_for(max_ctx);
+        let sc_bytes = kv_mode.scale_bytes_for(max_ctx).max(16);
         let raw_k_bytes = max_ctx * QSA_IDX_HD * 2;
         let pool_k_bytes = (max_ctx / QSA_POOL).max(1) * QSA_IDX_HD * 2;
 
@@ -342,12 +358,8 @@ impl ModelState {
         // 2. Pack QSA KV + Indexer K up to `self.pos`
         let pos = self.pos;
         let n_blocks = pos / QSA_POOL;
-        let kv_slice_bytes = pos * QSA_NKV * QSA_HD * self.kv_mode.elem_bytes();
-        let sc_slice_bytes = if self.kv_mode == KvMode::Int8 {
-            pos * QSA_NKV * 2
-        } else {
-            0
-        };
+        let kv_slice_bytes = self.kv_mode.kv_bytes_for(pos);
+        let sc_slice_bytes = self.kv_mode.scale_bytes_for(pos);
         let raw_k_slice = pos * QSA_IDX_HD * 2;
         let pool_k_slice = n_blocks * QSA_IDX_HD * 2;
 
@@ -429,12 +441,8 @@ impl ModelState {
         let pos = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
         qc += 8;
         let n_blocks = pos / QSA_POOL;
-        let kv_slice_bytes = pos * QSA_NKV * QSA_HD * self.kv_mode.elem_bytes();
-        let sc_slice_bytes = if self.kv_mode == KvMode::Int8 {
-            pos * QSA_NKV * 2
-        } else {
-            0
-        };
+        let kv_slice_bytes = self.kv_mode.kv_bytes_for(pos);
+        let sc_slice_bytes = self.kv_mode.scale_bytes_for(pos);
         let raw_k_slice = pos * QSA_IDX_HD * 2;
         let pool_k_slice = n_blocks * QSA_IDX_HD * 2;
 

@@ -96,7 +96,9 @@ extern "C" __global__ void __launch_bounds__(128) quantize_f32_to_q8(
 }
 
 // High-bandwidth SM86 `__dp4a` Q8_0 GEMV (templated on `MT` so `acc[MT]` stays 100% in registers!).
-// 16 weights = 1 int4 load + 4 `__dp4a` + 1 FMA -> ~800 GB/s HBM-limited on RTX 3090!
+// For `MT > 1` (speculative verify M=8 / M=16), all 4 warps in the CTA cooperatively stage the
+// 512-byte `xq` activation tile + 16 `xd` scales into `__shared__` memory ONCE per K-step,
+// cutting global/L1 activation load traffic by 4x!
 template <int MT>
 __device__ __forceinline__ void gemv_q8r_dp4a_impl(
     const int8_t* __restrict__ qs,
@@ -110,34 +112,77 @@ __device__ __forceinline__ void gemv_q8r_dp4a_impl(
     int ldx,
     int ldy
 ) {
-    const int r = blockIdx.x * 4 + (threadIdx.x >> 5);
-    const int lane = threadIdx.x & 31;
-    if (r >= rows) return;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int r = blockIdx.x * 4 + warp;
+    const bool valid_row = (r < rows);
 
-    const int8_t* qr = qs + (size_t)r * K;
-    const __half* dr = d + (size_t)r * (K >> 5);
+    const int8_t* qr = valid_row ? (qs + (size_t)r * K) : nullptr;
+    const __half* dr = valid_row ? (d + (size_t)r * (K >> 5)) : nullptr;
     const int nb_x = ldx >> 5;
 
     float acc[MT];
 #pragma unroll
     for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
 
-    for (int i = lane * 16; i < K; i += 512) {
-        const int4 w_raw = *(const int4*)(qr + i);
-        const float w_sc = __half2float(dr[i >> 5]);
-        const int blk_col = i >> 5;
-#pragma unroll
-        for (int t = 0; t < MT; ++t) {
-            if (t < T) {
-                const int4 x_raw = *(const int4*)(xq + (size_t)t * ldx + i);
-                int isum = 0;
-                isum = __dp4a(w_raw.x, x_raw.x, isum);
-                isum = __dp4a(w_raw.y, x_raw.y, isum);
-                isum = __dp4a(w_raw.z, x_raw.z, isum);
-                isum = __dp4a(w_raw.w, x_raw.w, isum);
-                acc[t] = fmaf(w_sc * xd[(size_t)t * nb_x + blk_col], (float)isum, acc[t]);
-            }
+    if constexpr (MT == 1) {
+        if (!valid_row) return;
+        for (int i = lane * 16; i < K; i += 512) {
+            const int4 w_raw = *(const int4*)(qr + i);
+            const float w_sc = __half2float(dr[i >> 5]);
+            const int4 x_raw = *(const int4*)(xq + i);
+            int isum = 0;
+            isum = __dp4a(w_raw.x, x_raw.x, isum);
+            isum = __dp4a(w_raw.y, x_raw.y, isum);
+            isum = __dp4a(w_raw.z, x_raw.z, isum);
+            isum = __dp4a(w_raw.w, x_raw.w, isum);
+            acc[0] = fmaf(w_sc * xd[i >> 5], (float)isum, acc[0]);
         }
+    } else {
+        // Shared-memory tile for all MT tokens: 512 bytes * MT (4 KB @ MT=8, 8 KB @ MT=16) + scales
+        __shared__ int4 s_xq[MT][32];
+        __shared__ float s_xd[MT][16];
+
+        for (int k0 = 0; k0 < K; k0 += 512) {
+            // Cooperative load of xq[0..T][k0..k0+512] across all 128 threads (each thread loads int4 = 16 B)
+            const int total_vecs = T * 32;
+            for (int idx = tid; idx < total_vecs; idx += 128) {
+                const int t = idx >> 5;
+                const int v = idx & 31;
+                const int col = k0 + v * 16;
+                s_xq[t][v] = (col < K) ? *(const int4*)(xq + (size_t)t * ldx + col) : make_int4(0, 0, 0, 0);
+            }
+            const int total_sc = T * 16;
+            for (int idx = tid; idx < total_sc; idx += 128) {
+                const int t = idx >> 4;
+                const int b = idx & 15;
+                const int blk_col = (k0 >> 5) + b;
+                s_xd[t][b] = (blk_col < (K >> 5)) ? xd[(size_t)t * nb_x + blk_col] : 0.0f;
+            }
+            __syncthreads();
+
+            const int col = k0 + lane * 16;
+            if (valid_row && col < K) {
+                const int4 w_raw = *(const int4*)(qr + col);
+                const float w_sc = __half2float(dr[col >> 5]);
+                const int b = lane >> 1; // 16 weights/lane -> 2 lanes share one 32-elem scale block
+#pragma unroll
+                for (int t = 0; t < MT; ++t) {
+                    if (t < T) {
+                        const int4 x_raw = s_xq[t][lane];
+                        int isum = 0;
+                        isum = __dp4a(w_raw.x, x_raw.x, isum);
+                        isum = __dp4a(w_raw.y, x_raw.y, isum);
+                        isum = __dp4a(w_raw.z, x_raw.z, isum);
+                        isum = __dp4a(w_raw.w, x_raw.w, isum);
+                        acc[t] = fmaf(w_sc * s_xd[t][b], (float)isum, acc[t]);
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (!valid_row) return;
     }
 
 #pragma unroll

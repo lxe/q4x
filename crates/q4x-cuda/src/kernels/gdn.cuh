@@ -141,10 +141,17 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
     __shared__ float q_sh[GDN_HD];
     __shared__ float k_sh[GDN_HD];
     __shared__ float v_sh[32];
-    __shared__ float red_sh[4][32];
+    __shared__ float red_sh_k[4][32];
+    __shared__ float red_sh_o[4][32];
+    __shared__ float gb_sh[2];
 
-    const double neg_exp_a = -exp((double)bf16_to_f32(A_log[hv]));
-    const float dtb = bf16_to_f32(dt_bias[hv]);
+    // Hoist FP64 transcendentals to tid==0 (128x fewer FP64 ops on SM86 1/64-rate FP64 pipes!)
+    double neg_exp_a = 0.0;
+    float dtb = 0.0f;
+    if (tid == 0) {
+        neg_exp_a = -exp((double)bf16_to_f32(A_log[hv]));
+        dtb = bf16_to_f32(dt_bias[hv]);
+    }
 
     // Coalesced 64-byte warp loads of 32 state rows of columns `q_blk*32..+32` from FP16 into FP32 regs!
     __half* S_hv = S + (size_t)hv * GDN_HD * GDN_HD;
@@ -162,13 +169,16 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
         if (tid < 32) {
             v_sh[tid] = qkv_t[(2 * GDN_NK + hv) * GDN_HD + q_blk * 32 + tid];
         }
+        if (tid == 0) {
+            const float ax = a_proj[(size_t)t * GDN_NV + hv] + dtb;
+            const double sp = (ax > 20.0f) ? (double)ax : log1p(exp((double)ax));
+            gb_sh[0] = (float)exp(neg_exp_a * sp);
+            gb_sh[1] = sigmoidf(b_proj[(size_t)t * GDN_NV + hv]);
+        }
         __syncthreads();
 
-        // High-precision decay gate g and update rate beta
-        const float ax = a_proj[(size_t)t * GDN_NV + hv] + dtb;
-        const double sp = (ax > 20.0f) ? (double)ax : log1p(exp((double)ax));
-        const float g = (float)exp(neg_exp_a * sp);
-        const float beta = sigmoidf(b_proj[(size_t)t * GDN_NV + hv]);
+        const float g = gb_sh[0];
+        const float beta = gb_sh[1];
 
         // 1. Decay S and compute kv_mem[dv] = sum_dk S[dk, dv] * k[dk]
         float kv_part = 0.0f;
@@ -177,10 +187,10 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
             s[r] *= g;
             kv_part = fmaf(s[r], k_sh[dk0 + r], kv_part);
         }
-        red_sh[part][col_local] = kv_part;
+        red_sh_k[part][col_local] = kv_part;
         __syncthreads();
-        const float kv_mem = red_sh[0][col_local] + red_sh[1][col_local]
-                           + red_sh[2][col_local] + red_sh[3][col_local];
+        const float kv_mem = red_sh_k[0][col_local] + red_sh_k[1][col_local]
+                           + red_sh_k[2][col_local] + red_sh_k[3][col_local];
 
         const float delta = (v_sh[col_local] - kv_mem) * beta;
 
@@ -191,24 +201,24 @@ extern "C" __global__ void __launch_bounds__(128) gdn_recurrent_f16(
             s[r] = fmaf(k_sh[dk0 + r], delta, s[r]);
             o_part = fmaf(s[r], q_sh[dk0 + r], o_part);
         }
-        __syncthreads();
-        red_sh[part][col_local] = o_part;
+        red_sh_o[part][col_local] = o_part;
         __syncthreads();
 
         if (part == 0) {
-            const float o_tot = red_sh[0][col_local] + red_sh[1][col_local]
-                              + red_sh[2][col_local] + red_sh[3][col_local];
+            const float o_tot = red_sh_o[0][col_local] + red_sh_o[1][col_local]
+                              + red_sh_o[2][col_local] + red_sh_o[3][col_local];
             o_out[(size_t)t * (GDN_NV * GDN_HD) + hv * GDN_HD + dv] = o_tot;
         }
 
-        if (snap_S) {
+        // Snapshot only t < T - 1 (when all T tokens are accepted, final S is already kept!)
+        if (snap_S && t + 1 < T) {
             __half* dst_sn = snap_S + ((size_t)t * GDN_NV + hv) * GDN_HD * GDN_HD;
 #pragma unroll
             for (int r = 0; r < 32; ++r) {
                 dst_sn[(dk0 + r) * GDN_HD + dv] = __float2half_rn(s[r]);
             }
         }
-        __syncthreads();
+        if (t + 1 < T) __syncthreads();
     }
 
     // Coalesced 64-byte warp stores of updated FP16 state ONCE!

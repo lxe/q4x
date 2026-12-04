@@ -26,7 +26,27 @@ Cross-referencing official `Qwen/Qwen4-35B-A3B-FP8`, `RadixArk/Qwen4-35B-A3B-NVF
 
 ---
 
-## 2. Chat-Template KL Floor Diagnostic
+## 2. Empirical KL Divergence & VRAM Pareto Table
+
+Evaluated against exact BF16 teacher top-256 log-probs (`teacher_eval.bin`, **7,418 scored positions** across 6 domains including a 2,304-token sequence exercising QSA's `budget=2048` sparse indexer):
+
+| Checkpoint / Config | Expert bpw | VRAM | Free VRAM (2× 3090) | Max FP8 KV Ctx | Prose+Long KL (`mass>0.995`) | Prose+Long Top-1 | All-6 KL (incl. masked chat prompts) | All-6 Top-1 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| BF16 Teacher (`Qwen/Qwen4-35B-A3B`) | 16.00 | 70.78 GB | — | — | `0.00000` | 100.00% | `0.00000` | 100.00% |
+| `qwen4-q8.q4x` (Profile A, Q8_0, PyTorch ref) | 8.50 | 38.03 GB | 8.37 GB | ~727K | `0.01637` | 96.66% | `0.13258` | 92.42% |
+| `qwen4-q8.q4x` (**live `q4x-cuda`**, `kv=int8`) | 8.50 | 38.03 GB | 8.37 GB | ~727K | **`0.01680`** | — | `0.13997` | 91.67% |
+| **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, PyTorch ref) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.01941`** | **95.91%** | **`0.14785`** | **91.56%** |
+| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02049`** | **95.88%** | **`0.14987`** | **91.13%** |
+| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=nvfp4`) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+ (`~6.4 GB` KV)** | **`0.02431`** | **95.40%** | `0.19481` | `89.77%` |
+| `trellis_5.0` (uniform 5.0 bpw) | 5.00 | 23.69 GB | 22.71 GB | 1M+ | `0.02017` | 96.03% | `0.15704` | 91.35% |
+| `trellis_backhalf_int4.7` (4/5 gu, 5/6 dn) | 4.80 | 22.87 GB | 23.53 GB | 1M+ | `0.02327` | 95.16% | `0.16623` | 90.63% |
+| `gptq_had_int4` (`INT4_G128` + Had128) | 4.15 | 20.08 GB | 26.32 GB | 1M+ | `0.04324` | 92.96% | `0.22385` | 87.67% |
+| *External ref: Unsloth `UD-Q6_K_XL`* | *~6.6* | *30.45 GB* | *15.95 GB* | *1M+* | *`0.0247`* | *94.52%* | — | — |
+| *External ref: Unsloth `UD-Q4_K_XL`* | *~4.8* | *24.72 GB* | *21.68 GB* | *1M+* | *`0.0375`* | *93.20%* | — | — |
+
+---
+
+## 3. Chat-Template KL Floor Diagnostic
 
 During ablation, we observed that **even a `1e-4` Gaussian perturbation on Layer 0 `down_proj`** produces `KL ≈ 0.31` on `agentic_tools` while staying `KL ≈ 0.014` on `factual_recall` and `long_qsa_2304`. Root-cause tracing revealed:
 - Qwen4 masks post-training loss on `<|im_start|>system` and `<|im_start|>user` prompt tokens (`pos 0..256` of chat-templated sequences), where teacher top-256 probability mass drops to `0.655` (min `0.047`) and Layer 1's `sqrt(|gate|)` PLE gate amplifies small early perturbations.
@@ -36,7 +56,7 @@ Both **Prose+Long (`mass > 0.995`)** and **All-6 (incl. masked chat prompts)** c
 
 ---
 
-## 3. Binary Container Format (`Q4X` v1)
+## 4. Binary Container Format (`Q4X` v1)
 
 Every `.q4x` file uses a 64-byte-aligned zero-copy `mmap` container:
 - Bytes `0..4`: magic `b"Q4X\0"`

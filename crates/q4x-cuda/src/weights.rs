@@ -402,6 +402,83 @@ impl HostEmbedPle {
         }
         Ok(())
     }
+
+    /// Sequentially fault all 128 BF16 PLE N-gram shards (40.96 GB) + `embed_tokens` into the
+    /// Linux page cache so Layer-1 PLE gathers hit DRAM (~0.1 ms) instead of cold NVMe faults (~2 ms).
+    /// Controlled by `Q4X_PLE_PREWARM`: default = background thread when MemAvailable >= 48 GiB;
+    /// `"sync"` = block until warm (for deterministic benchmarks); `"0"` = disable.
+    pub fn maybe_prewarm_ram(host: &Arc<Self>) {
+        let mode = std::env::var("Q4X_PLE_PREWARM").unwrap_or_else(|_| "bg".into());
+        if mode == "0" || mode.eq_ignore_ascii_case("off") || mode.eq_ignore_ascii_case("false") {
+            return;
+        }
+        let avail_gb = std::fs::read_to_string("/proc/meminfo")
+            .ok()
+            .and_then(|s| {
+                s.lines().find(|l| l.starts_with("MemAvailable:")).and_then(|l| {
+                    l.split_whitespace().nth(1)?.parse::<u64>().ok().map(|kb| kb / (1024 * 1024))
+                })
+            })
+            .unwrap_or(0);
+        if avail_gb < 48 && mode != "force" && mode != "sync" {
+            return;
+        }
+        let sync_mode = mode.eq_ignore_ascii_case("sync");
+        let h = Arc::clone(host);
+        let work = move || {
+            let t0 = std::time::Instant::now();
+            let mut sum = 0u64;
+            if let Ok((_, raw)) = h.st.tensor_bytes(&h.embed_name) {
+                for off in (0..raw.len()).step_by(4096) {
+                    sum = sum.wrapping_add(unsafe { std::ptr::read_volatile(raw.as_ptr().add(off)) } as u64);
+                }
+            }
+            let n = h.shard_names.len();
+            let n_threads = 4usize.min(n.max(1));
+            let chunk = n.div_ceil(n_threads);
+            let mut handles = Vec::with_capacity(n_threads);
+            for t in 0..n_threads {
+                let start = t * chunk;
+                let end = (start + chunk).min(n);
+                if start >= end {
+                    continue;
+                }
+                let ht = Arc::clone(&h);
+                handles.push(std::thread::spawn(move || {
+                    let mut local = 0u64;
+                    for s in start..end {
+                        if let Ok((_, raw)) = ht.st.tensor_bytes(&ht.shard_names[s]) {
+                            // Sequential 4 KiB page touch pulls shard into Linux page cache at NVMe speed
+                            for off in (0..raw.len()).step_by(4096) {
+                                local = local.wrapping_add(
+                                    unsafe { std::ptr::read_volatile(raw.as_ptr().add(off)) } as u64,
+                                );
+                            }
+                        }
+                    }
+                    local
+                }));
+            }
+            for j in handles {
+                if let Ok(v) = j.join() {
+                    sum = sum.wrapping_add(v);
+                }
+            }
+            std::hint::black_box(sum);
+            eprintln!(
+                "[q4x] PLE RAM pre-warm complete ({} shards, {:.2}s)",
+                n,
+                t0.elapsed().as_secs_f64()
+            );
+        };
+        if sync_mode {
+            work();
+        } else {
+            let _ = std::thread::Builder::new()
+                .name("q4x-ple-prewarm".into())
+                .spawn(work);
+        }
+    }
 }
 
 /// Persistent zero-spawn PLE prefetch worker: gathers Layer-1 PLE rows in host RAM while GPU0
@@ -1302,6 +1379,7 @@ impl ModelWeights {
         };
 
         let host = Arc::new(HostEmbedPle::open(&source_dir, tc, q4x_holder.as_ref())?);
+        HostEmbedPle::maybe_prewarm_ram(&host);
         let ple_prefetch = PlePrefetcher::spawn(Arc::clone(&host));
 
         let (free0_after, _) = gpu0.mem_info()?;

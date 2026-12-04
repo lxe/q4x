@@ -20,7 +20,10 @@
 
 Total VRAM for `qwen4-best.q4x` + `DFlash2-Q8`: **`~25.0 GB`** across `46.4 GB` usable dual-3090 VRAM, leaving **`~21.4 GB`** free for KV cache, GDN recurrent state, and activations:
 - **Gated DeltaNet Recurrent State (30 layers, FP16):** `32.9 MB` per sequence (constant with context length; FP16 keeps 10 mantissa bits vs BF16's 7, halving state bandwidth with zero PPL loss).
-- **QSA KV + Indexer K Cache (10 layers, 2 KV heads × 256 dim + 1 Indexer K × 128 dim):** `1.15 GB / 100K` tokens in INT8/FP8 (`11.5 GB` at full native **1,048,576** context).
+- **QSA KV + Indexer K Cache (10 layers, 2 KV heads × 256 dim + 1 Indexer K × 128 dim):**
+  - `--kv-mode int8` (default): `1.15 GB / 100K` tokens (`11.5 GB` at full native **1,048,576** context).
+  - `--kv-mode nvfp4`: QAT-native block-16 `E2M1` FP4 (`0.625 B/elem` incl. FP16 block scales → `~6.4 GB` QSA KV + `~3.2 GB` FP16 indexer K at **1,048,576** context).
+- **Host-RAM PLE Pre-Warmer:** `HostEmbedPle::maybe_prewarm_ram` (`Q4X_PLE_PREWARM=bg|sync|0`, default `bg` when `MemAvailable >= 48 GiB`) sequentially faults all 128 BF16 PLE shards into Linux page cache, cutting Layer-1 PLE gather time during `M=8` verify from `2.03 ms` down to **`0.15 ms`**.
 
 ---
 
@@ -39,10 +42,10 @@ flowchart TD
 ```
 
 ### Key Qwen4-Specific Operators (`crates/q4x-cuda/src/kernels/`)
-1. **Hyper-Connections (`hc.cuh`):** 4 parallel residual streams (`hc_count=4`, `hc_lowrank=256`, `8192`-wide state) with learned low-rank down/up projections and branch injection gates before every attention and MoE block, plus a final `hyper_connection_mixer` feeding `lm_head` directly.
+1. **Hyper-Connections (`hc.cuh`):** 4 parallel residual streams (`hc_count=4`, `hc_lowrank=256`, `8192`-wide state) with learned low-rank down/up projections and branch injection gates before every attention and MoE block, plus a final `hyper_connection_mixer` feeding `lm_head` directly. Speculative verify (`M=2..8`) uses a zero-loop-barrier 2-row-in-registers `hc_down_inject_t8` kernel (2× fewer `normed` L2 reads).
 2. **Layer-1 PLE N-gram Injection (`ple.cuh` + `q4x-core::ple`):** Bigram/trigram hash lookup using `layer_multipliers`, `ngram_heads_offsets`, and `ngram_heads_vocab_sizes` across 128 host-RAM shards (`0/256` hash mismatches vs BF16 teacher), passed through a **dilated causal `conv1d` (`dilation=3, kernel=4`)**, `norm_query`, `key_proj [8192,2048]`, and `value_proj [2048,2048]` gated residual injection.
-3. **Gated DeltaNet (`gdn.cuh`):** 30 linear-attention layers (`16` QK heads × `128`, `32` V heads × `128`), causal `conv1d` (`k=4`), `A_log`/`dt_bias` decay, L2 normalization, **FP16** recurrent state update (`100%` coalesced 64B warp layout), gated RMSNorm, and `out_proj`.
-4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`). Supports `INT8`/`FP8`/`FP16` KV and split-KV multi-query verify (`M=1..16`) with device-side `pos_ptr` for static CUDA Graph capture.
+3. **Gated DeltaNet (`gdn.cuh`):** 30 linear-attention layers (`16` QK heads × `128`, `32` V heads × `128`), causal `conv1d` (`k=4`), `A_log`/`dt_bias` decay (FP64 transcendentals hoisted to `tid == 0`, 128× fewer FP64 ops on SM86), L2 normalization, **FP16** recurrent state update (`100%` coalesced 64B warp layout, double-buffered reductions), gated RMSNorm, and shared-memory-staged `dp4a` `Q8_0` projections.
+4. **Qwen Sparse Attention + 4-Head MQA Indexer (`qsa.cuh`):** 10 full-attention layers (`16` Q / `2` KV, `head_dim=256`, 64-dim partial interleaved mRoPE, Q sigmoid output gate) paired with a lightweight 4Q/1K (`dim=128`) sparse indexer that pools keys in 4-token blocks and selects top-512 blocks (`budget=2048`). Supports `INT8`, QAT-native block-16 `E2M1` `NVFP4`, and `FP16` KV, plus double-buffered split-KV multi-query verify (`M=1..16`) with device-side `pos_ptr` for static CUDA Graph capture.
 5. **EXL3 Trellis & Unique-Expert Grouped MoE (`trellis.cuh`, `moe.cuh`):**
    - Branchless 64-bit EXL3 trellis unpacker supporting `k2 = 8..12` (4.0–6.0 bpw) across `mul1` (`0x83DCD12D`), `mcg`, and `t16` codebooks with Hadamard-128 (`suh`/`svh`).
    - 4-way Split-K GEMV (`-28.5%` M=1 MoE latency) and `moe_group_unique_experts` (`<1.5 µs`) deduplicating active experts across `M=8` verify tokens (`64 → 17–22` unique experts, **~3.2× HBM reduction**).
@@ -78,3 +81,42 @@ Full `M=1` and `M=8` decode/verify graphs are captured across both GPU0 and GPU1
   - OpenAI (`/v1/chat/completions`, `/v1/responses`, `/v1/models`), Anthropic (`/v1/messages` with `thinking` + `tool_use`), and embedded llama.cpp WebUI (`/`, `/props`, `/slots`, SSE `timings`) compiled directly into the binary via `rust-embed`.
   - Exact `encoding_qwen4.py` segment tokenizer (`allow_special` anti-injection isolation, `reasoning_effort`: `xhigh|high|low|off|none`, `parse_assistant_response_ids`).
   - Bounded host-RAM LRU multi-session prefix cache snapshotting both GDN FP16 recurrent+conv1d states and QSA KV+Indexer K at prompt and periodic anchor boundaries.
+
+---
+
+## 5. Verified Hardware Benchmarks (2× RTX 3090, SM86, CUDA 13.5)
+
+Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 PCH, `--ctx 4096`, `DFlash2-Q8` with calibrated 40,960-token draft vocab, Dual-GPU CUDA Graphs enabled):
+
+| Model & Topology | VRAM (GPU0 / GPU1) | Free VRAM | Prefill 512 | Prefill 4096 | M=1 Decode | DFlash2-Q8 (40K vocab) |
+|---|---:|---:|---:|---:|---:|---:|
+| `qwen4-best.q4x` — **`expert-split`** (primary, `kv=int8`) | 12.39 / 10.46 GB | **~22 GB** | **669.2 tok/s** | **519.8 tok/s** | **105.1 tok/s** | **123.5–135.9 tok/s** (`23.5 ms/step`, `wait_gpu1=3.1 µs`) |
+| `qwen4-best.q4x` — **`expert-split`** (`kv=nvfp4`) | 12.39 / 10.46 GB | **~22 GB** | 656.2 tok/s | — | — | **117.6 tok/s** (`24/24` bit-exact tokens vs `M=1` `kv=int8`) |
+| `qwen4-best.q4x` — **`pp2`** (`kv=int8`) | 11.45 / 11.40 GB | **~22 GB** | 586.5 tok/s | — | **110.3 tok/s** | **132.2 tok/s** (`avg 3.12`, `23.6 ms/step`) |
+| `qwen4-best.q4x` — `single` (1× 3090 x16) | 22.85 / 0.00 GB | ~1 GB | 523.1 tok/s | OOM | 99.5 tok/s | OOM (`>24 GB` w/ DFlash2) |
+| `qwen4-q8.q4x` — `expert-split` | 17.73 / 18.00 GB | ~10 GB | 540.7 tok/s | — | 103.4 tok/s (`110.7` PP2) | 115.1 tok/s (`avg 2.98`, `25.8 ms/step`) |
+
+### Per-Stage `M=8` Verify Profile (`Q4X_PROFILE=1`, `qwen4-best.q4x`, `expert-split`)
+- **Stage-B optimized `M=8` forward (`20.8–20.9 ms`, down from `25.3 ms`):** `emb = 0.00 ms`, `ple = 0.15 ms` (down from `2.03 ms`), `hc = 4.56 ms`, `gdn = 4.60 ms` (down from `5.39 ms`), `qsa = 2.87 ms`, `moe = 8.08–8.46 ms` (`wait_gpu1 = 3.1 µs`), `head+df2 = 0.22 ms`; `draft = 1.99–2.13 ms` (`0.00 ms` on prompt-lookup hit), `rollback = 0.08–0.11 ms`.
+
+---
+
+## 6. Repository Layout
+
+```text
+q4x/
+├── crates/
+│   ├── q4x-core/     # Qwen4 config, sharded safetensors, Q4X v1 format, exact tiktoken segment tokenizer,
+│   │                 # lossless host-RAM PLE N-gram hasher/prefetcher, Q8/Trellis/INT4 & CPU ref ops
+│   ├── q4x-cuda/     # SM86 CUDA runtime, lock-free dual-GPU handoff, Dual-GPU CUDA Graphs,
+│   │                 # HC/PLE/GDN/QSA+Indexer/Q8/Trellis/MoE/Sampler kernels, DFlash2/Lookup/MTP, q4x-verify
+│   └── q4x-server/   # OpenAI + Anthropic HTTP server, embedded llama.cpp WebUI (rust-embed),
+│                     # multi-session hybrid GDN+KV prefix cache, `q4x serve | eval | bench` CLI
+├── quant/            # Q4X packer (`pack_q8.py`), per-expert Hessian calibration, KL/Top-1 Pareto ablation
+│                     # (`ablate.py`), dual-GPU EXL3 trellis builder (`trellis_pool.py`), draft vocab builder,
+│                     # single-amalgam packager (`pack_amalgam.py`), and `PARETO_REPORT.md`
+├── probes/           # PCIe asymmetric ping-pong microbenchmark (`pcie_pingpong.cu`), tokenizer vector &
+│                     # exact BF16 teacher fixture generators
+├── scripts/          # `.102` exclusive GPU lock (`gpu-lock-102.sh`) and remote sync/build (`sync-build-102.sh`)
+└── docs/             # ARCHITECTURE.md, QUANTIZATION.md, BLUEPRINT.md
+```

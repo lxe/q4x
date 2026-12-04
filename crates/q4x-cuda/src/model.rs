@@ -126,6 +126,7 @@ struct Kernels {
     hc_expand_streams_bf16: Kernel,
     hc_grouped_norm: Kernel,
     hc_down_inject_decode: Kernel,
+    hc_down_inject_t8: Kernel,
     hc_up_mix_decode: Kernel,
     hc_silu_div_bf16: Kernel,
     hc_silu_div_f32: Kernel,
@@ -197,6 +198,7 @@ impl Kernels {
             hc_expand_streams_bf16: g.kernel("hc_expand_streams_bf16")?,
             hc_grouped_norm: g.kernel("hc_grouped_norm")?,
             hc_down_inject_decode: g.kernel("hc_down_inject_decode")?,
+            hc_down_inject_t8: g.kernel("hc_down_inject_t8")?,
             hc_up_mix_decode: g.kernel("hc_up_mix_decode")?,
             hc_silu_div_bf16: g.kernel("hc_silu_div_bf16")?,
             hc_silu_div_f32: g.kernel("hc_silu_div_f32")?,
@@ -2229,23 +2231,43 @@ impl Q4xEngine {
             if t_len <= MAX_EXCHANGE_TOKENS {
                 let inj_ptr = hc.inject.as_ref().map_or(0, |b| b.ptr);
                 let total_rows = 256 + if inj_ptr != 0 { 4 } else { 0 };
-                gpu.launch(
-                    k.hc_down_inject_decode,
-                    (total_rows as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(sc.hc_normed.ptr),
-                        Arg::P(w_down.ptr),
-                        Arg::P(inj_ptr),
-                        Arg::P(sc.hc_lo.ptr),
-                        Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
-                        Arg::I(t_len as i32),
-                        Arg::I(HC_DIM as i32),
-                        Arg::I(256),
-                        Arg::I(4),
-                    ],
-                )?;
+                if (2..=8).contains(&t_len) {
+                    gpu.launch(
+                        k.hc_down_inject_t8,
+                        ((total_rows as u32).div_ceil(2), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(w_down.ptr),
+                            Arg::P(inj_ptr),
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                            Arg::I(t_len as i32),
+                            Arg::I(HC_DIM as i32),
+                            Arg::I(256),
+                            Arg::I(4),
+                        ],
+                    )?;
+                } else {
+                    gpu.launch(
+                        k.hc_down_inject_decode,
+                        (total_rows as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(w_down.ptr),
+                            Arg::P(inj_ptr),
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                            Arg::I(t_len as i32),
+                            Arg::I(HC_DIM as i32),
+                            Arg::I(256),
+                            Arg::I(4),
+                        ],
+                    )?;
+                }
                 return gpu.launch(
                     k.hc_up_mix_decode,
                     ((HIDDEN_DIM as u32).div_ceil(4), 1, 1),

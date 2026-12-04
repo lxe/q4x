@@ -5,7 +5,7 @@
 //!   - `q4x-verify kl --model <q4x> --teacher <teacher_eval.bin> [--max-seqs N]`
 //!   - `q4x-verify bench --model <q4x> [--dflash2 <q4x>] [--draft-vocab <json>] [--rank <json>]
 //!                      [--topology expert-split|pp2|single] [--spec none|dflash2|lookup|mtp]
-//!                      [--kv int8|fp16] [--prompt-len 512] [--gen-len 128]`
+//!                      [--kv int8|nvfp4|fp16] [--prompt-len 512] [--gen-len 128]`
 
 use anyhow::{bail, Context, Result};
 use half::bf16;
@@ -93,6 +93,7 @@ fn run_parity(args: &[String]) -> Result<()> {
         .unwrap_or(Topology::ExpertSplit);
     let kv = match arg_val(args, "--kv").as_deref() {
         Some("fp16") => KvMode::Fp16,
+        Some("nvfp4") | Some("fp4") => KvMode::Nvfp4,
         _ => KvMode::Int8,
     };
 
@@ -218,6 +219,7 @@ fn run_kl(args: &[String]) -> Result<()> {
         .unwrap_or(Topology::ExpertSplit);
     let kv = match arg_val(args, "--kv").as_deref() {
         Some("fp16") => KvMode::Fp16,
+        Some("nvfp4") | Some("fp4") => KvMode::Nvfp4,
         _ => KvMode::Int8,
     };
 
@@ -317,6 +319,7 @@ fn run_bench(args: &[String]) -> Result<()> {
     };
     let kv = match arg_val(args, "--kv").as_deref() {
         Some("fp16") => KvMode::Fp16,
+        Some("nvfp4") | Some("fp4") => KvMode::Nvfp4,
         _ => KvMode::Int8,
     };
     let prompt_len: usize = arg_val(args, "--prompt-len")

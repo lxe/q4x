@@ -167,6 +167,126 @@ extern "C" __global__ void __launch_bounds__(256) hc_down_inject_decode(
     else             hc_down_inject_impl<16>(normed, w_down, w_inject, lo, post, T, HCD, LR, HC);
 }
 
+// Zero-loop-barrier 2-row-in-registers `hc_down_inject` for `T in 2..=8` (speculative verify M=8):
+// 2 rows per CTA (130 blocks saturating all 82 SMs on RTX 3090), 256 threads, full 16B `uint4`
+// weight loads, ZERO `__syncthreads()` inside the 4-iteration K-loop, 2x fewer L2 reads of `normed`.
+extern "C" __global__ void __launch_bounds__(256) hc_down_inject_t8(
+    const float* __restrict__ normed,
+    const uint16_t* __restrict__ w_down,
+    const uint16_t* __restrict__ w_inject,
+    float* __restrict__ lo,
+    float* __restrict__ post,
+    int T,
+    int HCD,
+    int LR,
+    int HC
+) {
+    __shared__ float sh0[8][8];
+    __shared__ float sh1[8][8];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int total_rows = LR + (w_inject ? HC : 0);
+    const int row0 = blockIdx.x * 2;
+    const int row1 = row0 + 1;
+    if (row0 >= total_rows) return;
+    const bool valid1 = (row1 < total_rows);
+
+    const bool is_inj0 = row0 >= LR;
+    const bool is_inj1 = row1 >= LR;
+    const uint16_t* wrow0 = is_inj0
+        ? (w_inject + (size_t)(row0 - LR) * HCD)
+        : (w_down + (size_t)row0 * HCD);
+    const uint16_t* wrow1 = valid1
+        ? (is_inj1 ? (w_inject + (size_t)(row1 - LR) * HCD) : (w_down + (size_t)row1 * HCD))
+        : nullptr;
+
+    float acc0[8], acc1[8];
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        acc0[t] = 0.0f;
+        acc1[t] = 0.0f;
+    }
+
+    for (int k = tid * 8; k < HCD; k += 2048) {
+        const uint4 raw0 = *(const uint4*)(wrow0 + k);
+        const __nv_bfloat162* bw0 = reinterpret_cast<const __nv_bfloat162*>(&raw0);
+        float w0[8];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            float2 f2 = __bfloat1622float2(bw0[j]);
+            w0[2 * j] = f2.x;
+            w0[2 * j + 1] = f2.y;
+        }
+        float w1[8];
+        if (valid1) {
+            const uint4 raw1 = *(const uint4*)(wrow1 + k);
+            const __nv_bfloat162* bw1 = reinterpret_cast<const __nv_bfloat162*>(&raw1);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                float2 f2 = __bfloat1622float2(bw1[j]);
+                w1[2 * j] = f2.x;
+                w1[2 * j + 1] = f2.y;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < T) {
+                const float4* xp = reinterpret_cast<const float4*>(normed + (size_t)t * HCD + k);
+                const float4 x0 = xp[0], x1 = xp[1];
+                acc0[t] = fmaf(w0[0], x0.x, acc0[t]);
+                acc0[t] = fmaf(w0[1], x0.y, acc0[t]);
+                acc0[t] = fmaf(w0[2], x0.z, acc0[t]);
+                acc0[t] = fmaf(w0[3], x0.w, acc0[t]);
+                acc0[t] = fmaf(w0[4], x1.x, acc0[t]);
+                acc0[t] = fmaf(w0[5], x1.y, acc0[t]);
+                acc0[t] = fmaf(w0[6], x1.z, acc0[t]);
+                acc0[t] = fmaf(w0[7], x1.w, acc0[t]);
+                if (valid1) {
+                    acc1[t] = fmaf(w1[0], x0.x, acc1[t]);
+                    acc1[t] = fmaf(w1[1], x0.y, acc1[t]);
+                    acc1[t] = fmaf(w1[2], x0.z, acc1[t]);
+                    acc1[t] = fmaf(w1[3], x0.w, acc1[t]);
+                    acc1[t] = fmaf(w1[4], x1.x, acc1[t]);
+                    acc1[t] = fmaf(w1[5], x1.y, acc1[t]);
+                    acc1[t] = fmaf(w1[6], x1.z, acc1[t]);
+                    acc1[t] = fmaf(w1[7], x1.w, acc1[t]);
+                }
+            }
+        }
+    }
+
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < T) {
+            float s0 = warp_sum(acc0[t]);
+            if (lane == 0) sh0[warp][t] = s0;
+            if (valid1) {
+                float s1 = warp_sum(acc1[t]);
+                if (lane == 0) sh1[warp][t] = s1;
+            }
+        }
+    }
+    __syncthreads();
+
+    if (tid < T) {
+        const float inv_hc = 1.0f / (float)HC;
+        float s0 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s0 += sh0[w][tid];
+        if (is_inj0) post[(size_t)tid * HC + (row0 - LR)] = 2.0f * sigmoidf(s0 * inv_hc);
+        else         lo[(size_t)tid * LR + row0] = siluf(s0 * inv_hc);
+    } else if (valid1 && tid >= 32 && tid < 32 + T) {
+        const int t = tid - 32;
+        const float inv_hc = 1.0f / (float)HC;
+        float s1 = 0.0f;
+#pragma unroll
+        for (int w = 0; w < 8; ++w) s1 += sh1[w][t];
+        if (is_inj1) post[(size_t)t * HC + (row1 - LR)] = 2.0f * sigmoidf(s1 * inv_hc);
+        else         lo[(size_t)t * LR + row1] = siluf(s1 * inv_hc);
+    }
+}
+
 template <int MT>
 __device__ __forceinline__ void hc_up_mix_impl(
     const float* __restrict__ lo,
