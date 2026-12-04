@@ -1,0 +1,17 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/q4x-core",
+    "crates/q4x-cuda",
+    "crates/q4x-server",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+
+[profile.release]
+debug = 1
+codegen-units = 4
+opt-level = 3
