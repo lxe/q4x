@@ -177,6 +177,7 @@ fn run_parity(args: &[String]) -> Result<()> {
     // Compute exact KL across all 16 positions vs golden BF16 logits
     let mut kl_sum = 0.0f64;
     let mut top1_ok = 0usize;
+    let mut per_pos = Vec::with_capacity(tokens.len());
     for pos in 0..tokens.len() {
         let g = &dump.logits[pos * vocab..(pos + 1) * vocab];
         let w = &want_logits[pos * vocab..(pos + 1) * vocab];
@@ -189,10 +190,12 @@ fn run_parity(args: &[String]) -> Result<()> {
         let top_lps: Vec<f32> = tw[..256].iter().map(|&(_, v)| (v as f64 - lse) as f32).collect();
         let (kl, ok) = log_softmax_kl(g, &top_ids, &top_lps);
         kl_sum += kl;
+        per_pos.push(format!("{kl:.4}"));
         if ok {
             top1_ok += 1;
         }
     }
+    println!("Golden per-pos KL: [{}]", per_pos.join(", "));
     println!(
         "Golden 16-pos summary: mean_KL={:.6}, top1_agree={}/{} ({:.1}%)",
         kl_sum / tokens.len() as f64,

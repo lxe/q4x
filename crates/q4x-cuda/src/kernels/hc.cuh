@@ -47,6 +47,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_grouped_norm(
     float* __restrict__ normed_f32,
     uint16_t* __restrict__ normed_bf16, // may be nullptr
     float* __restrict__ lo_zero,        // [T, 256] or nullptr (zeroed by block (0,0))
+    __half* __restrict__ normed_f16,    // [T, 4 * D] f16 or nullptr (weight-only Q8 HC decode)
     int T,
     int D,
     int HC,
@@ -56,7 +57,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_grouped_norm(
     const int t = blockIdx.x;
     const int c = blockIdx.y;
     if (t == 0 && c == 0 && lo_zero) {
-        const int n_lo = T * Q4X_LR;
+        const int n_lo = T * (Q4X_LR + Q4X_HC); // lo [T, 256] + post_raw [T, 4]
         for (int i = threadIdx.x; i < n_lo; i += blockDim.x) lo_zero[i] = 0.0f;
     }
     const size_t base = ((size_t)t * HC + c) * D;
@@ -75,6 +76,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_grouped_norm(
         float y = x[d] * inv * (1.0f + bf16_to_f32(w[d]));
         out_f[d] = y;
         if (out_b) out_b[d] = f32_to_bf16(y);
+        if (normed_f16) normed_f16[base + d] = __float2half_rn(y);
     }
 }
 
@@ -91,6 +93,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_combine_and_norm(
     float* __restrict__ normed_f32,
     uint16_t* __restrict__ normed_bf16, // may be nullptr
     float* __restrict__ lo_zero,        // [T, 256] or nullptr
+    __half* __restrict__ normed_f16,    // [T, 4 * D] f16 or nullptr (weight-only Q8 HC decode)
     int T,
     int D,
     int HC,
@@ -100,7 +103,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_combine_and_norm(
     const int t = blockIdx.x;
     const int c = blockIdx.y;
     if (t == 0 && c == 0 && lo_zero) {
-        const int n_lo = T * Q4X_LR;
+        const int n_lo = T * (Q4X_LR + Q4X_HC); // lo [T, 256] + post_raw [T, 4]
         for (int i = threadIdx.x; i < n_lo; i += blockDim.x) lo_zero[i] = 0.0f;
     }
     const size_t base = ((size_t)t * HC + c) * D;
@@ -131,6 +134,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_combine_and_norm(
             const float y = vals[i] * inv * (1.0f + bf16_to_f32(w[d]));
             out_f[d] = y;
             if (out_b) out_b[d] = f32_to_bf16(y);
+            if (normed_f16) normed_f16[base + d] = __float2half_rn(y);
         }
     } else {
         for (int d = threadIdx.x; d < D; d += blockDim.x) {
@@ -146,6 +150,7 @@ extern "C" __global__ void __launch_bounds__(256) hc_combine_and_norm(
             const float y = st[d] * inv * (1.0f + bf16_to_f32(w[d]));
             out_f[d] = y;
             if (out_b) out_b[d] = f32_to_bf16(y);
+            if (normed_f16) normed_f16[base + d] = __float2half_rn(y);
         }
     }
 }
@@ -842,6 +847,350 @@ extern "C" __global__ void __launch_bounds__(128, 4) hc_up_mix_mma_t8(
     }
 }
 
+// Load-time BF16 -> planar Q8_0 (`qs [rows, K] i8`, `d [rows, K/32] f16`) quantizer for HC `down`/`up`
+// (halves their decode DRAM traffic and frees ~300 MiB of GPU0 VRAM with zero `.q4x` repack).
+// `q = round(w / d_f16)` uses the f16-rounded scale so dequant `q * d` is self-consistent.
+// grid (ceil(nblk / 8)), block 256 (one warp per 32-element block)
+extern "C" __global__ void __launch_bounds__(256) quantize_bf16_to_q8r(
+    const uint16_t* __restrict__ w,
+    int8_t* __restrict__ qs,
+    __half* __restrict__ d,
+    int nblk
+) {
+    const int blk = blockIdx.x * 8 + (threadIdx.x >> 5);
+    if (blk >= nblk) return; // warp-uniform
+    const int lane = threadIdx.x & 31;
+    const float v = bf16_to_f32(w[(size_t)blk * 32 + lane]);
+    const float amax = warp_max(fabsf(v));
+    const __half dh = __float2half_rn(amax / 127.0f);
+    const float df = __half2float(dh);
+    const float inv = df > 0.0f ? (1.0f / df) : 0.0f;
+    int q = __float2int_rn(v * inv);
+    q = max(-127, min(127, q));
+    qs[(size_t)blk * 32 + lane] = (int8_t)q;
+    if (lane == 0) d[blk] = dh;
+}
+
+// Exact INT8 -> FP16 conversion of 2 bytes of `u = q ^ 0x80808080` (biased to 0..255):
+// `f16(0x6400 | b) = 1024 + b` is exact, then `- 1152` yields `q` exactly. `sel` = 0x4140 (bytes 0,1) / 0x4342 (2,3).
+__device__ __forceinline__ uint32_t i8x2_to_h2(uint32_t u, uint32_t sel) {
+    const uint32_t r = __byte_perm(u, 0x64646464u, sel);
+    __half2 h = *reinterpret_cast<const __half2*>(&r);
+    h = __hsub2(h, __half2half2(__ushort_as_half((unsigned short)0x6480))); // 1152.0
+    return *reinterpret_cast<const uint32_t*>(&h);
+}
+
+__device__ __forceinline__ void mma_f16_16816(float (&c)[4], uint32_t a0, uint32_t a1, uint32_t a2, uint32_t a3,
+                                              uint32_t b0, uint32_t b1) {
+    asm volatile(
+        "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+        : "+f"(c[0]), "+f"(c[1]), "+f"(c[2]), "+f"(c[3])
+        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+    );
+}
+
+// Weight-only Q8_0 Tensor Core tile: 16 rows x 256 K of INT8 weights in SMEM `s_w [16][272]` (exactly
+// converted to FP16 in registers) against FP16 activations, FP32 accumulation, per-32 weight scales
+// applied per block. K is permuted identically in A and B (`k = tig*4 + {0,1,2,3}` <-> mma slots
+// `{tig*2, tig*2+1, tig*2+8, tig*2+9}`), so A comes from the same conflict-free u32 SMEM loads as
+// the INT8 MMA and B is one 8-byte load of 4 consecutive FP16 activations.
+// `q8w_load_x` fetches a lane's whole B operand (8 blocks x 2 x uint2 per n-tile) up front so the
+// activation loads overlap the weight `cp.async` instead of serializing behind each MMA.
+//   `xrow[n]`: FP16 activation row base (at this tile's K offset) for token `n * 8 + gid` (nullptr if >= T)
+template <int NT>
+__device__ __forceinline__ void q8w_load_x(const __half* const (&xrow)[NT], uint2 (&x)[NT][8][2]) {
+    const int tig = threadIdx.x & 3;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int kb = 0; kb < 8; ++kb) {
+            if (xrow[n]) {
+                x[n][kb][0] = *reinterpret_cast<const uint2*>(xrow[n] + (kb << 5) + tig * 4);
+                x[n][kb][1] = *reinterpret_cast<const uint2*>(xrow[n] + (kb << 5) + 16 + tig * 4);
+            } else {
+                x[n][kb][0] = make_uint2(0u, 0u);
+                x[n][kb][1] = make_uint2(0u, 0u);
+            }
+        }
+    }
+}
+
+//   `wd0/wd1`: weight scale pointers for rows `gid`, `gid + 8` at the tile's first block
+//   `f[n][0..3]`: C fragments for n-tile `n` (tokens `n * 8 + tig * 2 + {0,1}`)
+template <int NT>
+__device__ __forceinline__ void q8w_tile16_k256_f16(
+    const int8_t (*s_w)[272],
+    const uint2 (&x)[NT][8][2],
+    const __half* __restrict__ wd0,
+    const __half* __restrict__ wd1,
+    float (&f)[NT][4]
+) {
+    const int lane = threadIdx.x & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+#pragma unroll
+    for (int kb = 0; kb < 8; ++kb) {
+        const int scol = kb << 5;
+        const uint32_t w0 = *reinterpret_cast<const uint32_t*>(&s_w[gid][scol + tig * 4]) ^ 0x80808080u;
+        const uint32_t w1 = *reinterpret_cast<const uint32_t*>(&s_w[gid + 8][scol + tig * 4]) ^ 0x80808080u;
+        const uint32_t w2 = *reinterpret_cast<const uint32_t*>(&s_w[gid][scol + 16 + tig * 4]) ^ 0x80808080u;
+        const uint32_t w3 = *reinterpret_cast<const uint32_t*>(&s_w[gid + 8][scol + 16 + tig * 4]) ^ 0x80808080u;
+        const uint32_t a00 = i8x2_to_h2(w0, 0x4140u), a02 = i8x2_to_h2(w0, 0x4342u);
+        const uint32_t a01 = i8x2_to_h2(w1, 0x4140u), a03 = i8x2_to_h2(w1, 0x4342u);
+        const uint32_t a10 = i8x2_to_h2(w2, 0x4140u), a12 = i8x2_to_h2(w2, 0x4342u);
+        const uint32_t a11 = i8x2_to_h2(w3, 0x4140u), a13 = i8x2_to_h2(w3, 0x4342u);
+        const float ws0 = __half2float(wd0[kb]);
+        const float ws1 = __half2float(wd1[kb]);
+#pragma unroll
+        for (int n = 0; n < NT; ++n) {
+            float c[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            mma_f16_16816(c, a00, a01, a02, a03, x[n][kb][0].x, x[n][kb][0].y);
+            mma_f16_16816(c, a10, a11, a12, a13, x[n][kb][1].x, x[n][kb][1].y);
+            f[n][0] = fmaf(ws0, c[0], f[n][0]);
+            f[n][1] = fmaf(ws0, c[1], f[n][1]);
+            f[n][2] = fmaf(ws1, c[2], f[n][2]);
+            f[n][3] = fmaf(ws1, c[3], f[n][3]);
+        }
+    }
+}
+
+// SM86 weight-only Q8_0 Tensor Core `hc_down_inject` for `T in 1..=16` (NT = 1: T <= 8, NT = 2: T <= 16):
+//   - `w_down` Q8_0 `[256, 8192]` (2.1 MB vs 4 MB BF16) x FP16 `normed` emitted inline by the HC norm
+//     kernels (`hc_grouped_norm` / `hc_combine_and_norm` / `moe_combine_hc_and_norm`).
+//   - Split-K: grid.y = 8 CTAs x 4 warps = 32 slices of 256 K; each warp issues its whole 16 x 256 B
+//     INT8 tile with `cp.async.cg` at once and prefetches its FP16 activations into registers.
+//   - `blockIdx.x == LR/16`: the 4 BF16 `w_inject` rows, split-K over the same 8 x 4 slices, atomically
+//     accumulated as RAW dots into `post_raw = lo + T * LR` (pre-zeroed with `lo`); `hc_up_mix_q8w_mma`
+//     applies `2 * sigmoid(x / HC)` -> `post`. (A 4-CTA full-K inject was the critical path: +4.3 us.)
+// grid (LR/16 + 1, 8), block 128. Requires HCD == 8192.
+template <int NT>
+__device__ __forceinline__ void hc_down_inject_q8w_impl(
+    const __half* __restrict__ xh, const int8_t* __restrict__ w_qs, const __half* __restrict__ w_d,
+    const uint16_t* __restrict__ w_inject, float* __restrict__ lo, int T, int HCD, int LR, int HC
+) {
+    const int tile_m = blockIdx.x;
+    const int split_blk = blockIdx.y;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int nb = HCD >> 5;
+    const int k_base = (split_blk * 4 + warp) * 256;
+
+    if (tile_m == (LR >> 4)) {
+        if (!w_inject) return;
+        // lane owns 8 consecutive K of this warp's 256-K slice; 4 rows x T tokens partial dots.
+        __shared__ float sh_inj[4][4][NT * 8];
+        float* post_raw = lo + (size_t)T * LR;
+        const int k = k_base + lane * 8;
+        float wf[4][8];
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+            const uint4 wv = __ldg(reinterpret_cast<const uint4*>(w_inject + (size_t)c * HCD + k));
+            const uint32_t wu[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const float2 f2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wu[e]));
+                wf[c][e * 2] = f2.x;
+                wf[c][e * 2 + 1] = f2.y;
+            }
+        }
+#pragma unroll
+        for (int t = 0; t < NT * 8; ++t) {
+            if (t < T) { // T is block-uniform
+                const uint4 xv = __ldg(reinterpret_cast<const uint4*>(xh + (size_t)t * HCD + k));
+                const uint32_t xu[4] = {xv.x, xv.y, xv.z, xv.w};
+                float xf[8];
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 x2 = __half22float2(*reinterpret_cast<const __half2*>(&xu[e]));
+                    xf[e * 2] = x2.x;
+                    xf[e * 2 + 1] = x2.y;
+                }
+#pragma unroll
+                for (int c = 0; c < 4; ++c) {
+                    float a = 0.0f;
+#pragma unroll
+                    for (int e = 0; e < 8; ++e) a = fmaf(wf[c][e], xf[e], a);
+                    a = warp_sum(a);
+                    if (lane == 0) sh_inj[warp][c][t] = a;
+                }
+            }
+        }
+        __syncthreads();
+        if (tid < T * 4) {
+            const int t = tid >> 2;
+            const int c = tid & 3;
+            atomicAdd(&post_raw[t * HC + c],
+                      sh_inj[0][c][t] + sh_inj[1][c][t] + sh_inj[2][c][t] + sh_inj[3][c][t]);
+        }
+        return;
+    }
+
+    __shared__ __align__(16) int8_t s_w[4][16][272]; // 17 KB
+    __shared__ float sh_red[4][16][NT * 8];          // 2-4 KB
+    const int r_base = tile_m * 16;
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int row = it * 2 + (lane >> 4);
+        const int col = (lane & 15) * 16;
+        cp_async16_cg(&s_w[warp][row][col], w_qs + (size_t)(r_base + row) * HCD + k_base + col);
+    }
+    cp_async_commit();
+    const __half* xrow[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t = n * 8 + gid;
+        xrow[n] = (t < T) ? (xh + (size_t)t * HCD + k_base) : nullptr;
+    }
+    uint2 x[NT][8][2];
+    q8w_load_x<NT>(xrow, x);
+    const int b0 = k_base >> 5;
+    const __half* wd0 = w_d + (size_t)(r_base + gid) * nb + b0;
+    const __half* wd1 = w_d + (size_t)(r_base + gid + 8) * nb + b0;
+    cp_async_wait<0>();
+    __syncwarp();
+
+    float f[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) f[n][0] = f[n][1] = f[n][2] = f[n][3] = 0.0f;
+    q8w_tile16_k256_f16<NT>(s_w[warp], x, wd0, wd1, f);
+
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t0 = n * 8 + tig * 2;
+        sh_red[warp][gid][t0]         = f[n][0];
+        sh_red[warp][gid][t0 + 1]     = f[n][1];
+        sh_red[warp][gid + 8][t0]     = f[n][2];
+        sh_red[warp][gid + 8][t0 + 1] = f[n][3];
+    }
+    __syncthreads();
+
+    const int rl = tid >> 3; // 0..15
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t = n * 8 + (tid & 7);
+        if (t < T) {
+            const float sum = sh_red[0][rl][t] + sh_red[1][rl][t] + sh_red[2][rl][t] + sh_red[3][rl][t];
+            atomicAdd(&lo[(size_t)t * LR + r_base + rl], sum);
+        }
+    }
+}
+
+#define Q4X_HC_DOWN_Q8W_KERNEL(NAME, NT)                                                              \
+    extern "C" __global__ void __launch_bounds__(128, 4) NAME(                                        \
+        const __half* __restrict__ xh, const int8_t* __restrict__ w_qs, const __half* __restrict__ w_d, \
+        const uint16_t* __restrict__ w_inject, float* __restrict__ lo,                                 \
+        int T, int HCD, int LR, int HC) {                                                              \
+        hc_down_inject_q8w_impl<NT>(xh, w_qs, w_d, w_inject, lo, T, HCD, LR, HC);                      \
+    }
+// xh [T, HCD] f16 normed | w_qs [LR, HCD] | w_d [LR, HCD/32] | w_inject [HC, HCD] bf16 or nullptr |
+// lo [T, LR] f32 followed by post_raw [T, HC] f32 (both pre-zeroed by the norm kernel!)
+Q4X_HC_DOWN_Q8W_KERNEL(hc_down_inject_q8w_mma_t8, 1)
+Q4X_HC_DOWN_Q8W_KERNEL(hc_down_inject_q8w_mma_t16, 2)
+
+// SM86 weight-only Q8_0 Tensor Core `hc_up_mix` for `T in 1..=16`:
+//   - 8 warps = 4 streams x 2 row-halves over 32 output dims; `w_up` Q8_0 `[4D, 256]` (each warp's
+//     16 x 256 B INT8 tile issued at once with `cp.async.cg`), `silu(lo / HC)` staged as FP16 in SMEM
+//     while the weights stream in.
+//   - Epilogue: one warp per token writes 32 consecutive `mixed` dims AND (optionally) their Q8_0
+//     block `mixed_xq/xd` for the next Q8 projection (bit-identical to `quantize_f32_to_q8`).
+// grid (D / 32), block 256. Requires LR == 256, HC == 4.
+template <int NT>
+__device__ __forceinline__ void hc_up_mix_q8w_impl(
+    const float* __restrict__ lo, const float* __restrict__ normed, const int8_t* __restrict__ w_qs,
+    const __half* __restrict__ w_d, float* __restrict__ mixed, int8_t* __restrict__ mixed_xq,
+    float* __restrict__ mixed_xd, float* __restrict__ post, int T, int D, int HC
+) {
+    __shared__ __align__(16) int8_t s_w[8][16][272]; // 34 KB (reused as `sh_mix` after the MMAs)
+    __shared__ __align__(16) __half s_x[16][272];    // 8.5 KB (544 B stride -> conflict-free B loads)
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int c = warp >> 1;
+    const int h = warp & 1;
+    const int d0 = blockIdx.x * 32;
+    const int r_base = c * D + d0 + h * 16;
+    const float inv_hc = 1.0f / (float)HC;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int row = it * 2 + (lane >> 4);
+        const int col = (lane & 15) * 16;
+        cp_async16_cg(&s_w[warp][row][col], w_qs + (size_t)(r_base + row) * 256 + col);
+    }
+    cp_async_commit();
+
+    for (int idx = tid; idx < T * 256; idx += 256) {
+        const int t = idx >> 8;
+        const int r = idx & 255;
+        s_x[t][r] = __float2half_rn(siluf(lo[idx] * inv_hc));
+    }
+    // `post = 2 * sigmoid(post_raw / HC)` (raw split-K inject dots live right after `lo`).
+    if (post && blockIdx.x == 0 && tid < T * HC) {
+        post[tid] = 2.0f * sigmoidf(lo[(size_t)T * 256 + tid] * inv_hc);
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const __half* xrow[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t = n * 8 + gid;
+        xrow[n] = (t < T) ? &s_x[t][0] : nullptr;
+    }
+    uint2 x[NT][8][2];
+    q8w_load_x<NT>(xrow, x);
+    float f[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) f[n][0] = f[n][1] = f[n][2] = f[n][3] = 0.0f;
+    q8w_tile16_k256_f16<NT>(s_w[warp], x, w_d + (size_t)(r_base + gid) * 8,
+                            w_d + (size_t)(r_base + gid + 8) * 8, f);
+    __syncthreads(); // all warps done reading s_w -> reuse it as sh_mix
+
+    float (*sh_mix)[16][NT * 8] = reinterpret_cast<float (*)[16][NT * 8]>(&s_w[0][0][0]); // [8][16][NT*8]
+    const int dl0 = d0 + h * 16 + gid;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int t = n * 8 + tig * 2 + j;
+            if (t < T) {
+                const float* nr = normed + ((size_t)t * HC + c) * D;
+                sh_mix[warp][gid][t]     = sigmoidf(f[n][j]) * nr[dl0];
+                sh_mix[warp][gid + 8][t] = sigmoidf(f[n][2 + j]) * nr[dl0 + 8];
+            }
+        }
+    }
+    __syncthreads();
+
+    const int hh = lane >> 4;
+    const int rr = lane & 15;
+    for (int t = warp; t < T; t += 8) { // one warp per token (warp-uniform)
+        const float sm = sh_mix[0 + hh][rr][t] + sh_mix[2 + hh][rr][t]
+                       + sh_mix[4 + hh][rr][t] + sh_mix[6 + hh][rr][t];
+        const float v = sm * inv_hc;
+        mixed[(size_t)t * D + d0 + lane] = v;
+        if (mixed_xq) q8_emit_warp(v, mixed_xq, mixed_xd, ((size_t)t * D + d0) >> 5);
+    }
+}
+
+#define Q4X_HC_UP_Q8W_KERNEL(NAME, NT)                                                                 \
+    extern "C" __global__ void __launch_bounds__(256) NAME(                                            \
+        const float* __restrict__ lo, const float* __restrict__ normed, const int8_t* __restrict__ w_qs, \
+        const __half* __restrict__ w_d, float* __restrict__ mixed, int8_t* __restrict__ mixed_xq,       \
+        float* __restrict__ mixed_xd, float* __restrict__ post, int T, int D, int LR, int HC) {         \
+        hc_up_mix_q8w_impl<NT>(lo, normed, w_qs, w_d, mixed, mixed_xq, mixed_xd, post, T, D, HC);       \
+    }
+// lo [T, 256] raw dots + post_raw [T, 4] | normed [T, 4, D] f32 | w_qs [4D, 256] | w_d [4D, 8] |
+// mixed [T, D] f32 | mixed_xq [T, D] / mixed_xd [T, D/32] (optional Q8_0 of `mixed`) | post [T, 4] or nullptr
+Q4X_HC_UP_Q8W_KERNEL(hc_up_mix_q8w_mma_t8, 1)
+Q4X_HC_UP_Q8W_KERNEL(hc_up_mix_q8w_mma_t16, 2)
+
 extern "C" __global__ void __launch_bounds__(128) hc_up_mix_decode(
     const float* __restrict__ lo,
     const float* __restrict__ normed,
@@ -867,6 +1216,17 @@ extern "C" __global__ void hc_silu_div_bf16(
 ) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i < n) out_bf16[i] = f32_to_bf16(siluf(in_f32[i] * inv_hc));
+}
+
+// Prefill helper (weight-only Q8 HC): apply silu(x / HC) and convert to f16 for the cuBLAS FP16 up-GEMM
+extern "C" __global__ void hc_silu_div_f16(
+    const float* __restrict__ in_f32,
+    __half* __restrict__ out_f16,
+    int n,
+    float inv_hc
+) {
+    const int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) out_f16[i] = __float2half_rn(siluf(in_f32[i] * inv_hc));
 }
 
 // Generic helper: apply silu(x / HC) in place (for Q8_0 HC weights)

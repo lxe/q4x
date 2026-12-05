@@ -28,6 +28,19 @@ __device__ __forceinline__ float warp_max(float v) {
     return v;
 }
 
+// Warp-cooperative Q8_0 activation emission: the 32 lanes of a warp jointly hold ONE Q8_0 block
+// (lane `l` holds element `blk * 32 + l`). Writes `xq[blk * 32 + lane]` and `xd[blk]` (lane 0).
+// Every lane of the warp MUST call this (it shuffles).
+__device__ __forceinline__ void q8_emit_warp(float v, int8_t* __restrict__ xq, float* __restrict__ xd, size_t blk) {
+    const float amax = warp_max(fabsf(v));
+    const float inv_d = amax > 0.0f ? (127.0f / amax) : 0.0f;
+    int q = __float2int_rn(v * inv_d);
+    q = max(-127, min(127, q));
+    const int lane = threadIdx.x & 31;
+    xq[blk * 32 + lane] = (int8_t)q;
+    if (lane == 0) xd[blk] = amax / 127.0f;
+}
+
 __device__ __forceinline__ float block_sum(float v, float* sh) {
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;

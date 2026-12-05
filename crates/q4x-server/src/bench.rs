@@ -52,10 +52,20 @@ pub fn run_bench<E: InferenceEngine>(engine: &mut E, cfg: &BenchConfig) -> Resul
     let runs = cfg.runs.max(1);
     let vocab = engine.vocab_size().max(256);
 
-    // Deterministic synthetic prompt spanning normal non-control token IDs.
-    let prompt: Vec<u32> = (0..cfg.prompt_len)
-        .map(|i| ((i * 7919 + 17) % (vocab.min(65_536) - 32) + 16) as u32)
-        .collect();
+    // Deterministic synthetic prompt spanning normal non-control token IDs, or a real tokenized prompt
+    // from `Q4X_BENCH_TOKENS=<file of whitespace-separated ids>` (stable greedy content across builds,
+    // so decode tok/s compares kernels instead of how predictable the generated text happens to be).
+    let prompt: Vec<u32> = match std::env::var("Q4X_BENCH_TOKENS") {
+        Ok(path) => std::fs::read_to_string(&path)
+            .map_err(|e| anyhow::anyhow!("Q4X_BENCH_TOKENS={path}: {e}"))?
+            .split_whitespace()
+            .map(|t| t.parse::<u32>())
+            .collect::<Result<_, _>>()
+            .map_err(|e| anyhow::anyhow!("Q4X_BENCH_TOKENS={path}: {e}"))?,
+        Err(_) => (0..cfg.prompt_len)
+            .map(|i| ((i * 7919 + 17) % (vocab.min(65_536) - 32) + 16) as u32)
+            .collect(),
+    };
 
     let mut sum_ttft_ms = 0.0;
     let mut sum_decode_ms = 0.0;
@@ -118,7 +128,7 @@ pub fn run_bench<E: InferenceEngine>(engine: &mut E, cfg: &BenchConfig) -> Resul
     let avg_ttft_ms = sum_ttft_ms / runs as f64;
     let avg_decode_ms = sum_decode_ms / runs as f64;
     let prefill_tok_per_sec = if avg_ttft_ms > 0.0 {
-        cfg.prompt_len as f64 / (avg_ttft_ms / 1e3)
+        prompt.len() as f64 / (avg_ttft_ms / 1e3)
     } else {
         0.0
     };
@@ -160,7 +170,7 @@ pub fn run_bench<E: InferenceEngine>(engine: &mut E, cfg: &BenchConfig) -> Resul
     };
 
     Ok(BenchReport {
-        prompt_len: cfg.prompt_len,
+        prompt_len: prompt.len(),
         gen_len: cfg.gen_len,
         spec_mode: cfg.spec_mode,
         runs,

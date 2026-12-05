@@ -109,6 +109,8 @@ pub struct HcWeights {
     pub down: WeightMat,     // [LR, HCD] bf16 or Q8_0
     pub up: WeightMat,       // [HCD, LR] bf16 or Q8_0
     pub inject: Option<Buf>, // [HC, HCD] bf16 (None for final mixer)
+    /// [HC, HCD] f16 copy of `inject` for the cuBLAS FP16 prefill path of weight-only Q8 HC sites.
+    pub inject_f16: Option<Buf>,
 }
 
 pub struct PleProjWeights {
@@ -1098,6 +1100,34 @@ fn upload_expert_pool(
     })
 }
 
+/// HC `down`/`up` are quantized BF16 -> Q8_0 on the GPU at load time unless `Q4X_HC_BF16=1`.
+fn hc_q8_enabled() -> bool {
+    std::env::var("Q4X_HC_BF16").map_or(true, |v| v != "1")
+}
+
+/// Quantize a BF16 `WeightMat` to planar Q8_0 on `gpu` (frees the BF16 copy); other formats pass through.
+fn bf16_mat_to_q8r(gpu: &Gpu, m: WeightMat) -> Result<WeightMat> {
+    match m {
+        WeightMat::Bf16 { w, rows, cols } if cols % 32 == 0 => {
+            let k = gpu.kernel("quantize_bf16_to_q8r")?;
+            let nblk = rows * cols / 32;
+            let qs = gpu.alloc(rows * cols)?;
+            let d = gpu.alloc(nblk * 2)?;
+            gpu.launch(
+                k,
+                ((nblk as u32).div_ceil(8), 1, 1),
+                256,
+                0,
+                &[Arg::P(w.ptr), Arg::P(qs.ptr), Arg::P(d.ptr), Arg::I(nblk as i32)],
+            )?;
+            gpu.sync()?;
+            drop(w);
+            Ok(WeightMat::Q8R { qs, d, rows, cols })
+        }
+        other => Ok(other),
+    }
+}
+
 fn load_hc(
     gpu: &Gpu,
     repack: Kernel,
@@ -1105,15 +1135,35 @@ fn load_hc(
     pfx: &str,
     with_inject: bool,
 ) -> Result<HcWeights> {
+    let mut down = src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_down.weight"))?;
+    let mut up = src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_up.weight"))?;
+    if hc_q8_enabled() {
+        down = bf16_mat_to_q8r(gpu, down)?;
+        up = bf16_mat_to_q8r(gpu, up)?;
+    }
+    let inject = if with_inject {
+        Some(src.upload_bf16(gpu, &format!("{pfx}.block_inject_weight.weight"))?)
+    } else {
+        None
+    };
+    let inject_f16 = match (&inject, &down) {
+        (Some(inj), WeightMat::Q8R { .. }) => {
+            let n = inj.bytes / 2;
+            let f16: Vec<u16> = gpu
+                .download::<u16>(inj.ptr, n)?
+                .into_iter()
+                .map(|b| half::f16::from_f32(half::bf16::from_bits(b).to_f32()).to_bits())
+                .collect();
+            Some(gpu.upload(&f16)?)
+        }
+        _ => None,
+    };
     Ok(HcWeights {
         hc_norm: src.upload_bf16(gpu, &format!("{pfx}.hc_norm.weight"))?,
-        down: src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_down.weight"))?,
-        up: src.upload_mat(gpu, repack, &format!("{pfx}.input_mix_weight_up.weight"))?,
-        inject: if with_inject {
-            Some(src.upload_bf16(gpu, &format!("{pfx}.block_inject_weight.weight"))?)
-        } else {
-            None
-        },
+        down,
+        up,
+        inject,
+        inject_f16,
     })
 }
 

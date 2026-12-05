@@ -1410,6 +1410,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     float* __restrict__ normed_f32,           // [T, 4, D]
     uint16_t* __restrict__ normed_bf16,       // [T, 4, D] or nullptr
     float* __restrict__ lo_zero,              // [T, 256] or nullptr
+    __half* __restrict__ normed_f16,          // [T, 4 * D] f16 or nullptr (weight-only Q8 HC decode)
     int T,
     int D,
     int HC,
@@ -1419,7 +1420,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     const int t = blockIdx.x;
     const int c = blockIdx.y;
     if (t == 0 && c == 0 && lo_zero) {
-        const int n_lo = T * Q4X_LR;
+        const int n_lo = T * (Q4X_LR + Q4X_HC); // lo [T, 256] + post_raw [T, 4]
         for (int i = threadIdx.x; i < n_lo; i += blockDim.x) lo_zero[i] = 0.0f;
     }
     const size_t base = ((size_t)t * HC + c) * D;
@@ -1456,5 +1457,6 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
         const float y = vals[i] * inv * (1.0f + bf16_to_f32(w[d]));
         out_f[d] = y;
         if (out_b) out_b[d] = f32_to_bf16(y);
+        if (normed_f16) normed_f16[base + d] = __float2half_rn(y);
     }
 }

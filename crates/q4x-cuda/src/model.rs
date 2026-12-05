@@ -140,9 +140,14 @@ struct Kernels {
     hc_down_inject_mma_t8: Kernel,
     hc_up_mix_t1: Kernel,
     hc_up_mix_mma_t8: Kernel,
+    hc_down_inject_q8w_mma_t8: Kernel,
+    hc_down_inject_q8w_mma_t16: Kernel,
+    hc_up_mix_q8w_mma_t8: Kernel,
+    hc_up_mix_q8w_mma_t16: Kernel,
     hc_up_mix_decode: Kernel,
     hc_silu_div_bf16: Kernel,
     hc_silu_div_f32: Kernel,
+    hc_silu_div_f16: Kernel,
     hc_post_act_inplace: Kernel,
     hc_apply_up_mix: Kernel,
     hc_combine: Kernel,
@@ -257,9 +262,14 @@ impl Kernels {
             hc_down_inject_mma_t8: g.kernel("hc_down_inject_mma_t8")?,
             hc_up_mix_t1: g.kernel("hc_up_mix_t1")?,
             hc_up_mix_mma_t8: g.kernel("hc_up_mix_mma_t8")?,
+            hc_down_inject_q8w_mma_t8: g.kernel("hc_down_inject_q8w_mma_t8")?,
+            hc_down_inject_q8w_mma_t16: g.kernel("hc_down_inject_q8w_mma_t16")?,
+            hc_up_mix_q8w_mma_t8: g.kernel("hc_up_mix_q8w_mma_t8")?,
+            hc_up_mix_q8w_mma_t16: g.kernel("hc_up_mix_q8w_mma_t16")?,
             hc_up_mix_decode: g.kernel("hc_up_mix_decode")?,
             hc_silu_div_bf16: g.kernel("hc_silu_div_bf16")?,
             hc_silu_div_f32: g.kernel("hc_silu_div_f32")?,
+            hc_silu_div_f16: g.kernel("hc_silu_div_f16")?,
             hc_post_act_inplace: g.kernel("hc_post_act_inplace")?,
             hc_apply_up_mix: g.kernel("hc_apply_up_mix")?,
             hc_combine: g.kernel("hc_combine")?,
@@ -367,6 +377,36 @@ struct ArenaSlice {
 }
 
 #[inline]
+/// Whether an HC site holds weight-only Q8_0 `down`/`up` (FP16 activations at every `T`).
+fn hc_is_q8(hc: &HcWeights) -> bool {
+    matches!((&hc.down, &hc.up), (WeightMat::Q8R { .. }, WeightMat::Q8R { .. }))
+}
+
+/// Whether an HC site runs the weight-only Q8_0 Tensor Core decode kernels (`T in 1..=16`).
+fn hc_q8_mma(hc: &HcWeights, t_len: usize) -> bool {
+    (1..=MAX_EXCHANGE_TOKENS).contains(&t_len) && hc_is_q8(hc)
+}
+
+/// Extra outputs requested from the HC grouped-norm producers (`hc_grouped_norm`,
+/// `hc_combine_and_norm`, `moe_combine_hc_and_norm`): `[normed_bf16, lo_zero, normed_f16]` (0 = none).
+/// Q8 HC sites get FP16 `normed` (in the `hc_normed_bf16` buffer) for both decode MMA and prefill cuBLAS.
+fn hc_norm_targets(sc: &Scratch, hc: &HcWeights, t_len: usize) -> [u64; 3] {
+    if hc_is_q8(hc) {
+        let lo = if hc_q8_mma(hc, t_len) { sc.hc_lo.ptr } else { 0 };
+        return [0, lo, sc.hc_normed_bf16.ptr];
+    }
+    if matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. })) {
+        let mma = (2..=8).contains(&t_len);
+        let bf16 = t_len > MAX_EXCHANGE_TOKENS || mma;
+        return [
+            if bf16 { sc.hc_normed_bf16.ptr } else { 0 },
+            if mma { sc.hc_lo.ptr } else { 0 },
+            0,
+        ];
+    }
+    [0; 3]
+}
+
 const fn align256(n: usize) -> usize {
     (n + 255) & !255
 }
@@ -385,9 +425,9 @@ struct Scratch {
     ple_emb_bf16: Buf,     // [C, 2048] bf16 (kept dedicated for CUDA Graph pre-upload)
     streams: Buf,          // [C, 8192] f32
     hc_normed: Buf,        // [C, 8192] f32
-    hc_normed_bf16: Buf,   // [C, 8192] bf16 (prefill cuBLAS)
-    hc_lo: Buf,            // [C, 256] f32
-    hc_lo_bf16: Buf,       // [C, 256] bf16 (prefill cuBLAS)
+    hc_normed_bf16: Buf,   // [C, 8192] bf16 (BF16 HC prefill cuBLAS) or f16 (weight-only Q8 HC, all T)
+    hc_lo: Buf,            // [C, 256] f32 (+ [T, 4] raw inject dots right after `T * 256`)
+    hc_lo_bf16: Buf,       // [C, 256] bf16 (BF16 HC) or f16 (Q8 HC) silu(lo / 4) for the prefill up-GEMM
     hc_post: Buf,          // [C, 4] f32
     mixed: Buf,            // [C, 2048] f32
     sub_out: Buf,          // [C, 2048] f32
@@ -605,7 +645,7 @@ impl Scratch {
             streams: g.alloc(c * HC_DIM * 4)?,
             hc_normed: g.alloc(c * HC_DIM * 4)?,
             hc_normed_bf16: g.alloc(c * HC_DIM * 2)?,
-            hc_lo: g.alloc(c * 256 * 4)?,
+            hc_lo: g.alloc(c * (256 + 4) * 4)?, // lo [C, 256] + post_raw [T, 4] tail (Q8 split-K inject)
             hc_lo_bf16: g.alloc(c * 256 * 2)?,
             hc_post: g.alloc(c * 4 * 4)?,
             mixed: g.alloc(c * HIDDEN_DIM * 4)?,
@@ -1060,9 +1100,15 @@ impl Q4xEngine {
         self.reset()?;
         let vocab = self.vocab_size();
         // Process in mini-batches of MAX_EXCHANGE_TOKENS (=16) so all 16 rows fit in `s0.logits`!
+        // `Q4X_EVAL_CHUNK=8` exercises the exact `T = 8` speculative-verify kernels instead.
+        let chunk_len = std::env::var("Q4X_EVAL_CHUNK")
+            .ok()
+            .and_then(|v| v.parse::<usize>().ok())
+            .unwrap_or(MAX_EXCHANGE_TOKENS)
+            .clamp(1, MAX_EXCHANGE_TOKENS);
         let mut pos = 0;
         while pos < tokens.len() {
-            let end = (pos + MAX_EXCHANGE_TOKENS).min(tokens.len());
+            let end = (pos + chunk_len).min(tokens.len());
             let chunk = &tokens[pos..end];
             self.forward_chunk(chunk, false, false, None)?;
             // Compute logits for ALL `chunk.len()` rows!
@@ -2619,9 +2665,7 @@ impl Q4xEngine {
         t_len: usize,
         eps: f32,
     ) -> Result<()> {
-        let both_bf16 = matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
-        let use_mma_t8 = both_bf16 && (2..=8).contains(&t_len);
-        let need_bf16 = both_bf16 && (t_len > MAX_EXCHANGE_TOKENS || use_mma_t8);
+        let hn = hc_norm_targets(sc, hc, t_len);
         gpu.launch(
             k.hc_grouped_norm,
             (t_len as u32, 4, 1),
@@ -2631,8 +2675,9 @@ impl Q4xEngine {
                 Arg::P(sc.streams.ptr),
                 Arg::P(hc.hc_norm.ptr),
                 Arg::P(sc.hc_normed.ptr),
-                Arg::P(if need_bf16 { sc.hc_normed_bf16.ptr } else { 0 }),
-                Arg::P(if use_mma_t8 { sc.hc_lo.ptr } else { 0 }),
+                Arg::P(hn[0]),
+                Arg::P(hn[1]),
+                Arg::P(hn[2]),
                 Arg::I(t_len as i32),
                 Arg::I(HIDDEN_DIM as i32),
                 Arg::I(4),
@@ -2650,9 +2695,7 @@ impl Q4xEngine {
         t_len: usize,
         eps: f32,
     ) -> Result<()> {
-        let both_bf16 = matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
-        let use_mma_t8 = both_bf16 && (2..=8).contains(&t_len);
-        let need_bf16 = both_bf16 && (t_len > MAX_EXCHANGE_TOKENS || use_mma_t8);
+        let hn = hc_norm_targets(sc, hc, t_len);
         gpu.launch(
             k.hc_combine_and_norm,
             (t_len as u32, 4, 1),
@@ -2664,8 +2707,9 @@ impl Q4xEngine {
                 Arg::P(sc.hc_post.ptr),
                 Arg::P(hc.hc_norm.ptr),
                 Arg::P(sc.hc_normed.ptr),
-                Arg::P(if need_bf16 { sc.hc_normed_bf16.ptr } else { 0 }),
-                Arg::P(if use_mma_t8 { sc.hc_lo.ptr } else { 0 }),
+                Arg::P(hn[0]),
+                Arg::P(hn[1]),
+                Arg::P(hn[2]),
                 Arg::I(t_len as i32),
                 Arg::I(HIDDEN_DIM as i32),
                 Arg::I(4),
@@ -2682,6 +2726,119 @@ impl Q4xEngine {
         hc: &HcWeights,
         t_len: usize,
     ) -> Result<()> {
+        if hc_q8_mma(hc, t_len) {
+            if let (
+                WeightMat::Q8R { qs: dq, d: dd, .. },
+                WeightMat::Q8R { qs: uq, d: ud, .. },
+            ) = (&hc.down, &hc.up)
+            {
+                debug_assert_eq!(HC_DIM, 8192);
+                let t8 = t_len <= 8;
+                let inj_ptr = hc.inject.as_ref().map_or(0, |b| b.ptr);
+                let n_tiles = 16u32 + if inj_ptr != 0 { 1 } else { 0 };
+                gpu.launch(
+                    if t8 { k.hc_down_inject_q8w_mma_t8 } else { k.hc_down_inject_q8w_mma_t16 },
+                    (n_tiles, 8, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(sc.hc_normed_bf16.ptr), // f16 normed (Q8 HC)
+                        Arg::P(dq.ptr),
+                        Arg::P(dd.ptr),
+                        Arg::P(inj_ptr),
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HC_DIM as i32),
+                        Arg::I(256),
+                        Arg::I(4),
+                    ],
+                )?;
+                return gpu.launch(
+                    if t8 { k.hc_up_mix_q8w_mma_t8 } else { k.hc_up_mix_q8w_mma_t16 },
+                    ((HIDDEN_DIM / 32) as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(uq.ptr),
+                        Arg::P(ud.ptr),
+                        Arg::P(sc.mixed.ptr),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(256),
+                        Arg::I(4),
+                    ],
+                );
+            }
+        }
+        if t_len > MAX_EXCHANGE_TOKENS {
+            if let (
+                WeightMat::Q8R { qs: dq, d: dd, .. },
+                WeightMat::Q8R { qs: uq, d: ud, .. },
+            ) = (&hc.down, &hc.up)
+            {
+                // Weight-only Q8 prefill: FP16 `normed` (emitted by the norm kernel) x dequantized FP16 weights.
+                let dequant = |qs: &Buf, d: &Buf, rows: usize, cols: usize| -> Result<()> {
+                    gpu.launch(
+                        k.dequant_q8r_f16,
+                        (((rows * cols / 16) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(qs.ptr),
+                            Arg::P(d.ptr),
+                            Arg::P(sc.w_dequant_f16.ptr),
+                            Arg::I(rows as i32),
+                            Arg::I(cols as i32),
+                        ],
+                    )
+                };
+                dequant(dq, dd, 256, HC_DIM)?;
+                gpu.gemm_f16(sc.hc_normed_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_lo.ptr, t_len, HC_DIM, 256, 256)?;
+                gpu.launch(
+                    k.hc_silu_div_f16,
+                    (((t_len * 256) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_lo.ptr),
+                        Arg::P(sc.hc_lo_bf16.ptr),
+                        Arg::I((t_len * 256) as i32),
+                        Arg::F(0.25),
+                    ],
+                )?;
+                if let Some(inj) = &hc.inject_f16 {
+                    gpu.gemm_f16(sc.hc_normed_bf16.ptr, inj.ptr, sc.hc_post.ptr, t_len, HC_DIM, 4, 4)?;
+                    gpu.launch(
+                        k.hc_post_act_inplace,
+                        (((t_len * 4) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[Arg::P(sc.hc_post.ptr), Arg::I((t_len * 4) as i32), Arg::F(0.25)],
+                    )?;
+                }
+                dequant(uq, ud, HC_DIM, 256)?;
+                gpu.gemm_f16(sc.hc_lo_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_up_out.ptr, t_len, 256, HC_DIM, HC_DIM)?;
+                return gpu.launch(
+                    k.hc_apply_up_mix,
+                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(sc.hc_up_out.ptr),
+                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(sc.mixed.ptr),
+                        Arg::I(t_len as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
+                    ],
+                );
+            }
+        }
         if let (WeightMat::Bf16 { w: w_down, .. }, WeightMat::Bf16 { w: w_up, .. }) =
             (&hc.down, &hc.up)
         {
@@ -4594,9 +4751,7 @@ impl Q4xEngine {
             let y1_q8_d = if use_q8_xch { xch_y1_d } else { 0 };
             if let Some(nl) = next_hc_layer.filter(|_| off == 0 && sub == t_len) {
                 let nhc = &self.weights.layers[nl].attn_hc;
-                let both_bf16 = matches!((&nhc.down, &nhc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
-                let use_mma_t8 = both_bf16 && (2..=8).contains(&sub);
-                let need_bf16 = both_bf16 && (sub > MAX_EXCHANGE_TOKENS || use_mma_t8);
+                let hn = hc_norm_targets(&self.s0, nhc, sub);
                 self.gpu0.launch(
                     self.k0.moe_combine_hc_and_norm,
                     (sub as u32, 4, 1),
@@ -4612,8 +4767,9 @@ impl Q4xEngine {
                         Arg::P(sh_sc_ptr),
                         Arg::P(nhc.hc_norm.ptr),
                         Arg::P(self.s0.hc_normed.ptr),
-                        Arg::P(if need_bf16 { self.s0.hc_normed_bf16.ptr } else { 0 }),
-                        Arg::P(if use_mma_t8 { self.s0.hc_lo.ptr } else { 0 }),
+                        Arg::P(hn[0]),
+                        Arg::P(hn[1]),
+                        Arg::P(hn[2]),
                         Arg::I(sub as i32),
                         Arg::I(HIDDEN_DIM as i32),
                         Arg::I(4),
@@ -4775,9 +4931,7 @@ impl Q4xEngine {
         let sh_preq8 = pool.has_q8 && t_len <= MAX_EXCHANGE_TOKENS;
         Self::run_shared_expert(gpu, k, sc, layer, t_len, sh_preq8, fused_aux)?;
         if let Some(nhc) = next_hc {
-            let both_bf16 = matches!((&nhc.down, &nhc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
-            let use_mma_t8 = both_bf16 && (2..=8).contains(&t_len);
-            let need_bf16 = both_bf16 && (t_len > MAX_EXCHANGE_TOKENS || use_mma_t8);
+            let hn = hc_norm_targets(sc, nhc, t_len);
             gpu.launch(
                 k.moe_combine_hc_and_norm,
                 (t_len as u32, 4, 1),
@@ -4793,8 +4947,9 @@ impl Q4xEngine {
                     Arg::P(sc.sh_scalar.ptr),
                     Arg::P(nhc.hc_norm.ptr),
                     Arg::P(sc.hc_normed.ptr),
-                    Arg::P(if need_bf16 { sc.hc_normed_bf16.ptr } else { 0 }),
-                    Arg::P(if use_mma_t8 { sc.hc_lo.ptr } else { 0 }),
+                    Arg::P(hn[0]),
+                    Arg::P(hn[1]),
+                    Arg::P(hn[2]),
                     Arg::I(t_len as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(4),
@@ -5881,6 +6036,7 @@ impl Q4xEngine {
                     Arg::P(self.s0.hc_normed.ptr),
                     Arg::P(0),
                     Arg::P(0),
+                    Arg::P(0),
                     Arg::I(sub as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(4),
@@ -5925,9 +6081,7 @@ impl Q4xEngine {
 
             // Run MTP attn_hc on `s0.ple_key` -> `s0.mixed` (without touching `s0.streams`!)
             let hc = &mtp.layer.attn_hc;
-            let both_bf16 = matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. }));
-            let use_mma_t8 = both_bf16 && (2..=8).contains(&sub);
-            let need_bf16 = both_bf16 && (sub > MAX_EXCHANGE_TOKENS || use_mma_t8);
+            let hn = hc_norm_targets(&self.s0, hc, sub);
             self.gpu0.launch(
                 self.k0.hc_grouped_norm,
                 (sub as u32, 4, 1),
@@ -5937,8 +6091,9 @@ impl Q4xEngine {
                     Arg::P(self.s0.ple_key.ptr),
                     Arg::P(hc.hc_norm.ptr),
                     Arg::P(self.s0.hc_normed.ptr),
-                    Arg::P(if need_bf16 { self.s0.hc_normed_bf16.ptr } else { 0 }),
-                    Arg::P(if use_mma_t8 { self.s0.hc_lo.ptr } else { 0 }),
+                    Arg::P(hn[0]),
+                    Arg::P(hn[1]),
+                    Arg::P(hn[2]),
                     Arg::I(sub as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(4),
@@ -6101,6 +6256,7 @@ impl Q4xEngine {
                     Arg::P(self.s0.ple_key.ptr),
                     Arg::P(mtp.pre_fc_norm_hid.ptr),
                     Arg::P(self.s0.hc_normed.ptr),
+                    Arg::P(0),
                     Arg::P(0),
                     Arg::P(0),
                     Arg::I(1),
