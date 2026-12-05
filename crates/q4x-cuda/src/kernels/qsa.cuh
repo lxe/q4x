@@ -996,11 +996,18 @@ extern "C" __global__ void __launch_bounds__(256) qsa_attn_reduce_gate(
     float* __restrict__ attn_out,     // [T, 4096] (may be nullptr if attn_q8 != nullptr)
     int8_t* __restrict__ attn_q8,     // [T, 4096] or nullptr
     float* __restrict__ attn_d8,      // [T, 128] or nullptr
+    float* __restrict__ zero_out,     // [T, 2048] f32 pre-zeroed for Split-K o_proj, or nullptr
     int n_splits
 ) {
     const int t = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x; // 0..255
+    if (zero_out && h == 0) {
+        float4* z4 = reinterpret_cast<float4*>(zero_out + (size_t)t * 2048);
+        const float4 z0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        z4[d]       = z0;
+        z4[d + 256] = z0;
+    }
 
     const size_t base_meta = ((size_t)t * QSA_NH + h) * n_splits;
     float m_max = -INFINITY;

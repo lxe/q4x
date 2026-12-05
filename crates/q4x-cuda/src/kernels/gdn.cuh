@@ -91,12 +91,24 @@ extern "C" __global__ void __launch_bounds__(128) gdn_conv1d_silu_l2norm(
     float* __restrict__ conv_hist,          // [3, 8192] f32 (in/out)
     float* __restrict__ qkv_out,            // [T, 8192] f32
     float* __restrict__ conv_hsnap,         // [T, 3, 8192] f32 or nullptr
+    float* __restrict__ a_proj,             // [ab_splits, T, 32] reduced in-place if ab_splits > 1
+    float* __restrict__ b_proj,             // [ab_splits, T, 32] reduced in-place if ab_splits > 1
     int T,
+    int ab_splits,
     float eps
 ) {
     __shared__ float sh[2][4];
     const int h = blockIdx.x;    // 0..15 = Q, 16..31 = K, 32..63 = V
     const int d = threadIdx.x;   // 0..127
+    if (ab_splits > 1 && (h == 32 || h == 33)) {
+        float* buf = (h == 32) ? a_proj : b_proj;
+        const int n = T * GDN_NV;
+        for (int idx = d; idx < n; idx += 128) {
+            float s = buf[idx];
+            for (int sp = 1; sp < ab_splits; ++sp) s += buf[(size_t)sp * n + idx];
+            buf[idx] = s;
+        }
+    }
     const int ch = h * GDN_HD + d;
 
     const float w0 = bf16_to_f32(conv_w[(size_t)ch * 4 + 0]);
@@ -971,12 +983,21 @@ extern "C" __global__ void __launch_bounds__(128) gdn_gated_rmsnorm_sigmoid(
     float* __restrict__ y_out,           // [T, 4096] f32 (may be nullptr if y_q8 != nullptr)
     int8_t* __restrict__ y_q8,           // [T, 4096] i8 or nullptr
     float* __restrict__ y_d8,            // [T, 128] f32 or nullptr
+    float* __restrict__ zero_out,        // [T, 2048] f32 pre-zeroed for Split-K out_proj, or nullptr
     float eps
 ) {
     __shared__ float sh[4];
     const int t = blockIdx.x;
     const int hv = blockIdx.y;
     const int d = threadIdx.x; // 0..127
+    if (zero_out && hv == 0) {
+        float4* z4 = reinterpret_cast<float4*>(zero_out + (size_t)t * 2048);
+        const float4 z0 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        z4[d]       = z0;
+        z4[d + 128] = z0;
+        z4[d + 256] = z0;
+        z4[d + 384] = z0;
+    }
     const size_t off = (size_t)t * (GDN_NV * GDN_HD) + hv * GDN_HD + d;
     const float ov = o_in[off];
     float ss = warp_sum(ov * ov);

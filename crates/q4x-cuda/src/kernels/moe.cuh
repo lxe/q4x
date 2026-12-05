@@ -51,7 +51,7 @@ struct ExpertSlot {
 // zero-copy WC mapped exchange publish of `x_bf16[T, 2048]`!
 // grid (T), block 256 (warp 0 = top-8 router, warps 1..7 = coalesced x_f32 -> xch_x_bf16 copy!)
 extern "C" __global__ void __launch_bounds__(256) router_topk8_publish(
-    const float* __restrict__ router_logits, // [T, 256]
+    const float* __restrict__ router_logits, // [k_splits, T, 256]
     const float* __restrict__ x_f32,         // [T, 2048] (optional if xch_x_bf16 == nullptr)
     int* __restrict__ sel_dev,               // [T, 8]
     float* __restrict__ wts_dev,             // [T, 8]
@@ -59,8 +59,10 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish(
     int* __restrict__ xch_sel,               // mapped host [T, 8] or nullptr
     float* __restrict__ xch_wts,             // mapped host [T, 8] or nullptr
     uint16_t* __restrict__ xch_x_bf16,       // mapped host [T, 2048] or nullptr
+    float* __restrict__ sh_scalar,           // [k_splits, T] reduced in-place into [0..T) if k_splits > 1
     int T,
-    int D
+    int D,
+    int k_splits
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x; // 0..255
@@ -68,12 +70,37 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish(
     if (tid < 32) {
         // Warp 0: exact Top-8 directly on raw logits (exp is monotonic; 1/sum_all cancels in top-8 renorm!)
         const int lane = tid;
-        const float* row = router_logits + (size_t)t * MOE_E;
+        if (k_splits == 4 && sh_scalar && lane == 0) {
+            sh_scalar[t] = (__ldg(&sh_scalar[t]) + __ldg(&sh_scalar[(size_t)T + t]))
+                         + (__ldg(&sh_scalar[(size_t)(2 * T) + t]) + __ldg(&sh_scalar[(size_t)(3 * T) + t]));
+        } else if (k_splits > 1 && sh_scalar && lane == 0) {
+            float ss = sh_scalar[t];
+            for (int sp = 1; sp < k_splits; ++sp) ss += sh_scalar[(size_t)sp * T + t];
+            sh_scalar[t] = ss;
+        }
         float vals[8];
+        if (k_splits == 4) {
+            const float* r0 = router_logits + (size_t)t * MOE_E;
+            const float* r1 = router_logits + (size_t)(T + t) * MOE_E;
+            const float* r2 = router_logits + (size_t)(2 * T + t) * MOE_E;
+            const float* r3 = router_logits + (size_t)(3 * T + t) * MOE_E;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float v = row[lane + i * 32];
-            vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                const float v = (__ldg(&r0[col]) + __ldg(&r1[col])) + (__ldg(&r2[col]) + __ldg(&r3[col]));
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
+        } else {
+            const float* row = router_logits + (size_t)t * MOE_E;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                float v = __ldg(&row[col]);
+                for (int sp = 1; sp < k_splits; ++sp) {
+                    v += __ldg(&router_logits[(size_t)(sp * T + t) * MOE_E + col]);
+                }
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
         }
         float sel_logit = -3.402823466e+38f;
         float top0_logit = -3.402823466e+38f;
