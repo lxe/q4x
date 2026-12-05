@@ -551,7 +551,7 @@ __device__ __forceinline__ void trellis_splitk_mma_grouped_impl(
         if (lane < N_VEC16) {
             const uint32_t* src = packed + ((size_t)kb * n_tiles + nb) * NWORDS + lane * 4;
             uint32_t smem_addr = __cvta_generic_to_shared(&s_tile[warp][stage][lane * 4]);
-            asm volatile("cp.async.ca.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(src));
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(src));
         }
         asm volatile("cp.async.commit_group;\n");
     };
@@ -633,6 +633,147 @@ __device__ __forceinline__ void trellis_splitk_mma_grouped_impl(
             out_inner[(size_t)slots_u[m0 + ml] * N + nb * 16 + nl] = tot;
         }
         if (m0 + 16 < cnt) __syncthreads();
+    }
+}
+
+// High-bandwidth SM86 FP16 Tensor Core 2-N-Tile (`N=32`) 3-Stage `cp.async.cg` 4-way Split-K
+// EXL3 Trellis Grouped GEMM specialized for speculative verify (`cnt <= 8`, `N % 32 == 0`, `K2 in {10, 12}`):
+//   - Tiles `(kb, nb0)` and `(kb, nb0+1)` are contiguous in memory (`320B` @ 5-bit / `384B` @ 6-bit):
+//     ONE coalesced `cp.async.cg` burst uses 20-24 lanes/warp (vs 10-12) and 3-stage pipeline keeps
+//     640-768 B in flight per warp (4x+ higher latency hiding)!
+//   - Loads FP16 activation `a0, a2` ONCE and reuses across BOTH N-tiles (4 MMAs/load, 2x less L1/L2)!
+//   - Zero-waste `cnt <= 8` MMA accumulation (only 8 live accumulators for all 32 output cols!)
+//   - Total SMEM: `s_tile[4][3][96]` (4.5 KB) + `sh_red[4][8][32]` (4 KB) = 8.5 KB -> 6 CTAs/SM!
+template <int K2, int CB>
+__device__ __forceinline__ void trellis_splitk_mma_n32_t8_impl(
+    const uint32_t* __restrict__ packed,
+    const __half* __restrict__ in_had_f16, // [total_slots, K] f16
+    float* __restrict__ out_inner,         // [total_slots, N] f32
+    const int* __restrict__ slots_u,       // [cnt] flat slot indices (cnt in 1..=8)
+    int cnt,
+    uint32_t (*s_tile)[3][96],             // [4][3][96] = 4.5 KB
+    float (*sh_red)[8][32],                // [4][8][32] = 4 KB
+    int N,
+    int K
+) {
+    constexpr int NWORDS = 4 * K2;          // 40 (k2=10) or 48 (k2=12)
+    constexpr int N_VEC16_2 = (2 * NWORDS) / 4; // 20 (k2=10) or 24 (k2=12) <= 32!
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;  // 0..3 (4-way Split-K!)
+    const int lane = tid & 31;  // 0..31
+    const int gid = lane >> 2;  // 0..7
+    const int tig = lane & 3;   // 0..3
+    const int nb0 = blockIdx.x * 2;
+    const int n_tiles = N >> 4;
+    const int k_tiles = K >> 4;
+    if (nb0 + 1 >= n_tiles || k_tiles <= 0 || cnt <= 0) return;
+
+    const int sl_lo = (gid < cnt) ? __ldg(slots_u + gid) : -1;
+    const __half* x_lo = (sl_lo >= 0) ? (in_had_f16 + (size_t)sl_lo * K) : nullptr;
+
+    auto issue_pair = [&](int kb, int stage) {
+        if (lane < N_VEC16_2) {
+            const uint32_t* src = packed + ((size_t)kb * n_tiles + nb0) * NWORDS + lane * 4;
+            uint32_t smem_addr = __cvta_generic_to_shared(&s_tile[warp][stage][lane * 4]);
+            asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n" : : "r"(smem_addr), "l"(src));
+        }
+        asm volatile("cp.async.commit_group;\n");
+    };
+
+    float d0 = 0.0f, d1 = 0.0f; // nb0, n = 0..7
+    float e0 = 0.0f, e1 = 0.0f; // nb0, n = 8..15
+    float f0 = 0.0f, f1 = 0.0f; // nb1, n = 0..7
+    float g0 = 0.0f, g1 = 0.0f; // nb1, n = 8..15
+
+    int kb_issue = warp;
+    if (kb_issue < k_tiles) { issue_pair(kb_issue, 0); kb_issue += 4; }
+    if (kb_issue < k_tiles) { issue_pair(kb_issue, 1); kb_issue += 4; }
+
+    int step = 0;
+    for (int kb = warp; kb < k_tiles; kb += 4, ++step) {
+        const int cur = step % 3;
+        if (kb_issue < k_tiles) {
+            issue_pair(kb_issue, (step + 2) % 3);
+            kb_issue += 4;
+            asm volatile("cp.async.wait_group 2;\n");
+        } else if (kb + 4 < k_tiles) {
+            asm volatile("cp.async.wait_group 1;\n");
+        } else {
+            asm volatile("cp.async.wait_group 0;\n");
+        }
+        __syncwarp();
+
+        const int kbase = kb << 4;
+        const uint32_t a0 = x_lo ? __ldg(reinterpret_cast<const uint32_t*>(x_lo + kbase + tig * 2)) : 0u;
+        const uint32_t a2 = x_lo ? __ldg(reinterpret_cast<const uint32_t*>(x_lo + kbase + 8 + tig * 2)) : 0u;
+
+        // Tile 0 (nb0)
+        {
+            __half2 frag[4];
+            exl3_dq8<K2, CB>(s_tile[warp][cur], lane * 8, frag);
+            const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(&frag[0]);
+            const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(&frag[1]);
+            const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(&frag[2]);
+            const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(&frag[3]);
+            float j2, j3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%10};\n"
+                : "+f"(d0), "+f"(d1), "=f"(j2), "=f"(j3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0_lo), "r"(b1_lo), "f"(0.0f)
+            );
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%10};\n"
+                : "+f"(e0), "+f"(e1), "=f"(j2), "=f"(j3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0_hi), "r"(b1_hi), "f"(0.0f)
+            );
+        }
+
+        // Tile 1 (nb0 + 1) — reuses exact same a0, a2!
+        {
+            __half2 frag[4];
+            exl3_dq8<K2, CB>(s_tile[warp][cur] + NWORDS, lane * 8, frag);
+            const uint32_t b0_lo = *reinterpret_cast<const uint32_t*>(&frag[0]);
+            const uint32_t b1_lo = *reinterpret_cast<const uint32_t*>(&frag[1]);
+            const uint32_t b0_hi = *reinterpret_cast<const uint32_t*>(&frag[2]);
+            const uint32_t b1_hi = *reinterpret_cast<const uint32_t*>(&frag[3]);
+            float j2, j3;
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%10};\n"
+                : "+f"(f0), "+f"(f1), "=f"(j2), "=f"(j3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0_lo), "r"(b1_lo), "f"(0.0f)
+            );
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%10,%10};\n"
+                : "+f"(g0), "+f"(g1), "=f"(j2), "=f"(j3)
+                : "r"(a0), "r"(0u), "r"(a2), "r"(0u), "r"(b0_hi), "r"(b1_hi), "f"(0.0f)
+            );
+        }
+    }
+
+    if (gid < cnt) {
+        sh_red[warp][gid][tig * 2]          = d0;
+        sh_red[warp][gid][tig * 2 + 1]      = d1;
+        sh_red[warp][gid][8 + tig * 2]      = e0;
+        sh_red[warp][gid][8 + tig * 2 + 1]  = e1;
+        sh_red[warp][gid][16 + tig * 2]     = f0;
+        sh_red[warp][gid][16 + tig * 2 + 1] = f1;
+        sh_red[warp][gid][24 + tig * 2]     = g0;
+        sh_red[warp][gid][24 + tig * 2 + 1] = g1;
+    }
+    __syncthreads();
+
+    const int total_out = cnt * 32;
+    const int col_base = nb0 * 16;
+    for (int idx = tid; idx < total_out; idx += 128) {
+        const int ml = idx >> 5;
+        const int nl = idx & 31;
+        const float tot = sh_red[0][ml][nl] + sh_red[1][ml][nl]
+                        + sh_red[2][ml][nl] + sh_red[3][ml][nl];
+        out_inner[(size_t)slots_u[ml] * N + col_base + nl] = tot;
     }
 }
 

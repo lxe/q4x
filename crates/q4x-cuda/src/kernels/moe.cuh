@@ -172,7 +172,7 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish(
 //   Layout inside `xch_x_q8` buffer: `qs [T, D] i8` followed at `T * D` by `d [T, D/32] f16`!
 // grid (T), block 256 (warp 0 = top-8 router, warps 1..7 = coalesced block-32 Q8 quant + WC stores!)
 extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
-    const float* __restrict__ router_logits, // [T, 256]
+    const float* __restrict__ router_logits, // [k_splits, T, 256]
     const float* __restrict__ x_f32,         // [T, 2048]
     int* __restrict__ sel_dev,               // [T, 8]
     float* __restrict__ wts_dev,             // [T, 8]
@@ -181,8 +181,10 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
     float* __restrict__ xch_wts,
     int8_t* __restrict__ xch_x_q8,           // mapped host: [T, D] i8
     __half* __restrict__ xch_x_d,            // mapped host: [T, D/32] f16
+    float* __restrict__ sh_scalar,           // [k_splits, T] reduced in-place if k_splits > 1
     int T,
-    int D
+    int D,
+    int k_splits
 ) {
     const int t = blockIdx.x;
     const int tid = threadIdx.x;
@@ -190,12 +192,37 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
     const int lane = tid & 31;
 
     if (warp == 0) {
-        const float* row = router_logits + (size_t)t * MOE_E;
+        if (k_splits == 4 && sh_scalar && lane == 0) {
+            sh_scalar[t] = (__ldg(&sh_scalar[t]) + __ldg(&sh_scalar[(size_t)T + t]))
+                         + (__ldg(&sh_scalar[(size_t)(2 * T) + t]) + __ldg(&sh_scalar[(size_t)(3 * T) + t]));
+        } else if (k_splits > 1 && sh_scalar && lane == 0) {
+            float ss = sh_scalar[t];
+            for (int sp = 1; sp < k_splits; ++sp) ss += sh_scalar[(size_t)sp * T + t];
+            sh_scalar[t] = ss;
+        }
         float vals[8];
+        if (k_splits == 4) {
+            const float* r0 = router_logits + (size_t)t * MOE_E;
+            const float* r1 = router_logits + (size_t)(T + t) * MOE_E;
+            const float* r2 = router_logits + (size_t)(2 * T + t) * MOE_E;
+            const float* r3 = router_logits + (size_t)(3 * T + t) * MOE_E;
 #pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            float v = row[lane + i * 32];
-            vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                const float v = (__ldg(&r0[col]) + __ldg(&r1[col])) + (__ldg(&r2[col]) + __ldg(&r3[col]));
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
+        } else {
+            const float* row = router_logits + (size_t)t * MOE_E;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                float v = __ldg(&row[col]);
+                for (int sp = 1; sp < k_splits; ++sp) {
+                    v += __ldg(&router_logits[(size_t)(sp * T + t) * MOE_E + col]);
+                }
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
         }
         float sel_logit = -3.402823466e+38f;
         float top0_logit = -3.402823466e+38f;
@@ -1084,6 +1111,42 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1(
     else if (k2 == 12) trellis_splitk_mma_grouped_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
 }
 
+// Persistent 2-N-Tile (`N=32`) 3-stage `cp.async.cg` SM86 FP16 MMA Trellis kernel for `T <= 8` (`cb=2, k2 in {10, 12}`)!
+// Eliminates empty-CTA launch overhead (`grid.y = min(max_uniq, 24)` loops over `*n_uniq`), doubles
+// contiguous `cp.async.cg` burst width (`320-384 B`/warp), and reuses FP16 activations across 2 N-tiles!
+// grid (N / 32, min(max_uniq, 24)), block 128
+extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1_t8(
+    const ExpertSlot* __restrict__ tab,
+    const int* __restrict__ n_uniq,
+    const int* __restrict__ uniq_e,
+    const int* __restrict__ uniq_cnt,
+    const int* __restrict__ uniq_slots,
+    const __half* __restrict__ in_had_f16,
+    float* __restrict__ out_inner,
+    int N,
+    int K,
+    int is_down
+) {
+    __shared__ __align__(16) uint32_t s_tile[4][3][96]; // 4.5 KB
+    __shared__ float sh_red[4][8][32];                  // 4 KB
+    const int nu = *n_uniq;
+    for (int u = (int)blockIdx.y; u < nu; u += (int)gridDim.y) {
+        const int e = uniq_e[u];
+        const ExpertSlot s = tab[e];
+        const uint64_t wptr = is_down ? s.dn_ptr : s.gu_ptr;
+        const int fmt = is_down ? s.dn_fmt : s.gu_fmt;
+        if (wptr != 0 && fmt == 1) {
+            const int k2 = is_down ? s.dn_k2 : s.gu_k2;
+            const int cnt = uniq_cnt[u];
+            const int* slots_u = uniq_slots + u * Q4X_MAXT;
+            const uint32_t* packed = reinterpret_cast<const uint32_t*>(wptr);
+            if (k2 == 10)      trellis_splitk_mma_n32_t8_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            else if (k2 == 12) trellis_splitk_mma_n32_t8_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+        }
+        if (u + (int)gridDim.y < nu) __syncthreads();
+    }
+}
+
 // High-throughput N=64, M=64 Smem-Tiled No-Split-K SM86 FP16 MMA Trellis Prefill kernel (`cb=2, k2 in {10, 12}`)!
 // grid (N / 64, max_uniq, 4), block 128
 extern "C" __global__ void __launch_bounds__(128, 4) moe_trellis_inner_mma_prefill_mul1(
@@ -1431,6 +1494,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     const float* __restrict__ y_gpu0,         // [T, D]
     const float* __restrict__ y_gpu1,         // [T, D] f32 (mapped host or nullptr)
     const uint16_t* __restrict__ y_gpu1_bf16, // [T, D] bf16 (mapped host or nullptr)
+    const int8_t* __restrict__ y_gpu1_q8,     // [T, D] i8 (mapped host or nullptr)
+    const __half* __restrict__ y_gpu1_q8_d,   // [T, D/32] f16 scales (mapped host or nullptr)
     const float* __restrict__ y_sh,           // [T, D]
     const float* __restrict__ sh_gate,        // [T]
     const uint16_t* __restrict__ next_hc_norm_w, // [4, D] bf16
@@ -1458,6 +1523,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     const float* y0 = y_gpu0 + (size_t)t * D;
     const float* y1 = y_gpu1 ? (y_gpu1 + (size_t)t * D) : nullptr;
     const uint16_t* y1b = y_gpu1_bf16 ? (y_gpu1_bf16 + (size_t)t * D) : nullptr;
+    const int8_t* y1q = y_gpu1_q8 ? (y_gpu1_q8 + (size_t)t * D) : nullptr;
+    const __half* y1d = y_gpu1_q8_d ? (y_gpu1_q8_d + (size_t)t * (D >> 5)) : nullptr;
     const float* ys = y_sh + (size_t)t * D;
 
     float vals[8];
@@ -1466,7 +1533,8 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     for (int i = 0; i < 8; ++i) {
         const int d = threadIdx.x + i * 256;
         float tot = y0[d];
-        if (y1b) tot += bf16_to_f32(y1b[d]);
+        if (y1q) tot += (float)y1q[d] * __half2float(y1d[d >> 5]);
+        else if (y1b) tot += bf16_to_f32(y1b[d]);
         else if (y1) tot += y1[d];
         tot = fmaf(sg, ys[d], tot);
         const float v = fmaf(p, tot, st[d]);

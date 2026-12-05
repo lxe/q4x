@@ -224,6 +224,7 @@ struct Kernels {
     moe_trellis_inner_grouped: Kernel,
     moe_trellis_inner_mma_grouped: Kernel,
     moe_trellis_inner_mma_mul1: Kernel,
+    moe_trellis_inner_mma_mul1_t8: Kernel,
     moe_trellis_inner_mma_prefill_mul1: Kernel,
     moe_trellis_swiglu_prep_dn: Kernel,
     moe_trellis_down_reduce: Kernel,
@@ -347,6 +348,7 @@ impl Kernels {
             moe_trellis_inner_grouped: g.kernel("moe_trellis_inner_grouped")?,
             moe_trellis_inner_mma_grouped: g.kernel("moe_trellis_inner_mma_grouped")?,
             moe_trellis_inner_mma_mul1: g.kernel("moe_trellis_inner_mma_mul1")?,
+            moe_trellis_inner_mma_mul1_t8: g.kernel("moe_trellis_inner_mma_mul1_t8")?,
             moe_trellis_inner_mma_prefill_mul1: g.kernel("moe_trellis_inner_mma_prefill_mul1")?,
             moe_trellis_swiglu_prep_dn: g.kernel("moe_trellis_swiglu_prep_dn")?,
             moe_trellis_down_reduce: g.kernel("moe_trellis_down_reduce")?,
@@ -4255,7 +4257,28 @@ impl Q4xEngine {
                     Arg::I(dim),
                 ],
             )?;
-            if use_mma {
+            let use_mul1_t8 = use_mma && !use_csr && t_len <= 8 && pool.only_mul1_10_12;
+            if use_mul1_t8 {
+                let gy = max_uniq.min(24);
+                gpu.launch(
+                    k.moe_trellis_inner_mma_mul1_t8,
+                    ((1024 / 32) as u32, gy, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(n_uniq_ptr),
+                        Arg::P(uniq_e_ptr),
+                        Arg::P(uniq_cnt_ptr),
+                        Arg::P(uniq_slots_ptr),
+                        Arg::P(x_had_ptr),
+                        Arg::P(gu_inner_ptr),
+                        Arg::I(1024),
+                        Arg::I(dim),
+                        Arg::I(0),
+                    ],
+                )?;
+            } else if use_mma {
                 let gu_grid = if use_prefill_n64 {
                     ((1024 / 64) as u32, max_uniq, 4)
                 } else {
@@ -4312,7 +4335,27 @@ impl Q4xEngine {
                     Arg::I(inter),
                 ],
             )?;
-            if use_mma {
+            if use_mul1_t8 {
+                let gy = max_uniq.min(24);
+                gpu.launch(
+                    k.moe_trellis_inner_mma_mul1_t8,
+                    ((HIDDEN_DIM / 32) as u32, gy, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(pool.slots_dev.ptr),
+                        Arg::P(n_uniq_ptr),
+                        Arg::P(uniq_e_ptr),
+                        Arg::P(uniq_cnt_ptr),
+                        Arg::P(uniq_slots_ptr),
+                        Arg::P(h_ptr),
+                        Arg::P(dn_inner_ptr),
+                        Arg::I(dim),
+                        Arg::I(inter),
+                        Arg::I(1),
+                    ],
+                )?;
+            } else if use_mma {
                 let dn_grid = if use_prefill_n64 {
                     ((HIDDEN_DIM / 64) as u32, max_uniq, 4)
                 } else {
@@ -4671,7 +4714,11 @@ impl Q4xEngine {
             let sh_out_ptr = self.s0.sh_out.ptr + (off * HIDDEN_DIM * 4) as u64;
             let sh_sc_ptr = self.s0.sh_scalar.ptr + (off * 4) as u64;
 
-            let use_q8_xch = sub >= 64 && g1_y_bf16 && next_hc_layer.is_none();
+            static XCH_Q8_DECODE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let q8_dec = *XCH_Q8_DECODE.get_or_init(|| {
+                std::env::var("Q4X_XCH_Q8").map_or(false, |v| v == "1")
+            });
+            let use_q8_xch = g1_y_bf16 && (sub >= 64 || (q8_dec && sub >= 2));
             let xch_x_q8 = xch.x_bf16_dev();
             let xch_x_d = xch.x_bf16_dev() + (sub * HIDDEN_DIM) as u64;
             let xch_y1_q8 = xch.y_gpu1_dev();
@@ -4694,8 +4741,10 @@ impl Q4xEngine {
                         Arg::P(xch.wts_dev()),
                         Arg::P(xch_x_q8),
                         Arg::P(xch_x_d),
+                        Arg::P(if router_splits > 1 { sh_sc_ptr } else { 0 }),
                         Arg::I(sub as i32),
                         Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(router_splits),
                     ],
                 )?;
             } else {
@@ -4894,6 +4943,8 @@ impl Q4xEngine {
                         Arg::P(y0_ptr),
                         Arg::P(y1_f32),
                         Arg::P(y1_bf16),
+                        Arg::P(y1_q8),
+                        Arg::P(y1_q8_d),
                         Arg::P(sh_out_ptr),
                         Arg::P(sh_sc_ptr),
                         Arg::P(nhc.hc_norm.ptr),
@@ -5077,6 +5128,8 @@ impl Q4xEngine {
                     Arg::P(sc.streams.ptr),
                     Arg::P(sc.hc_post.ptr),
                     Arg::P(sc.moe_y.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
                     Arg::P(0),
                     Arg::P(0),
                     Arg::P(sc.sh_out.ptr),
