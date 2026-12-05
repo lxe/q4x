@@ -606,46 +606,49 @@ extern "C" __global__ void __launch_bounds__(128, 4) hc_down_inject_mma_t8(
     const int tig = lane & 3;         // 0..3
     const int k_chunks = HCD >> 5;    // 256 chunks of 32 BF16
 
-    // Handle 4 `w_inject` rows in 1 block (tile_m == 16, split_blk == 0) with 4 Split-K warps, ZERO atomics!
+    // Handle 4 `w_inject` rows in parallel across 4 CTAs (`split_blk = 0..HC-1`), 1 CTA per row, ZERO atomics!
+    // Each CTA uses 128 threads x vectorized `uint4` (8 BF16/thread -> 8 iterations for HCD=8192 -> ~2.5 us vs 17.4 us!).
     if (tile_m == (LR >> 4)) {
-        if (split_blk != 0 || !w_inject || !post) return;
-        __shared__ float sh_inj[4][4][8];
-        const int k_tiles = HCD >> 4;
-        float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-        const bool valid_lo = (gid < HC);
-        for (int kb = warp; kb < k_tiles; kb += 4) {
-            const int k0 = kb << 4;
-            uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
-            if (valid_lo) {
-                const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_inject + (size_t)gid * HCD + k0);
-                a0 = __ldg(wp + tig);
-                a2 = __ldg(wp + tig + 4);
+        if (split_blk >= HC || !w_inject || !post) return;
+        __shared__ float sh_inj[4][8];
+        const int c = split_blk;
+        const uint4* w4 = reinterpret_cast<const uint4*>(w_inject + (size_t)c * HCD);
+        const int n8 = HCD >> 3; // 1024
+        float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int j = tid; j < n8; j += 128) {
+            const uint4 wv = __ldg(w4 + j);
+            const float2 wf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+            const float2 wf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+            const float2 wf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+            const float2 wf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+#pragma unroll
+            for (int t = 0; t < 8; ++t) {
+                if (t < T) {
+                    const uint4 xv = __ldg(reinterpret_cast<const uint4*>(normed_bf16 + (size_t)t * HCD) + j);
+                    const float2 xf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.x));
+                    const float2 xf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.y));
+                    const float2 xf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.z));
+                    const float2 xf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&xv.w));
+                    float a = acc[t];
+                    a = fmaf(wf0.x, xf0.x, a); a = fmaf(wf0.y, xf0.y, a);
+                    a = fmaf(wf1.x, xf1.x, a); a = fmaf(wf1.y, xf1.y, a);
+                    a = fmaf(wf2.x, xf2.x, a); a = fmaf(wf2.y, xf2.y, a);
+                    a = fmaf(wf3.x, xf3.x, a); a = fmaf(wf3.y, xf3.y, a);
+                    acc[t] = a;
+                }
             }
-            uint32_t b0 = 0u, b1 = 0u;
-            if (gid < T) {
-                const uint32_t* xp = reinterpret_cast<const uint32_t*>(normed_bf16 + (size_t)gid * HCD + k0);
-                b0 = __ldg(xp + tig);
-                b1 = __ldg(xp + tig + 4);
-            }
-            asm volatile(
-                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-            );
         }
-        if (valid_lo) {
-            sh_inj[warp][gid][tig * 2]     = d0;
-            sh_inj[warp][gid][tig * 2 + 1] = d1;
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < T) {
+                const float ws = warp_sum(acc[t]);
+                if (lane == 0) sh_inj[warp][t] = ws;
+            }
         }
         __syncthreads();
-        if (tid < HC * 8) {
-            const int c = tid >> 3;
-            const int t = tid & 7;
-            if (t < T) {
-                const float s = sh_inj[0][c][t] + sh_inj[1][c][t] + sh_inj[2][c][t] + sh_inj[3][c][t];
-                post[(size_t)t * HC + c] = 2.0f * sigmoidf(s * (1.0f / (float)HC));
-            }
+        if (tid < T) {
+            const float s = sh_inj[0][tid] + sh_inj[1][tid] + sh_inj[2][tid] + sh_inj[3][tid];
+            post[(size_t)tid * HC + c] = 2.0f * sigmoidf(s * (1.0f / (float)HC));
         }
         return;
     }

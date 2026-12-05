@@ -1278,17 +1278,18 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
     const int t = blockIdx.y;
     const int warp = threadIdx.x >> 5;
     const int lane = threadIdx.x & 31;
-    const int b = blockIdx.x * 4 + warp;
+    const int warps_per_blk = blockDim.x >> 5;
+    const int b = blockIdx.x * warps_per_blk + warp;
     if (b * 128 >= D) return;
     const int col0 = b * 128 + lane * 4;
     const float inv_s = rsqrtf(128.0f);
 
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (int j = 0; j < MOE_K; ++j) {
-        const int e = sel[(size_t)t * MOE_K + j];
+        const int e = __ldg(sel + (size_t)t * MOE_K + j);
         const ExpertSlot s = tab[e];
         if (s.dn_ptr == 0 || s.dn_fmt != 1) continue;
-        float4 v = *reinterpret_cast<const float4*>(dn_inner + ((size_t)t * MOE_K + j) * D + col0);
+        float4 v = __ldg(reinterpret_cast<const float4*>(dn_inner + ((size_t)t * MOE_K + j) * D + col0));
         float a0 = v.x + v.y, a1 = v.x - v.y, a2 = v.z + v.w, a3 = v.z - v.w;
         float v0 = a0 + a2, v2 = a0 - a2, v1 = a1 + a3, v3 = a1 - a3;
 #pragma unroll
@@ -1303,11 +1304,13 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
             v2 = hi ? (o2 - v2) : (v2 + o2);
             v3 = hi ? (o3 - v3) : (v3 + o3);
         }
-        const __half* svh = reinterpret_cast<const __half*>(s.dn_aux2);
-        s0 = fmaf(v0 * inv_s, __half2float(svh[col0 + 0]), s0);
-        s1 = fmaf(v1 * inv_s, __half2float(svh[col0 + 1]), s1);
-        s2 = fmaf(v2 * inv_s, __half2float(svh[col0 + 2]), s2);
-        s3 = fmaf(v3 * inv_s, __half2float(svh[col0 + 3]), s3);
+        const uint2 sv_raw = __ldg(reinterpret_cast<const uint2*>(reinterpret_cast<const __half*>(s.dn_aux2) + col0));
+        const float2 sv0 = __half22float2(*reinterpret_cast<const __half2*>(&sv_raw.x));
+        const float2 sv1 = __half22float2(*reinterpret_cast<const __half2*>(&sv_raw.y));
+        s0 = fmaf(v0 * inv_s, sv0.x, s0);
+        s1 = fmaf(v1 * inv_s, sv0.y, s1);
+        s2 = fmaf(v2 * inv_s, sv1.x, s2);
+        s3 = fmaf(v3 * inv_s, sv1.y, s3);
     }
 
     if (y_out_q8) {

@@ -826,79 +826,153 @@ extern "C" __global__ void __launch_bounds__(128) shared_gu_swiglu_q8_t1(
     if (lane == 0) h_out[r] = siluf(g) * u;
 }
 
-// Fused Shared Expert Gate + Up + SwiGLU for T in 2..=8 using INT8 Tensor Cores!
-// grid (inter / 16 = 32), block 64
-extern "C" __global__ void __launch_bounds__(64) shared_gu_swiglu_q8_mma_t8(
+// Fused Shared Expert / DFlash2 Gate + Up + SwiGLU for T in 2..=8 using 4-warp double-buffered
+// `cp.async.cg` SM86 INT8 Tensor Cores (`mma.sync.m16n8k32`)!
+// Alternates `gate` (stage 0) and `up` (stage 1) in a single 10 KB `s_w[4][2][16][80]` buffer -> 4+ CTAs/SM!
+// grid (ceil(inter / 16)), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) shared_gu_swiglu_q8_mma_t8(
     const int8_t* __restrict__ qs_g, const __half* __restrict__ d_g,
     const int8_t* __restrict__ qs_u, const __half* __restrict__ d_u,
     const int8_t* __restrict__ xq, const float* __restrict__ xd,
     float* __restrict__ h_out, int inter, int K, int T
 ) {
-    __shared__ float sh_g[16][8];
-    __shared__ float sh_u[16][8];
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
+    __shared__ __align__(16) int8_t s_w[4][2][16][80]; // 10 KB (stage 0 = gate, stage 1 = up)
+    __shared__ float sh_g[4][16][8];                   // 2 KB
+    __shared__ float sh_u[4][16][8];                   // 2 KB
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
     const int gid = lane >> 2;
     const int tig = lane & 3;
     const int r0 = blockIdx.x * 16;
     const int r_lo = r0 + gid;
     const int r_hi = r_lo + 8;
     const int nb_k = K >> 5;
+    const int n_pairs = (nb_k + 1) >> 1;
     const int t0 = tig * 2, t1 = t0 + 1;
     const int8_t* xqt = (gid < T) ? (xq + (size_t)gid * K) : nullptr;
 
+    const int ld_row0 = lane >> 2;      // 0..7
+    const int ld_col  = (lane & 3) * 16;
+    const int rg0 = r0 + ld_row0;
+    const int rg1 = rg0 + 8;
+
+    auto issue_pair = [&](const int8_t* qs, int p, int stage) {
+        const int col0 = p << 6;
+        const bool in_k = (col0 + ld_col) < K;
+        cp_async16_cg_z(&s_w[warp][stage][ld_row0][ld_col],
+                        qs + (size_t)(rg0 < inter ? rg0 : 0) * K + (in_k ? (col0 + ld_col) : 0),
+                        (rg0 < inter && in_k) ? 16 : 0);
+        cp_async16_cg_z(&s_w[warp][stage][ld_row0 + 8][ld_col],
+                        qs + (size_t)(rg1 < inter ? rg1 : 0) * K + (in_k ? (col0 + ld_col) : 0),
+                        (rg1 < inter && in_k) ? 16 : 0);
+        cp_async_commit();
+    };
+
     float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
     float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
-    for (int b = warp; b < nb_k; b += 2) {
-        const int col0 = b << 5;
-        const uint32_t b0 = xqt ? *reinterpret_cast<const uint32_t*>(xqt + col0 + tig * 4) : 0u;
-        const uint32_t b1 = xqt ? *reinterpret_cast<const uint32_t*>(xqt + col0 + 16 + tig * 4) : 0u;
-        const float xs0 = (t0 < T) ? xd[(size_t)t0 * nb_k + b] : 0.0f;
-        const float xs1 = (t1 < T) ? xd[(size_t)t1 * nb_k + b] : 0.0f;
 
-        {
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qs_g + (size_t)r_lo * K + col0 + tig * 4);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qs_g + (size_t)r_lo * K + col0 + 16 + tig * 4);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qs_g + (size_t)r_hi * K + col0 + tig * 4);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qs_g + (size_t)r_hi * K + col0 + 16 + tig * 4);
-            int32_t c0, c1, c2, c3;
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n"
-                : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0), "r"(0));
-            const float ws0 = __half2float(d_g[(size_t)r_lo * nb_k + b]);
-            const float ws1 = __half2float(d_g[(size_t)r_hi * nb_k + b]);
-            g0 = fmaf(ws0 * xs0, (float)c0, g0); g1 = fmaf(ws0 * xs1, (float)c1, g1);
-            g2 = fmaf(ws1 * xs0, (float)c2, g2); g3 = fmaf(ws1 * xs1, (float)c3, g3);
-        }
-        {
-            const uint32_t a0 = *reinterpret_cast<const uint32_t*>(qs_u + (size_t)r_lo * K + col0 + tig * 4);
-            const uint32_t a2 = *reinterpret_cast<const uint32_t*>(qs_u + (size_t)r_lo * K + col0 + 16 + tig * 4);
-            const uint32_t a1 = *reinterpret_cast<const uint32_t*>(qs_u + (size_t)r_hi * K + col0 + tig * 4);
-            const uint32_t a3 = *reinterpret_cast<const uint32_t*>(qs_u + (size_t)r_hi * K + col0 + 16 + tig * 4);
-            int32_t c0, c1, c2, c3;
-            asm volatile("mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {%0,%1,%2,%3},{%4,%5,%6,%7},{%8,%9},{%10,%11,%12,%13};\n"
-                : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
-                : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1), "r"(0), "r"(0), "r"(0), "r"(0));
-            const float ws0 = __half2float(d_u[(size_t)r_lo * nb_k + b]);
-            const float ws1 = __half2float(d_u[(size_t)r_hi * nb_k + b]);
-            u0 = fmaf(ws0 * xs0, (float)c0, u0); u1 = fmaf(ws0 * xs1, (float)c1, u1);
-            u2 = fmaf(ws1 * xs0, (float)c2, u2); u3 = fmaf(ws1 * xs1, (float)c3, u3);
+    if (warp < n_pairs) {
+        issue_pair(qs_g, warp, 0);
+        issue_pair(qs_u, warp, 1);
+        for (int p = warp; p < n_pairs; p += 4) {
+            const int p_next = p + 4;
+            const bool has_next = (p_next < n_pairs);
+
+            // Cache X fragments & scales for both sub-blocks across gate + up!
+            uint32_t xb0[2], xb1[2];
+            float xs0[2], xs1[2];
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int b = p * 2 + sub;
+                if (b < nb_k) {
+                    const int col0 = b << 5;
+                    xb0[sub] = xqt ? __ldg(reinterpret_cast<const uint32_t*>(xqt + col0 + tig * 4)) : 0u;
+                    xb1[sub] = xqt ? __ldg(reinterpret_cast<const uint32_t*>(xqt + col0 + 16 + tig * 4)) : 0u;
+                    xs0[sub] = (t0 < T) ? __ldg(xd + (size_t)t0 * nb_k + b) : 0.0f;
+                    xs1[sub] = (t1 < T) ? __ldg(xd + (size_t)t1 * nb_k + b) : 0.0f;
+                }
+            }
+
+            // 1. Gate MMA from stage 0
+            cp_async_wait<1>();
+            __syncwarp();
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int b = p * 2 + sub;
+                if (b >= nb_k) break;
+                const int scol = sub << 5;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_w[warp][0][gid][scol + tig * 4]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_w[warp][0][gid][scol + 16 + tig * 4]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_w[warp][0][gid + 8][scol + tig * 4]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_w[warp][0][gid + 8][scol + 16 + tig * 4]);
+                int32_t c0, c1, c2, c3;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                    : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(xb0[sub]), "r"(xb1[sub]),
+                      "r"(0), "r"(0), "r"(0), "r"(0)
+                );
+                const float ws0 = (r_lo < inter) ? __half2float(__ldg(d_g + (size_t)r_lo * nb_k + b)) : 0.0f;
+                const float ws1 = (r_hi < inter) ? __half2float(__ldg(d_g + (size_t)r_hi * nb_k + b)) : 0.0f;
+                g0 = fmaf(ws0 * xs0[sub], (float)c0, g0);
+                g1 = fmaf(ws0 * xs1[sub], (float)c1, g1);
+                g2 = fmaf(ws1 * xs0[sub], (float)c2, g2);
+                g3 = fmaf(ws1 * xs1[sub], (float)c3, g3);
+            }
+            if (has_next) {
+                issue_pair(qs_g, p_next, 0);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncwarp();
+
+            // 2. Up MMA from stage 1
+#pragma unroll
+            for (int sub = 0; sub < 2; ++sub) {
+                const int b = p * 2 + sub;
+                if (b >= nb_k) break;
+                const int scol = sub << 5;
+                const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_w[warp][1][gid][scol + tig * 4]);
+                const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_w[warp][1][gid][scol + 16 + tig * 4]);
+                const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_w[warp][1][gid + 8][scol + tig * 4]);
+                const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_w[warp][1][gid + 8][scol + 16 + tig * 4]);
+                int32_t c0, c1, c2, c3;
+                asm volatile(
+                    "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                    : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                    : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(xb0[sub]), "r"(xb1[sub]),
+                      "r"(0), "r"(0), "r"(0), "r"(0)
+                );
+                const float ws0 = (r_lo < inter) ? __half2float(__ldg(d_u + (size_t)r_lo * nb_k + b)) : 0.0f;
+                const float ws1 = (r_hi < inter) ? __half2float(__ldg(d_u + (size_t)r_hi * nb_k + b)) : 0.0f;
+                u0 = fmaf(ws0 * xs0[sub], (float)c0, u0);
+                u1 = fmaf(ws0 * xs1[sub], (float)c1, u1);
+                u2 = fmaf(ws1 * xs0[sub], (float)c2, u2);
+                u3 = fmaf(ws1 * xs1[sub], (float)c3, u3);
+            }
+            if (has_next) {
+                issue_pair(qs_u, p_next, 1);
+            }
         }
     }
-    if (warp == 1) {
-        sh_g[gid][t0] = g0; sh_g[gid][t1] = g1; sh_g[gid + 8][t0] = g2; sh_g[gid + 8][t1] = g3;
-        sh_u[gid][t0] = u0; sh_u[gid][t1] = u1; sh_u[gid + 8][t0] = u2; sh_u[gid + 8][t1] = u3;
-    }
+
+    sh_g[warp][gid][t0] = g0; sh_g[warp][gid][t1] = g1;
+    sh_g[warp][gid + 8][t0] = g2; sh_g[warp][gid + 8][t1] = g3;
+    sh_u[warp][gid][t0] = u0; sh_u[warp][gid][t1] = u1;
+    sh_u[warp][gid + 8][t0] = u2; sh_u[warp][gid + 8][t1] = u3;
     __syncthreads();
-    if (warp == 0) {
-        if (t0 < T) {
-            h_out[(size_t)t0 * inter + r_lo] = siluf(g0 + sh_g[gid][t0]) * (u0 + sh_u[gid][t0]);
-            h_out[(size_t)t0 * inter + r_hi] = siluf(g2 + sh_g[gid + 8][t0]) * (u2 + sh_u[gid + 8][t0]);
-        }
-        if (t1 < T) {
-            h_out[(size_t)t1 * inter + r_lo] = siluf(g1 + sh_g[gid][t1]) * (u1 + sh_u[gid][t1]);
-            h_out[(size_t)t1 * inter + r_hi] = siluf(g3 + sh_g[gid + 8][t1]) * (u3 + sh_u[gid + 8][t1]);
-        }
+
+    const int rl = tid >> 3; // 0..15
+    const int t = tid & 7;   // 0..7
+    const int r = r0 + rl;
+    if (t < T && r < inter) {
+        const float gs = sh_g[0][rl][t] + sh_g[1][rl][t] + sh_g[2][rl][t] + sh_g[3][rl][t];
+        const float us = sh_u[0][rl][t] + sh_u[1][rl][t] + sh_u[2][rl][t] + sh_u[3][rl][t];
+        h_out[(size_t)t * inter + r] = siluf(gs) * us;
     }
 }
 
@@ -1091,6 +1165,204 @@ extern "C" __global__ void __launch_bounds__(128) gemv_bf16_aux1_k2048(
     if (T == 1)      gemv_bf16_aux1_k2048_impl<1>(wa, ya, rows_a, w_aux, y_aux, x, 1);
     else if (T <= 8) gemv_bf16_aux1_k2048_impl<8>(wa, ya, rows_a, w_aux, y_aux, x, T);
     else             gemv_bf16_aux1_k2048_impl<16>(wa, ya, rows_a, w_aux, y_aux, x, T);
+}
+
+// ============================================================================
+// SM86 BF16 Tensor Core (`mma.sync.m16n8k16`) GEMV for T in 2..=8!
+// Replaces scalar FMA loops in router+gate, GDN a+b, conv_proj, idx_qk, hidden_proj.
+// Double-buffered `cp.async.cg` + zero-bank-conflict `ldmatrix.x4` (10 KB SMEM -> 4+ CTAs/SM!).
+// ============================================================================
+__device__ __forceinline__ void gemv_bf16_mma_tile16_t8(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x_f32,
+    float* __restrict__ y_out,
+    uint16_t (&s_w)[4][2][16][40],
+    float (&sh_red)[4][16][8],
+    int r0,
+    int rows,
+    int K,
+    int T,
+    int ldx,
+    int ldy
+) {
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int k_chunks = K >> 5; // 32 BF16 per chunk
+
+    const int ld_row0 = lane >> 2;
+    const int ld_col  = (lane & 3) * 8;
+    const int m_row   = (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int m_col   = 8 * (lane >> 4);
+    const int rg0 = r0 + ld_row0;
+    const int rg1 = rg0 + 8;
+    const float* x_row = (gid < T) ? (x_f32 + (size_t)gid * ldx) : nullptr;
+
+    auto issue_chunk = [&](int kc, int stage) {
+        const int k0 = kc << 5;
+        cp_async16_cg_z(&s_w[warp][stage][ld_row0][ld_col],
+                        w_bf16 + (size_t)(rg0 < rows ? rg0 : 0) * K + k0 + ld_col,
+                        (rg0 < rows) ? 16 : 0);
+        cp_async16_cg_z(&s_w[warp][stage][ld_row0 + 8][ld_col],
+                        w_bf16 + (size_t)(rg1 < rows ? rg1 : 0) * K + k0 + ld_col,
+                        (rg1 < rows) ? 16 : 0);
+        cp_async_commit();
+    };
+
+    float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
+    if (warp < k_chunks) {
+        issue_chunk(warp, 0);
+        int step = 0;
+        for (int kc = warp; kc < k_chunks; kc += 4, ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            const int kc_next = kc + 4;
+            if (kc_next < k_chunks) {
+                issue_chunk(kc_next, nxt);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncwarp();
+
+            const int k0 = kc << 5;
+            uint32_t a[4];
+            uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+            if (x_row) {
+                const float2 f0 = __ldg(reinterpret_cast<const float2*>(x_row + k0 + tig * 2));
+                const float2 f1 = __ldg(reinterpret_cast<const float2*>(x_row + k0 + 8 + tig * 2));
+                const float2 f2 = __ldg(reinterpret_cast<const float2*>(x_row + k0 + 16 + tig * 2));
+                const float2 f3 = __ldg(reinterpret_cast<const float2*>(x_row + k0 + 24 + tig * 2));
+                const __nv_bfloat162 h0 = __float22bfloat162_rn(f0);
+                const __nv_bfloat162 h1 = __float22bfloat162_rn(f1);
+                const __nv_bfloat162 h2 = __float22bfloat162_rn(f2);
+                const __nv_bfloat162 h3 = __float22bfloat162_rn(f3);
+                b0 = *reinterpret_cast<const uint32_t*>(&h0);
+                b1 = *reinterpret_cast<const uint32_t*>(&h1);
+                b2 = *reinterpret_cast<const uint32_t*>(&h2);
+                b3 = *reinterpret_cast<const uint32_t*>(&h3);
+            }
+            ldmatrix_x4(a, &s_w[warp][cur][m_row][m_col]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+            );
+            ldmatrix_x4(a, &s_w[warp][cur][m_row][16 + m_col]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b2), "r"(b3)
+            );
+        }
+    }
+
+    sh_red[warp][gid][tig * 2]         = d0;
+    sh_red[warp][gid][tig * 2 + 1]     = d1;
+    sh_red[warp][gid + 8][tig * 2]     = d2;
+    sh_red[warp][gid + 8][tig * 2 + 1] = d3;
+    __syncthreads();
+
+    const int rl = tid >> 3;
+    const int t = tid & 7;
+    const int r = r0 + rl;
+    if (t < T && r < rows) {
+        y_out[(size_t)t * ldy + r] = sh_red[0][rl][t] + sh_red[1][rl][t] + sh_red[2][rl][t] + sh_red[3][rl][t];
+    }
+}
+
+// General BF16 Tensor Core GEMV for T in 2..=8 (K % 32 == 0):
+// grid (ceil(rows / 16)), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) gemv_bf16_mma_t8(
+    const uint16_t* __restrict__ w_bf16,
+    const float* __restrict__ x,
+    float* __restrict__ y,
+    int rows,
+    int K,
+    int T,
+    int ldx,
+    int ldy
+) {
+    __shared__ __align__(16) uint16_t s_w[4][2][16][40];
+    __shared__ float sh_red[4][16][8];
+    gemv_bf16_mma_tile16_t8(w_bf16, x, y, s_w, sh_red, blockIdx.x * 16, rows, K, T, ldx, ldy);
+}
+
+// Fused GDN `in_proj_a [32, 2048]` + `in_proj_b [32, 2048]` BF16 Tensor Core GEMV for T in 2..=8!
+// grid (ceil(rows_a / 16) + ceil(rows_b / 16)), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) gemv_bf16_dual_mma_t8(
+    const uint16_t* __restrict__ wa, float* __restrict__ ya, int rows_a,
+    const uint16_t* __restrict__ wb, float* __restrict__ yb, int rows_b,
+    const float* __restrict__ x, int K, int T
+) {
+    __shared__ __align__(16) uint16_t s_w[4][2][16][40];
+    __shared__ float sh_red[4][16][8];
+    const int ta = (rows_a + 15) >> 4;
+    if ((int)blockIdx.x < ta) {
+        gemv_bf16_mma_tile16_t8(wa, x, ya, s_w, sh_red, blockIdx.x * 16, rows_a, K, T, K, rows_a);
+    } else {
+        gemv_bf16_mma_tile16_t8(wb, x, yb, s_w, sh_red, (blockIdx.x - ta) * 16, rows_b, K, T, K, rows_b);
+    }
+}
+
+// Fused Router (`[256, 2048]` BF16) + Shared Gate Scalar (`[1, 2048]` BF16) BF16 Tensor Core GEMV for T in 2..=8!
+// grid (ceil(rows_a / 16) + 1 = 17), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) gemv_bf16_aux1_mma_t8(
+    const uint16_t* __restrict__ wa, float* __restrict__ ya, int rows_a,
+    const uint16_t* __restrict__ w_aux, float* __restrict__ y_aux,
+    const float* __restrict__ x, int K, int T
+) {
+    const int ta = (rows_a + 15) >> 4;
+    if ((int)blockIdx.x < ta) {
+        __shared__ __align__(16) uint16_t s_w[4][2][16][40];
+        __shared__ float sh_red[4][16][8];
+        gemv_bf16_mma_tile16_t8(wa, x, ya, s_w, sh_red, blockIdx.x * 16, rows_a, K, T, K, rows_a);
+        return;
+    }
+    // Single auxiliary row `w_aux[1, K]` with 128 threads x uint4 (2 iterations for K=2048 -> <1.5 us!)
+    __shared__ float sh_aux[4][8];
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const uint4* w4 = reinterpret_cast<const uint4*>(w_aux);
+    const int n8 = K >> 3;
+    float acc[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+    for (int j = tid; j < n8; j += 128) {
+        const uint4 wv = __ldg(w4 + j);
+        const float2 wf0 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.x));
+        const float2 wf1 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.y));
+        const float2 wf2 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.z));
+        const float2 wf3 = __bfloat1622float2(*reinterpret_cast<const __nv_bfloat162*>(&wv.w));
+#pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t < T) {
+                const float* xt = x + (size_t)t * K + j * 8;
+                const float4 xa = __ldg(reinterpret_cast<const float4*>(xt));
+                const float4 xb = __ldg(reinterpret_cast<const float4*>(xt + 4));
+                float a = acc[t];
+                a = fmaf(wf0.x, xa.x, a); a = fmaf(wf0.y, xa.y, a);
+                a = fmaf(wf1.x, xa.z, a); a = fmaf(wf1.y, xa.w, a);
+                a = fmaf(wf2.x, xb.x, a); a = fmaf(wf2.y, xb.y, a);
+                a = fmaf(wf3.x, xb.z, a); a = fmaf(wf3.y, xb.w, a);
+                acc[t] = a;
+            }
+        }
+    }
+#pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t < T) {
+            const float ws = warp_sum(acc[t]);
+            if (lane == 0) sh_aux[warp][t] = ws;
+        }
+    }
+    __syncthreads();
+    if (tid < T) {
+        y_aux[tid] = sh_aux[0][tid] + sh_aux[1][tid] + sh_aux[2][tid] + sh_aux[3][tid];
+    }
 }
 
 // SM86 INT8 Tensor Core (`mma.sync.m16n8k32`) Vocab-Truncated Draft Head (40K vocab, T in 2..=8)

@@ -111,8 +111,10 @@ extern "C" __global__ void df2_store_v_ring(
     int pos0,
     int rows,
     int nkv,
-    int ring_cap
+    int ring_cap,
+    const int* __restrict__ pos_dev     // optional [1] device pos0 for CUDA graph
 ) {
+    if (pos_dev != nullptr) pos0 = pos_dev[0];
     const int idx = blockIdx.x * blockDim.x + threadIdx.x;
     const int row_elems = nkv * DF2_HD;
     if (idx >= rows * row_elems) return;

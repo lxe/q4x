@@ -186,11 +186,14 @@ struct Kernels {
     shared_down_q8_t1: Kernel,
     shared_down_q8_mma_t8: Kernel,
     gemv_bf16_dual_k2048: Kernel,
+    gemv_bf16_dual_mma_t8: Kernel,
     gemv_bf16_aux1_k2048: Kernel,
+    gemv_bf16_aux1_mma_t8: Kernel,
     gemv_q8r_subset_dp4a: Kernel,
     gemv_q8r_subset_mma_t8: Kernel,
     gemv_q8r_subset_mma_argmax_t8: Kernel,
     gemv_bf16: Kernel,
+    gemv_bf16_mma_t8: Kernel,
     gemv_int4_g128: Kernel,
     dequant_q8r_f16: Kernel,
     dequant_int4_g128_f16: Kernel,
@@ -300,11 +303,14 @@ impl Kernels {
             shared_down_q8_t1: g.kernel("shared_down_q8_t1")?,
             shared_down_q8_mma_t8: g.kernel("shared_down_q8_mma_t8")?,
             gemv_bf16_dual_k2048: g.kernel("gemv_bf16_dual_k2048")?,
+            gemv_bf16_dual_mma_t8: g.kernel("gemv_bf16_dual_mma_t8")?,
             gemv_bf16_aux1_k2048: g.kernel("gemv_bf16_aux1_k2048")?,
+            gemv_bf16_aux1_mma_t8: g.kernel("gemv_bf16_aux1_mma_t8")?,
             gemv_q8r_subset_dp4a: g.kernel("gemv_q8r_subset_dp4a")?,
             gemv_q8r_subset_mma_t8: g.kernel("gemv_q8r_subset_mma_t8")?,
             gemv_q8r_subset_mma_argmax_t8: g.kernel("gemv_q8r_subset_mma_argmax_t8")?,
             gemv_bf16: g.kernel("gemv_bf16")?,
+            gemv_bf16_mma_t8: g.kernel("gemv_bf16_mma_t8")?,
             gemv_int4_g128: g.kernel("gemv_int4_g128")?,
             dequant_q8r_f16: g.kernel("dequant_q8r_f16")?,
             dequant_int4_g128_f16: g.kernel("dequant_int4_g128_f16")?,
@@ -1637,6 +1643,10 @@ impl Q4xEngine {
                 Arg::I(128),
             ],
         )?;
+        // Fuse DFlash2 context KV-ring ingest directly inside the main CUDA graph (kills ~22 eager launches/step!)
+        if self.cfg.spec_mode == SpecMode::Dflash2 && self.weights.dflash2.is_some() {
+            self.dflash2_ingest_context_body(0, self.s0.pos_dev.ptr, t_len)?;
+        }
         Ok(())
     }
 
@@ -1723,8 +1733,14 @@ impl Q4xEngine {
         self.state.token_history.extend_from_slice(tokens);
         self.state.pos += t_len;
         self.last_stream_row = t_len - 1;
-        if self.cfg.spec_mode == SpecMode::Dflash2 && self.weights.dflash2.is_some() {
-            self.dflash2_ingest_context(pos0, t_len)?;
+        // DFlash2 KV-ring ingest already ran inside the main CUDA graph above; update host ring cursor only!
+        if self.cfg.spec_mode == SpecMode::Dflash2 {
+            if let Some(df_st) = &mut self.state.dflash2 {
+                if pos0 > df_st.ctx_pos {
+                    df_st.ctx_start_valid = pos0;
+                }
+                df_st.ctx_pos = pos0 + t_len;
+            }
         }
         Ok(true)
     }
@@ -2545,7 +2561,24 @@ impl Q4xEngine {
         y_ptr: u64,
         t_len: usize,
     ) -> Result<()> {
-        if t_len <= MAX_EXCHANGE_TOKENS {
+        if (2..=8).contains(&t_len) && rows >= 16 && cols % 32 == 0 {
+            gpu.launch(
+                k.gemv_bf16_mma_t8,
+                ((rows as u32).div_ceil(16), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(w_bf16),
+                    Arg::P(x_ptr),
+                    Arg::P(y_ptr),
+                    Arg::I(rows as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(t_len as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(rows as i32),
+                ],
+            )
+        } else if t_len <= MAX_EXCHANGE_TOKENS {
             gpu.launch(
                 k.gemv_bf16,
                 ((rows as u32).div_ceil(4), 1, 1),
@@ -2691,7 +2724,7 @@ impl Q4xEngine {
                 let n_tiles = 16u32 + if inj_ptr != 0 { 1 } else { 0 };
                 gpu.launch(
                     k.hc_down_inject_mma_t8,
-                    (n_tiles, 5, 1),
+                    (n_tiles, 8, 1),
                     128,
                     0,
                     &[
@@ -3122,7 +3155,27 @@ impl Q4xEngine {
             Self::run_linear_opt(gpu, k, sc, &w.in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
         }
 
-        if t_len <= MAX_EXCHANGE_TOKENS {
+        if (2..=8).contains(&t_len) {
+            // Fused `in_proj_a + in_proj_b` SM86 BF16 Tensor Core MMA (~3 us vs 12.7 us!)
+            let gx = (GDN_NV as u32).div_ceil(16) * 2;
+            gpu.launch(
+                k.gemv_bf16_dual_mma_t8,
+                (gx, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(w.in_proj_a.ptr),
+                    Arg::P(sc.gdn_a.ptr),
+                    Arg::I(GDN_NV as i32),
+                    Arg::P(w.in_proj_b.ptr),
+                    Arg::P(sc.gdn_b.ptr),
+                    Arg::I(GDN_NV as i32),
+                    Arg::P(sc.mixed.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+        } else if t_len <= MAX_EXCHANGE_TOKENS {
             // Fused `in_proj_a + in_proj_b` (64 blocks = 1 row/block, 8x SM occupancy, 1 launch!)
             gpu.launch(
                 k.gemv_bf16_dual_k2048,
@@ -4019,10 +4072,16 @@ impl Q4xEngine {
                 )?;
             }
             let y_f32_arg = if y_out_bf16_ptr != 0 || y_out_q8_ptr != 0 { 0 } else { y_out_ptr };
+            let (dr_gx, dr_blk): (u32, u32) = if t_len <= MAX_EXCHANGE_TOKENS {
+                // High-occupancy 128-CTA (1 warp/CTA) decode/verify reduce saturating all 82 SMs!
+                ((HIDDEN_DIM / 128) as u32, 32)
+            } else {
+                ((HIDDEN_DIM / 512) as u32, 128)
+            };
             gpu.launch(
                 k.moe_trellis_down_reduce,
-                ((HIDDEN_DIM / 512) as u32, t_len as u32, 1),
-                128,
+                (dr_gx, t_len as u32, 1),
+                dr_blk,
                 0,
                 &[
                     Arg::P(pool.slots_dev.ptr),
@@ -4123,10 +4182,10 @@ impl Q4xEngine {
                             ],
                         )?;
                     } else {
-                        // 100%-coalesced `int4` `__dp4a` (`128` CTAs for GU + `512` CTAs for Down) — ~10 us vs 41 us!
+                        // 4-warp double-buffered `cp.async.cg` SM86 INT8 Tensor Core GU+SwiGLU (~5 us vs 16 us!)
                         gpu.launch(
-                            k.shared_gu_swiglu_q8_t8,
-                            ((*inter as u32).div_ceil(4), 1, 1),
+                            k.shared_gu_swiglu_q8_mma_t8,
+                            ((*inter as u32).div_ceil(16), 1, 1),
                             128,
                             0,
                             &[
@@ -4228,7 +4287,24 @@ impl Q4xEngine {
 
         // Fused Router logits [t_len, 256] + Shared Expert Gate Scalar [t_len] in 1 launch (LFUSE)!
         let fused_aux = t_len <= MAX_EXCHANGE_TOKENS;
-        if fused_aux {
+        if (2..=8).contains(&t_len) {
+            self.gpu0.launch(
+                self.k0.gemv_bf16_aux1_mma_t8,
+                ((256u32).div_ceil(16) + 1, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.weights.layers[l].router_gate.ptr),
+                    Arg::P(self.s0.router_logits.ptr),
+                    Arg::I(256),
+                    Arg::P(self.weights.layers[l].shared.gate_scalar.ptr),
+                    Arg::P(self.s0.sh_scalar.ptr),
+                    Arg::P(self.s0.mixed.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+        } else if fused_aux {
             self.gpu0.launch(
                 self.k0.gemv_bf16_aux1_k2048,
                 (((256 + 1) as u32).div_ceil(4), 1, 1),
@@ -4586,7 +4662,25 @@ impl Q4xEngine {
         let mut fused_aux = !use_g1_pool && t_len <= MAX_EXCHANGE_TOKENS;
         if use_g1_pool {
             // Router logits (+ shared gate scalar!) not yet computed for PP2 GPU1 layers
-            if t_len <= MAX_EXCHANGE_TOKENS {
+            if (2..=8).contains(&t_len) {
+                gpu.launch(
+                    k.gemv_bf16_aux1_mma_t8,
+                    ((256u32).div_ceil(16) + 1, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(layer.router_gate.ptr),
+                        Arg::P(sc.router_logits.ptr),
+                        Arg::I(256),
+                        Arg::P(layer.shared.gate_scalar.ptr),
+                        Arg::P(sc.sh_scalar.ptr),
+                        Arg::P(sc.mixed.ptr),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(t_len as i32),
+                    ],
+                )?;
+                fused_aux = true;
+            } else if t_len <= MAX_EXCHANGE_TOKENS {
                 gpu.launch(
                     k.gemv_bf16_aux1_k2048,
                     (((256 + 1) as u32).div_ceil(4), 1, 1),
@@ -4735,14 +4829,18 @@ impl Q4xEngine {
     // Speculative Drafters: RadixArk DFlash2 + Native Qwen4 MTP
     // -------------------------------------------------------------------------
 
-    /// Ingest `t_len` newly computed target tap vectors (`[t_len, 10240]`) into DFlash2's
-    /// sliding-window KV ring cache!
-    fn dflash2_ingest_context(&mut self, pos0: usize, t_len: usize) -> Result<()> {
+    /// GPU body of `dflash2_ingest_context` (used both eagerly for prefill and inside the main CUDA graph!).
+    fn dflash2_ingest_context_body(
+        &self,
+        pos0: usize,
+        pos_dev_ptr: u64,
+        t_len: usize,
+    ) -> Result<()> {
         let df2 = match &self.weights.dflash2 {
             Some(d) => d,
             None => return Ok(()),
         };
-        let df_st = match &mut self.state.dflash2 {
+        let df_st = match &self.state.dflash2 {
             Some(s) => s,
             None => return Ok(()),
         };
@@ -4776,7 +4874,6 @@ impl Q4xEngine {
         )?;
 
         // Project context K & V into each DFlash2 layer's sliding-window ring
-        // Quantize `df2_ctx` ONCE before the 5-layer loop and fuse `k_proj + v_proj` (cuts 15 launches -> 6!)
         let df2_ctx_q8 = t_len <= 8
             && df2
                 .layers
@@ -4883,7 +4980,7 @@ impl Q4xEngine {
                     Arg::I(ring_cap),
                     Arg::F(theta),
                     Arg::F(eps),
-                    Arg::P(0),
+                    Arg::P(pos_dev_ptr),
                 ],
             )?;
             self.gpu0.launch(
@@ -4898,14 +4995,24 @@ impl Q4xEngine {
                     Arg::I(t_len as i32),
                     Arg::I(2),
                     Arg::I(ring_cap),
+                    Arg::P(pos_dev_ptr),
                 ],
             )?;
         }
-        if pos0 > df_st.ctx_pos {
-            // Discontiguous jump (e.g. after partial restore): never attend to unpopulated ring slots!
-            df_st.ctx_start_valid = pos0;
+        Ok(())
+    }
+
+    /// Ingest `t_len` newly computed target tap vectors (`[t_len, 10240]`) into DFlash2's
+    /// sliding-window KV ring cache!
+    fn dflash2_ingest_context(&mut self, pos0: usize, t_len: usize) -> Result<()> {
+        self.dflash2_ingest_context_body(pos0, 0, t_len)?;
+        if let Some(df_st) = &mut self.state.dflash2 {
+            if pos0 > df_st.ctx_pos {
+                // Discontiguous jump (e.g. after partial restore): never attend to unpopulated ring slots!
+                df_st.ctx_start_valid = pos0;
+            }
+            df_st.ctx_pos = pos0 + t_len;
         }
-        df_st.ctx_pos = pos0 + t_len;
         Ok(())
     }
 
@@ -5245,7 +5352,7 @@ impl Q4xEngine {
                 self.gpu0.launch(
                     self.k0.shared_gu_swiglu_q8_mma_t8,
                     ((*inter as u32).div_ceil(16), 1, 1),
-                    64,
+                    128,
                     0,
                     &[
                         Arg::P(qs_g.ptr),
