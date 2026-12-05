@@ -553,6 +553,8 @@ pub struct DFlash2Config {
     pub sliding_window: Option<usize>,
     #[serde(default)]
     pub use_sliding_window: bool,
+    #[serde(default)]
+    pub is_causal: bool,
     #[serde(default = "default_rope_theta")]
     pub rope_theta: f64,
     #[serde(default = "default_one_f64")]

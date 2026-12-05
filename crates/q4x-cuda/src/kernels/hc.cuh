@@ -581,13 +581,12 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix_t1(
 }
 
 // SM86 BF16 Tensor Core `hc_down_inject` for `T in 2..=8` (speculative verify!):
-//   - `blockIdx.x in 0..15`: 16 output rows of `w_down` x 8 tokens via `mma.sync.m16n8k16.bf16`
-//     with 20-way Split-K (`grid.y = 5` blocks x 4 warps/block = 80 blocks saturating 82 SMs!).
-//     Reads `normed_bf16` 16x fewer times than scalar GEMV and accumulates raw dots into pre-zeroed `lo`!
-//   - `blockIdx.x == 16, blockIdx.y == 0`: computes all 4 `w_inject` rows directly (no Split-K across blocks,
-//     ZERO atomics on `post`!) and writes activated `post[t, c] = 2 * sigmoid(dot * 0.25)`.
+//   - Double-buffered 128-bit coalesced `cp.async.cg.shared.global` (L1-bypass streaming weights)
+//     loading `16 rows x 32 BF16` (`64B`/row = 4 consecutive lanes/row = 100% coalesced!) +
+//     zero-bank-conflict `ldmatrix.x4` (`stride = 40` BF16 = 80B -> all 8 rows hit distinct banks!)
+//   - `blockIdx.x == 16, blockIdx.y == 0`: computes all 4 `w_inject` rows directly (ZERO atomics on `post`).
 // grid (17, 5, 1), block 128
-extern "C" __global__ void __launch_bounds__(128) hc_down_inject_mma_t8(
+extern "C" __global__ void __launch_bounds__(128, 4) hc_down_inject_mma_t8(
     const uint16_t* __restrict__ normed_bf16, // [T, 8192] bf16
     const uint16_t* __restrict__ w_down,      // [256, 8192] bf16
     const uint16_t* __restrict__ w_inject,    // [4, 8192] bf16 or nullptr
@@ -605,12 +604,13 @@ extern "C" __global__ void __launch_bounds__(128) hc_down_inject_mma_t8(
     const int lane = tid & 31;
     const int gid = lane >> 2;        // 0..7
     const int tig = lane & 3;         // 0..3
-    const int k_tiles = HCD >> 4;     // 512
+    const int k_chunks = HCD >> 5;    // 256 chunks of 32 BF16
 
     // Handle 4 `w_inject` rows in 1 block (tile_m == 16, split_blk == 0) with 4 Split-K warps, ZERO atomics!
     if (tile_m == (LR >> 4)) {
         if (split_blk != 0 || !w_inject || !post) return;
         __shared__ float sh_inj[4][4][8];
+        const int k_tiles = HCD >> 4;
         float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
         const bool valid_lo = (gid < HC);
         for (int kb = warp; kb < k_tiles; kb += 4) {
@@ -618,14 +618,14 @@ extern "C" __global__ void __launch_bounds__(128) hc_down_inject_mma_t8(
             uint32_t a0 = 0u, a1 = 0u, a2 = 0u, a3 = 0u;
             if (valid_lo) {
                 const uint32_t* wp = reinterpret_cast<const uint32_t*>(w_inject + (size_t)gid * HCD + k0);
-                a0 = wp[tig];
-                a2 = wp[tig + 4];
+                a0 = __ldg(wp + tig);
+                a2 = __ldg(wp + tig + 4);
             }
             uint32_t b0 = 0u, b1 = 0u;
             if (gid < T) {
                 const uint32_t* xp = reinterpret_cast<const uint32_t*>(normed_bf16 + (size_t)gid * HCD + k0);
-                b0 = xp[tig];
-                b1 = xp[tig + 4];
+                b0 = __ldg(xp + tig);
+                b1 = __ldg(xp + tig + 4);
             }
             asm volatile(
                 "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
@@ -650,34 +650,69 @@ extern "C" __global__ void __launch_bounds__(128) hc_down_inject_mma_t8(
         return;
     }
 
-    // Main 16-row `w_down` tile with (gridDim.y * 4)-way Split-K via BF16 Tensor Cores!
-    __shared__ float sh_red[4][16][8];
+    // Main 16-row `w_down` tile: double-buffered `cp.async.cg` + zero-bank-conflict `ldmatrix.x4`!
+    __shared__ __align__(16) uint16_t s_w[4][2][16][40]; // 10 KB
+    __shared__ float sh_red[4][16][8];                    // 2 KB
     const int n_splits_tot = gridDim.y * 4;
     const int ks = split_blk * 4 + warp;
-    const int r_lo = tile_m * 16 + gid;
-    const int r_hi = r_lo + 8;
+    const int r_base = tile_m * 16;
+
+    const int ld_row0 = lane >> 2;        // 0..7
+    const int ld_col  = (lane & 3) * 8;   // 0, 8, 16, 24 (4 consecutive lanes -> 64B coalesced!)
+    const int m_row   = (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int m_col   = 8 * (lane >> 4);
+    const uint16_t* x_row = (gid < T) ? (normed_bf16 + (size_t)gid * HCD) : nullptr;
+
+    auto issue_chunk = [&](int kc, int stage) {
+        const int k0 = kc << 5;
+        cp_async16_cg(&s_w[warp][stage][ld_row0][ld_col],
+                      w_down + (size_t)(r_base + ld_row0) * HCD + k0 + ld_col);
+        cp_async16_cg(&s_w[warp][stage][ld_row0 + 8][ld_col],
+                      w_down + (size_t)(r_base + ld_row0 + 8) * HCD + k0 + ld_col);
+        cp_async_commit();
+    };
 
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
-    for (int kb = ks; kb < k_tiles; kb += n_splits_tot) {
-        const int k0 = kb << 4;
-        const uint32_t* wp0 = reinterpret_cast<const uint32_t*>(w_down + (size_t)r_lo * HCD + k0);
-        const uint32_t* wp1 = reinterpret_cast<const uint32_t*>(w_down + (size_t)r_hi * HCD + k0);
-        const uint32_t a0 = wp0[tig];
-        const uint32_t a2 = wp0[tig + 4];
-        const uint32_t a1 = wp1[tig];
-        const uint32_t a3 = wp1[tig + 4];
-        uint32_t b0 = 0u, b1 = 0u;
-        if (gid < T) {
-            const uint32_t* xp = reinterpret_cast<const uint32_t*>(normed_bf16 + (size_t)gid * HCD + k0);
-            b0 = xp[tig];
-            b1 = xp[tig + 4];
+    if (ks < k_chunks) {
+        issue_chunk(ks, 0);
+        int step = 0;
+        for (int kc = ks; kc < k_chunks; kc += n_splits_tot, ++step) {
+            const int cur = step & 1;
+            const int nxt = cur ^ 1;
+            const int kc_next = kc + n_splits_tot;
+            if (kc_next < k_chunks) {
+                issue_chunk(kc_next, nxt);
+                cp_async_wait<1>();
+            } else {
+                cp_async_wait<0>();
+            }
+            __syncwarp();
+
+            const int k0 = kc << 5;
+            uint32_t a[4];
+            uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
+            if (x_row) {
+                const uint32_t* xp = reinterpret_cast<const uint32_t*>(x_row + k0);
+                b0 = __ldg(xp + tig);
+                b1 = __ldg(xp + tig + 4);
+                b2 = __ldg(xp + tig + 8);
+                b3 = __ldg(xp + tig + 12);
+            }
+            ldmatrix_x4(a, &s_w[warp][cur][m_row][m_col]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+            );
+            ldmatrix_x4(a, &s_w[warp][cur][m_row][16 + m_col]);
+            asm volatile(
+                "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+                "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+                : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b2), "r"(b3)
+            );
         }
-        asm volatile(
-            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
-            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
-            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
-        );
     }
 
     sh_red[warp][gid][tig * 2]         = d0;
@@ -690,17 +725,16 @@ extern "C" __global__ void __launch_bounds__(128) hc_down_inject_mma_t8(
     const int t = tid & 7;   // 0..7
     if (t < T) {
         const float s = sh_red[0][rl][t] + sh_red[1][rl][t] + sh_red[2][rl][t] + sh_red[3][rl][t];
-        atomicAdd(&lo[(size_t)t * LR + tile_m * 16 + rl], s);
+        atomicAdd(&lo[(size_t)t * LR + r_base + rl], s);
     }
 }
 
 // SM86 BF16 Tensor Core `hc_up_mix` for `T in 2..=8` (speculative verify!):
-//   - Stages `lo[0..T, 0..256]` into 4 KB `s_lo_bf16[8][256]` while applying `silu(v * 0.25)` on the fly!
-//   - 4 warps = 4 streams `c = 0..3`, each warp computes 16 consecutive dims `d` x ALL 8 tokens in
-//     16 `mma.sync.m16n8k16.bf16` instructions (ZERO warp shuffles!), applies `sigmoid * normed`,
-//     and sums across the 4 streams into `mixed[t, d]`!
+//   - Double-buffered 128-bit coalesced `cp.async.cg` + zero-bank-conflict `ldmatrix.x4` on `w_up`!
+//   - 4 warps = 4 streams `c = 0..3`, staging `lo` into `s_lo_bf16[8][256]` (4 KB) while streaming
+//     `w_up` chunks of 32 BF16 (64B coalesced/row) through SMEM (10 KB -> 4+ CTAs/SM!).
 // grid (D / 16 = 128), block 128
-extern "C" __global__ void __launch_bounds__(128) hc_up_mix_mma_t8(
+extern "C" __global__ void __launch_bounds__(128, 4) hc_up_mix_mma_t8(
     const float* __restrict__ lo,      // [T, 256] f32 (raw dot products from hc_down_inject_mma_t8!)
     const float* __restrict__ normed,  // [T, 4, D] f32
     const uint16_t* __restrict__ w_up, // [4 * D, 256] bf16
@@ -710,8 +744,9 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix_mma_t8(
     int LR,
     int HC
 ) {
-    __shared__ uint16_t s_lo_bf16[8][256];
-    __shared__ float sh_mix[4][16][8];
+    __shared__ __align__(16) uint16_t s_lo_bf16[8][256]; // 4 KB
+    __shared__ __align__(16) uint16_t s_w[4][2][16][40]; // 10 KB
+    __shared__ float sh_mix[4][16][8];                   // 2 KB
     const int tid = threadIdx.x;
     const int warp = tid >> 5; // 0..3 = stream c!
     const int lane = tid & 31;
@@ -720,7 +755,23 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix_mma_t8(
     const int d0_blk = blockIdx.x * 16;
     const float inv_hc = 1.0f / (float)HC;
 
-    // Cooperatively load & activate `silu(lo * 0.25)` -> BF16 into 4 KB shared memory!
+    const int r_base = warp * D + d0_blk;
+    const int ld_row0 = lane >> 2;        // 0..7
+    const int ld_col  = (lane & 3) * 8;   // 0, 8, 16, 24
+    const int m_row   = (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int m_col   = 8 * (lane >> 4);
+
+    auto issue_chunk = [&](int kc, int stage) {
+        const int k0 = kc << 5;
+        cp_async16_cg(&s_w[warp][stage][ld_row0][ld_col],
+                      w_up + (size_t)(r_base + ld_row0) * 256 + k0 + ld_col);
+        cp_async16_cg(&s_w[warp][stage][ld_row0 + 8][ld_col],
+                      w_up + (size_t)(r_base + ld_row0 + 8) * 256 + k0 + ld_col);
+        cp_async_commit();
+    };
+
+    // Overlap first `w_up` prefetch with cooperative `silu(lo * 0.25)` -> BF16 staging!
+    issue_chunk(0, 0);
     for (int idx = tid; idx < T * 256; idx += 128) {
         const int t = idx >> 8;
         const int r = idx & 255;
@@ -728,30 +779,43 @@ extern "C" __global__ void __launch_bounds__(128) hc_up_mix_mma_t8(
     }
     __syncthreads();
 
-    const int r_lo = warp * D + d0_blk + gid;
-    const int r_hi = r_lo + 8;
     float d0 = 0.0f, d1 = 0.0f, d2 = 0.0f, d3 = 0.0f;
 
 #pragma unroll
-    for (int kb = 0; kb < 16; ++kb) {
-        const int k0 = kb << 4;
-        const uint32_t* wp0 = reinterpret_cast<const uint32_t*>(w_up + (size_t)r_lo * 256 + k0);
-        const uint32_t* wp1 = reinterpret_cast<const uint32_t*>(w_up + (size_t)r_hi * 256 + k0);
-        const uint32_t a0 = wp0[tig];
-        const uint32_t a2 = wp0[tig + 4];
-        const uint32_t a1 = wp1[tig];
-        const uint32_t a3 = wp1[tig + 4];
-        uint32_t b0 = 0u, b1 = 0u;
+    for (int kc = 0; kc < 8; ++kc) {
+        const int cur = kc & 1;
+        const int nxt = cur ^ 1;
+        if (kc + 1 < 8) {
+            issue_chunk(kc + 1, nxt);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncwarp();
+
+        const int k0 = kc << 5;
+        uint32_t a[4];
+        uint32_t b0 = 0u, b1 = 0u, b2 = 0u, b3 = 0u;
         if (gid < T) {
             const uint32_t* xp = reinterpret_cast<const uint32_t*>(&s_lo_bf16[gid][k0]);
             b0 = xp[tig];
             b1 = xp[tig + 4];
+            b2 = xp[tig + 8];
+            b3 = xp[tig + 12];
         }
+        ldmatrix_x4(a, &s_w[warp][cur][m_row][m_col]);
         asm volatile(
             "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
             "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
             : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
-            : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1)
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b0), "r"(b1)
+        );
+        ldmatrix_x4(a, &s_w[warp][cur][m_row][16 + m_col]);
+        asm volatile(
+            "mma.sync.aligned.m16n8k16.row.col.f32.bf16.bf16.f32 "
+            "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+            : "+f"(d0), "+f"(d1), "+f"(d2), "+f"(d3)
+            : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b2), "r"(b3)
         );
     }
 

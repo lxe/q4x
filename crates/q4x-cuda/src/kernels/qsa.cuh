@@ -520,6 +520,133 @@ extern "C" __global__ void qsa_indexer_score(
     }
 }
 
+// Indexer Step 3 (Tensor Core Fast Path, T >= 4):
+//   Tiles `16 queries x 64 pooled-K blocks` per CTA using SM86 FP16 `mma.sync.m16n8k16` + `ldmatrix.x4`!
+//   Loads `idx_pooled_k[64, 128]` ONCE across all 16 queries x 4 heads (16x less GMEM traffic!).
+// grid (ceil(max_blocks_vis / 64), ceil(T / 16), 1), block 128 (4 warps)
+extern "C" __global__ void __launch_bounds__(128, 3) qsa_indexer_score_tc(
+    const float* __restrict__ iq,            // [T, 4, 128] f32
+    const __half* __restrict__ idx_pooled_k, // [max_blocks, 128] f16
+    float* __restrict__ scores,              // [T, score_stride] f32
+    int pos0,
+    const int* __restrict__ pos_ptr,         // optional device pos0 for CUDA Graph capture
+    int T,
+    int score_stride
+) {
+    if (pos_ptr) pos0 = *pos_ptr;
+    const int t0 = blockIdx.y * 16;
+    const int t_rem = min(16, T - t0);
+    if (t_rem <= 0) return;
+
+    const int max_pos = pos0 + t0 + t_rem - 1;
+    const int max_comp = (max_pos + 1) / QSA_POOL;
+    if (max_comp <= QSA_TOP_BLOCKS) return;
+
+    constexpr int KP = QSA_IDX_HD + 8; // 136 -> 0 bank conflicts for ldmatrix.x4!
+    __shared__ __align__(16) __half s_k[64][KP]; // 17,408 B
+    __shared__ __align__(16) __half s_q[16][KP]; //  4,352 B
+
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const float w_scale = rsqrtf((float)QSA_IDX_HD);
+    const int a_row_ld = (lane & 7) + 8 * ((lane >> 3) & 1);
+    const int a_col_ld = 8 * (lane >> 4);
+    const int b_row_ld = 8 * (lane >> 4) + (lane & 7);
+    const int b_col_ld = 8 * ((lane >> 3) & 1);
+    const uint4 zero4 = make_uint4(0u, 0u, 0u, 0u);
+
+    for (int b0 = (int)blockIdx.x * 64; b0 < max_comp; b0 += (int)gridDim.x * 64) {
+        const int b_rem = min(64, max_comp - b0);
+#pragma unroll
+        for (int pass = 0; pass < 8; ++pass) {
+            const int idx = pass * 128 + tid;
+            const int bi = idx >> 4;
+            const int d8 = (idx & 15) << 3;
+            *reinterpret_cast<uint4*>(&s_k[bi][d8]) = (bi < b_rem)
+                ? __ldg(reinterpret_cast<const uint4*>(idx_pooled_k + (size_t)(b0 + bi) * QSA_IDX_HD + d8))
+                : zero4;
+        }
+
+        float tot0[4] = {}, tot1[4] = {};
+
+#pragma unroll
+        for (int h = 0; h < QSA_IDX_NH; ++h) {
+#pragma unroll
+            for (int pass = 0; pass < 4; ++pass) {
+                const int idx = pass * 128 + tid;
+                const int ti = idx >> 5;
+                const int d4 = (idx & 31) << 2;
+                if (ti < t_rem) {
+                    const float4 qv = __ldg(reinterpret_cast<const float4*>(
+                        iq + ((size_t)(t0 + ti) * QSA_IDX_NH + h) * QSA_IDX_HD + d4));
+                    const __half2 h0 = __floats2half2_rn(qv.x * w_scale, qv.y * w_scale);
+                    const __half2 h1 = __floats2half2_rn(qv.z * w_scale, qv.w * w_scale);
+                    *reinterpret_cast<uint2*>(&s_q[ti][d4]) = make_uint2(
+                        *reinterpret_cast<const uint32_t*>(&h0),
+                        *reinterpret_cast<const uint32_t*>(&h1));
+                } else {
+                    *reinterpret_cast<uint2*>(&s_q[ti][d4]) = make_uint2(0u, 0u);
+                }
+            }
+            __syncthreads();
+
+            float c0[4] = {}, c1[4] = {};
+#pragma unroll
+            for (int kk = 0; kk < QSA_IDX_HD / 16; ++kk) {
+                uint32_t a[4], b[4];
+                ldmatrix_x4(a, &s_q[a_row_ld][16 * kk + a_col_ld]);
+                ldmatrix_x4(b, &s_k[warp * 16 + b_row_ld][16 * kk + b_col_ld]);
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c0[0]), "+f"(c0[1]), "+f"(c0[2]), "+f"(c0[3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[0]), "r"(b[1])
+                );
+                asm volatile(
+                    "mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 "
+                    "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%0,%1,%2,%3};\n"
+                    : "+f"(c1[0]), "+f"(c1[1]), "+f"(c1[2]), "+f"(c1[3])
+                    : "r"(a[0]), "r"(a[1]), "r"(a[2]), "r"(a[3]), "r"(b[2]), "r"(b[3])
+                );
+            }
+#pragma unroll
+            for (int q = 0; q < 4; ++q) {
+                tot0[q] += fmaxf(c0[q], 0.0f);
+                tot1[q] += fmaxf(c1[q], 0.0f);
+            }
+            __syncthreads();
+        }
+
+        const int t_lo = t0 + gid;
+        const int t_hi = t0 + gid + 8;
+        const int b_base = b0 + warp * 16 + tig * 2;
+
+        if (t_lo < T) {
+            const int nc = (pos0 + t_lo + 1) / QSA_POOL;
+            if (nc > QSA_TOP_BLOCKS) {
+                float* dst = scores + (size_t)t_lo * score_stride;
+                if (b_base < nc)     dst[b_base]     = tot0[0];
+                if (b_base + 1 < nc) dst[b_base + 1] = tot0[1];
+                if (b_base + 8 < nc) dst[b_base + 8] = tot1[0];
+                if (b_base + 9 < nc) dst[b_base + 9] = tot1[1];
+            }
+        }
+        if (t_hi < T) {
+            const int nc = (pos0 + t_hi + 1) / QSA_POOL;
+            if (nc > QSA_TOP_BLOCKS) {
+                float* dst = scores + (size_t)t_hi * score_stride;
+                if (b_base < nc)     dst[b_base]     = tot0[2];
+                if (b_base + 1 < nc) dst[b_base + 1] = tot0[3];
+                if (b_base + 8 < nc) dst[b_base + 8] = tot1[2];
+                if (b_base + 9 < nc) dst[b_base + 9] = tot1[3];
+            }
+        }
+    }
+}
+
 // Indexer Step 4: Radix-select top-512 blocks (scores >= 0, so IEEE-754 float bits order identically
 // to uint32!) + emit sorted token positions `sel_pos[t, 0..n_sel]` including incomplete tail.
 // Sets `n_sel[t] = -1` when `n_comp <= 512` (dense attention over `0..=pos`).

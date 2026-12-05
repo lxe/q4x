@@ -152,15 +152,20 @@ struct Kernels {
     ple_history_advance: Kernel,
     gdn_conv1d_silu: Kernel,
     gdn_conv1d_silu_l2norm: Kernel,
+    gdn_conv1d_silu_l2norm_prefill: Kernel,
+    gdn_conv_hist_update: Kernel,
     gdn_l2norm_qk: Kernel,
     gdn_recurrent_f16: Kernel,
-    gdn_keyhead_f16: Kernel,
+    gdn_prefill_wy_prep: Kernel,
+    gdn_prefill_wy_scan: Kernel,
+    rollback_gdn_ple_batched: Kernel,
     gdn_gated_rmsnorm_sigmoid: Kernel,
     qsa_prep_q: Kernel,
     qsa_append_kv: Kernel,
     qsa_indexer_prep_qk: Kernel,
     qsa_indexer_pool_blocks: Kernel,
     qsa_indexer_score: Kernel,
+    qsa_indexer_score_tc: Kernel,
     qsa_indexer_select: Kernel,
     qsa_attn_splitkv: Kernel,
     qsa_attn_reduce_gate: Kernel,
@@ -184,6 +189,7 @@ struct Kernels {
     gemv_bf16_aux1_k2048: Kernel,
     gemv_q8r_subset_dp4a: Kernel,
     gemv_q8r_subset_mma_t8: Kernel,
+    gemv_q8r_subset_mma_argmax_t8: Kernel,
     gemv_bf16: Kernel,
     gemv_int4_g128: Kernel,
     dequant_q8r_f16: Kernel,
@@ -225,6 +231,7 @@ struct Kernels {
     df2_block_attn: Kernel,
     df2_block_attn_reduce: Kernel,
     df2_tap_streams_mean: Kernel,
+    df2_init_block_embed: Kernel,
 }
 
 impl Kernels {
@@ -257,15 +264,20 @@ impl Kernels {
             ple_history_advance: g.kernel("ple_history_advance")?,
             gdn_conv1d_silu: g.kernel("gdn_conv1d_silu")?,
             gdn_conv1d_silu_l2norm: g.kernel("gdn_conv1d_silu_l2norm")?,
+            gdn_conv1d_silu_l2norm_prefill: g.kernel("gdn_conv1d_silu_l2norm_prefill")?,
+            gdn_conv_hist_update: g.kernel("gdn_conv_hist_update")?,
             gdn_l2norm_qk: g.kernel("gdn_l2norm_qk")?,
             gdn_recurrent_f16: g.kernel("gdn_recurrent_f16")?,
-            gdn_keyhead_f16: g.kernel("gdn_keyhead_f16")?,
+            gdn_prefill_wy_prep: g.kernel("gdn_prefill_wy_prep")?,
+            gdn_prefill_wy_scan: g.kernel("gdn_prefill_wy_scan")?,
+            rollback_gdn_ple_batched: g.kernel("rollback_gdn_ple_batched")?,
             gdn_gated_rmsnorm_sigmoid: g.kernel("gdn_gated_rmsnorm_sigmoid")?,
             qsa_prep_q: g.kernel("qsa_prep_q")?,
             qsa_append_kv: g.kernel("qsa_append_kv")?,
             qsa_indexer_prep_qk: g.kernel("qsa_indexer_prep_qk")?,
             qsa_indexer_pool_blocks: g.kernel("qsa_indexer_pool_blocks")?,
             qsa_indexer_score: g.kernel("qsa_indexer_score")?,
+            qsa_indexer_score_tc: g.kernel("qsa_indexer_score_tc")?,
             qsa_indexer_select: g.kernel("qsa_indexer_select")?,
             qsa_attn_splitkv: g.kernel("qsa_attn_splitkv")?,
             qsa_attn_reduce_gate: g.kernel("qsa_attn_reduce_gate")?,
@@ -289,6 +301,7 @@ impl Kernels {
             gemv_bf16_aux1_k2048: g.kernel("gemv_bf16_aux1_k2048")?,
             gemv_q8r_subset_dp4a: g.kernel("gemv_q8r_subset_dp4a")?,
             gemv_q8r_subset_mma_t8: g.kernel("gemv_q8r_subset_mma_t8")?,
+            gemv_q8r_subset_mma_argmax_t8: g.kernel("gemv_q8r_subset_mma_argmax_t8")?,
             gemv_bf16: g.kernel("gemv_bf16")?,
             gemv_int4_g128: g.kernel("gemv_int4_g128")?,
             dequant_q8r_f16: g.kernel("dequant_q8r_f16")?,
@@ -330,6 +343,7 @@ impl Kernels {
             df2_block_attn: g.kernel("df2_block_attn")?,
             df2_block_attn_reduce: g.kernel("df2_block_attn_reduce")?,
             df2_tap_streams_mean: g.kernel("df2_tap_streams_mean")?,
+            df2_init_block_embed: g.kernel("df2_init_block_embed")?,
         })
     }
 }
@@ -741,6 +755,8 @@ pub struct Q4xEngine {
     embed_stage: HostBuf,
     ple_stage: HostBuf,
     pos_stage: HostBuf,
+    /// Pre-uploaded `<|MASK|>` BF16 embedding on GPU0 for 1-token DFlash2 HtoD init
+    df2_mask_embed_bf16: Option<Buf>,
     last_logits: Option<Vec<f32>>,
     last_stream_row: usize,
     profile: bool,
@@ -839,6 +855,15 @@ impl Q4xEngine {
             ..Default::default()
         };
 
+        let df2_mask_embed_bf16 = if let Some(df2) = &weights.dflash2 {
+            let mask_id = df2.cfg.dflash_config.mask_token_id;
+            let mut m_u16 = Vec::with_capacity(HIDDEN_DIM);
+            weights.host.gather_embed_bf16(&[mask_id], &mut m_u16)?;
+            Some(gpu0.upload(&m_u16)?)
+        } else {
+            None
+        };
+
         let embed_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
         let ple_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
         let pos_stage = HostBuf::new(64, false)?;
@@ -860,6 +885,7 @@ impl Q4xEngine {
             embed_stage,
             ple_stage,
             pos_stage,
+            df2_mask_embed_bf16,
             last_logits: None,
             last_stream_row: 0,
             profile,
@@ -1072,9 +1098,10 @@ impl Q4xEngine {
                     draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 3, 6);
                 }
                 SpecMode::Dflash2 => {
-                    // HyperQwen principle: check zero-cost exact n-gram lookup first on verbatim/code spans!
+                    // Only short-circuit DFlash2 on long verbatim n-gram spans (>= 5 tokens)
+                    // so short 2-4 token coincidences never throw away a 7-token DFlash2 block!
                     draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 4, 8);
-                    if draft.len() < 2 && self.weights.dflash2.is_some() {
+                    if draft.len() < 5 && self.weights.dflash2.is_some() {
                         draft = self.draft_dflash2(last_token, max_k.min(7))?;
                     }
                 }
@@ -1237,8 +1264,15 @@ impl Q4xEngine {
         {
             self.mtp_ingest_kv(&emitted[..n_acc], self.s0.streams.ptr, pos_before)?;
         }
-        self.state
-            .rollback_spec(&self.gpu0, self.gpu1.as_ref(), pos_before, n_keep, m)?;
+        self.state.rollback_spec_batched(
+            &self.gpu0,
+            self.k0.rollback_gdn_ple_batched,
+            self.gpu1.as_ref(),
+            self.k1.as_ref().map(|k| k.rollback_gdn_ple_batched),
+            pos_before,
+            n_keep,
+            m,
+        )?;
         let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
 
         if self.profile && self.stats.spec_steps < 10 {
@@ -1388,6 +1422,29 @@ impl Q4xEngine {
                 } else {
                     Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.layers[l].attn_hc, t_len, eps)?;
                 }
+                if l > 0 {
+                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
+                        let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
+                        let dst = if is_pp2 {
+                            self.xch.as_ref().unwrap().pp_df2_taps_dev()
+                        } else {
+                            self.s0.df2_taps.ptr
+                        };
+                        self.gpu0.launch(
+                            self.k0.df2_tap_streams_mean,
+                            ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(self.s0.mixed.ptr),
+                                Arg::P(dst),
+                                Arg::I(slot_idx as i32),
+                                Arg::I(HIDDEN_DIM as i32),
+                                Arg::I(1),
+                            ],
+                        )?;
+                    }
+                }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn[l].as_ref().unwrap();
@@ -1430,6 +1487,25 @@ impl Q4xEngine {
                 } else {
                     Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps)?;
                 }
+                if l > 0 {
+                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
+                        if self.cfg.topology == Topology::Pp2 && self.xch.is_some() {
+                            g1.launch(
+                                k1.df2_tap_streams_mean,
+                                ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                                256,
+                                0,
+                                &[
+                                    Arg::P(s1.mixed.ptr),
+                                    Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
+                                    Arg::I(slot_idx as i32),
+                                    Arg::I(HIDDEN_DIM as i32),
+                                    Arg::I(1),
+                                ],
+                            )?;
+                        }
+                    }
+                }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn[l].as_ref().unwrap();
@@ -1467,47 +1543,6 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps)?;
                 next_norm_fused = can_fuse_next_norm;
-            }
-
-            if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l) {
-                let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
-                if dense_gpu == 0 {
-                    let dst = if is_pp2 {
-                        self.xch.as_ref().unwrap().pp_df2_taps_dev()
-                    } else {
-                        self.s0.df2_taps.ptr
-                    };
-                    self.gpu0.launch(
-                        self.k0.df2_tap_streams_mean,
-                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(self.s0.streams.ptr),
-                            Arg::P(dst),
-                            Arg::I(slot_idx as i32),
-                            Arg::I(HIDDEN_DIM as i32),
-                            Arg::I(4),
-                        ],
-                    )?;
-                } else if is_pp2 {
-                    let g1 = self.gpu1.as_ref().unwrap();
-                    let k1 = self.k1.as_ref().unwrap();
-                    let s1 = self.s1_full.as_ref().unwrap();
-                    g1.launch(
-                        k1.df2_tap_streams_mean,
-                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(s1.streams.ptr),
-                            Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
-                            Arg::I(slot_idx as i32),
-                            Arg::I(HIDDEN_DIM as i32),
-                            Arg::I(4),
-                        ],
-                    )?;
-                }
             }
         }
 
@@ -1847,6 +1882,29 @@ impl Q4xEngine {
                     p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
                     p_t = Instant::now();
                 }
+                if l > 0 {
+                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
+                        let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
+                        let dst = if is_pp2 {
+                            self.xch.as_ref().unwrap().pp_df2_taps_dev()
+                        } else {
+                            self.s0.df2_taps.ptr
+                        };
+                        self.gpu0.launch(
+                            self.k0.df2_tap_streams_mean,
+                            ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(self.s0.mixed.ptr),
+                                Arg::P(dst),
+                                Arg::I(slot_idx as i32),
+                                Arg::I(HIDDEN_DIM as i32),
+                                Arg::I(1),
+                            ],
+                        )?;
+                    }
+                }
                 if let Some(d) = debug.as_deref_mut() {
                     if l == 0 {
                         d.layer0_attn_in = self.gpu0.download(self.s0.mixed.ptr, t_len * HIDDEN_DIM)?;
@@ -1919,6 +1977,29 @@ impl Q4xEngine {
                     p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
                     p_t = Instant::now();
                 }
+                if l > 0 {
+                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
+                        let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
+                        let dst = if is_pp2 {
+                            self.xch.as_ref().unwrap().pp_df2_taps_dev()
+                        } else {
+                            self.s0.df2_taps.ptr
+                        };
+                        self.gpu0.launch(
+                            self.k0.df2_tap_streams_mean,
+                            ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(self.s0.mixed.ptr),
+                                Arg::P(dst),
+                                Arg::I(slot_idx as i32),
+                                Arg::I(HIDDEN_DIM as i32),
+                                Arg::I(1),
+                            ],
+                        )?;
+                    }
+                }
 
                 // --- MoE + Shared Expert + Fused HC combine (+ next layer's HC norm!) ---
                 let next_hc = if can_fuse_next_norm { Some(l + 1) } else { None };
@@ -1939,6 +2020,25 @@ impl Q4xEngine {
                 } else {
                     Self::run_hc_mix(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps)?;
                 }
+                if l > 0 {
+                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
+                        if self.cfg.topology == Topology::Pp2 && self.xch.is_some() {
+                            g1.launch(
+                                k1.df2_tap_streams_mean,
+                                ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
+                                256,
+                                0,
+                                &[
+                                    Arg::P(s1.mixed.ptr),
+                                    Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
+                                    Arg::I(slot_idx as i32),
+                                    Arg::I(HIDDEN_DIM as i32),
+                                    Arg::I(1),
+                                ],
+                            )?;
+                        }
+                    }
+                }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn[l].as_ref().unwrap();
@@ -1957,48 +2057,6 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps)?;
                 next_norm_fused = can_fuse_next_norm;
-            }
-
-            // Capture DFlash2 target hidden states if hooked on this layer (SingleGpu, ExpertSplit, and PP2!)
-            if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l) {
-                let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
-                if dense_gpu == 0 {
-                    let dst = if is_pp2 {
-                        self.xch.as_ref().unwrap().pp_df2_taps_dev()
-                    } else {
-                        self.s0.df2_taps.ptr
-                    };
-                    self.gpu0.launch(
-                        self.k0.df2_tap_streams_mean,
-                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(self.s0.streams.ptr),
-                            Arg::P(dst),
-                            Arg::I(slot_idx as i32),
-                            Arg::I(HIDDEN_DIM as i32),
-                            Arg::I(4),
-                        ],
-                    )?;
-                } else if is_pp2 {
-                    let g1 = self.gpu1.as_ref().unwrap();
-                    let k1 = self.k1.as_ref().unwrap();
-                    let s1 = self.s1_full.as_ref().unwrap();
-                    g1.launch(
-                        k1.df2_tap_streams_mean,
-                        ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
-                        256,
-                        0,
-                        &[
-                            Arg::P(s1.streams.ptr),
-                            Arg::P(self.xch.as_ref().unwrap().pp_df2_taps_dev()),
-                            Arg::I(slot_idx as i32),
-                            Arg::I(HIDDEN_DIM as i32),
-                            Arg::I(4),
-                        ],
-                    )?;
-                }
             }
 
             // Debug layer output captures
@@ -2156,14 +2214,13 @@ impl Q4xEngine {
                             ],
                         )?;
                     }
-                    // For rows <= 2048 (`out_proj`, `o_proj`, `shared_down`) or huge `lm_head` (`rows >= 32768`),
-                    // 100%-coalesced `int4` 512B/warp `gemv_q8r_dp4a_t8` saturates ~750-820 GB/s HBM (2x faster
-                    // than 16B half-sector MMA loads on `out_proj` & `lm_head`!).
-                    if (2..=8).contains(&t_len) && rows > 2048 && rows < 32768 {
+                    // 4-warp double-buffered 128-bit `cp.async.cg` INT8 Tensor Core MMA for `rows >= 2048, cols >= 2048`
+                    // (accelerates `out_proj`, `o_proj`, `lm_head`, and all large projections at `M = 2..=8`!).
+                    if (2..=8).contains(&t_len) && rows >= 2048 && cols >= 2048 {
                         gpu.launch(
                             k.gemv_q8r_mma_t8,
                             ((rows as u32).div_ceil(16), 1, 1),
-                            64,
+                            128,
                             0,
                             &[
                                 Arg::P(qs.ptr),
@@ -3049,7 +3106,7 @@ impl Q4xEngine {
                     gpu.launch(
                         k.gemv_q8r_dual_mma_t8,
                         (grid_x, 1, 1),
-                        64,
+                        128,
                         0,
                         &[
                             Arg::P(qs_a.ptr),
@@ -3121,28 +3178,38 @@ impl Q4xEngine {
             )?;
         }
 
-        // Fused Conv1d + SiLU + Per-Head L2-Norm on Q/K (kills `gdn_l2norm_qk` launch + 4096*T HBM round-trip!)
-        gpu.launch(
-            k.gdn_conv1d_silu_l2norm,
-            ((GDN_CONV_CH / GDN_HD) as u32, 1, 1),
-            GDN_HD as u32,
-            0,
-            &[
-                Arg::P(sc.gdn_qkv.ptr),
-                Arg::P(w.conv1d.ptr),
-                Arg::P(st.conv_hist.ptr),
-                Arg::P(sc.gdn_qkv_conv.ptr),
-                Arg::P(if save_spec_snap { st.snap_conv.ptr } else { 0 }),
-                Arg::I(t_len as i32),
-                Arg::F(eps),
-            ],
-        )?;
-
         if t_len >= 16 && !save_spec_snap {
-            // High-throughput Key-Head Grouped prefill kernel (16 K-heads x 8 col-blocks = 128 CTAs!)
+            // Parallel Conv1d + SiLU + L2-norm across T (kills serial 2048-tok loop: 49 ms -> ~1.5 ms!)
             gpu.launch(
-                k.gdn_keyhead_f16,
-                (((GDN_NV / 2) * 8) as u32, 1, 1),
+                k.gdn_conv1d_silu_l2norm_prefill,
+                ((t_len as u32).div_ceil(8), (GDN_CONV_CH / GDN_HD) as u32, 1),
+                GDN_HD as u32,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv.ptr),
+                    Arg::P(w.conv1d.ptr),
+                    Arg::P(st.conv_hist.ptr),
+                    Arg::P(sc.gdn_qkv_conv.ptr),
+                    Arg::I(t_len as i32),
+                    Arg::F(eps),
+                ],
+            )?;
+            gpu.launch(
+                k.gdn_conv_hist_update,
+                ((GDN_CONV_CH as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv.ptr),
+                    Arg::P(st.conv_hist.ptr),
+                    Arg::I(t_len as i32),
+                ],
+            )?;
+            // 2-Stage Tensor-Core Chunk-32 Split-FP16 WY GDN Prefill (uses 40 MB w_dequant_f16 scratch!)
+            let num_chunks = t_len.div_ceil(32);
+            gpu.launch(
+                k.gdn_prefill_wy_prep,
+                ((GDN_NV / 2) as u32, num_chunks as u32, 1),
                 128,
                 0,
                 &[
@@ -3151,15 +3218,46 @@ impl Q4xEngine {
                     Arg::P(sc.gdn_b.ptr),
                     Arg::P(w.a_log.ptr),
                     Arg::P(w.dt_bias.ptr),
+                    Arg::P(sc.w_dequant_f16.ptr),
+                    Arg::I(t_len as i32),
+                    Arg::I(num_chunks as i32),
+                ],
+            )?;
+            gpu.launch(
+                k.gdn_prefill_wy_scan,
+                (GDN_NV as u32, 4, 1),
+                128,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv_conv.ptr),
+                    Arg::P(sc.w_dequant_f16.ptr),
                     Arg::P(st.s_f16.ptr),
                     Arg::P(sc.gdn_o.ptr),
                     Arg::I(t_len as i32),
+                    Arg::I(num_chunks as i32),
                 ],
             )?;
         } else {
+            // Fused Conv1d + SiLU + Per-Head L2-Norm on Q/K (decode / spec verify with optional snapshots)
+            gpu.launch(
+                k.gdn_conv1d_silu_l2norm,
+                ((GDN_CONV_CH / GDN_HD) as u32, 1, 1),
+                GDN_HD as u32,
+                0,
+                &[
+                    Arg::P(sc.gdn_qkv.ptr),
+                    Arg::P(w.conv1d.ptr),
+                    Arg::P(st.conv_hist.ptr),
+                    Arg::P(sc.gdn_qkv_conv.ptr),
+                    Arg::P(if save_spec_snap { st.snap_conv.ptr } else { 0 }),
+                    Arg::I(t_len as i32),
+                    Arg::F(eps),
+                ],
+            )?;
+            // Zero-SMEM, Zero-Barrier vectorized FP16-state GDN recurrence + streaming CS snapshots!
             gpu.launch(
                 k.gdn_recurrent_f16,
-                ((GDN_NV * 4) as u32, 1, 1),
+                (GDN_NV as u32, 16, 1),
                 128,
                 0,
                 &[
@@ -3282,7 +3380,7 @@ impl Q4xEngine {
                     gpu.launch(
                         k.gemv_q8r_triple_mma_t8,
                         (gx, 1, 1),
-                        64,
+                        128,
                         0,
                         &[
                             Arg::P(qs_a.ptr),
@@ -3437,23 +3535,41 @@ impl Q4xEngine {
                 } else {
                     (pos0 + off + sub) / QSA_POOL
                 };
-                // Persistent grid-stride cap (<= 128 blocks in X): avoids launching 163,840 empty
-                // CTAs per step inside 1M-ctx CUDA Graphs when `pos` is only 2K-64K!
-                let score_grid_x = ((score_blocks as u32).div_ceil(128)).min(128);
-                gpu.launch(
-                    k.qsa_indexer_score,
-                    (score_grid_x, sub as u32, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(sc.qsa_idx_q.ptr + (off * 512 * 4) as u64),
-                        Arg::P(st.idx_pooled_k.ptr),
-                        Arg::P(sc.qsa_scores.ptr),
-                        Arg::I((pos0 + off) as i32),
-                        Arg::P(pos_ptr),
-                        Arg::I(max_blocks as i32),
-                    ],
-                )?;
+                if sub >= 4 {
+                    // Tensor-Core QSA Indexer Scoring (16 queries x 64 pooled-K blocks, 16x less GMEM traffic!)
+                    let score_grid_x = ((score_blocks as u32).div_ceil(64)).min(128).max(1);
+                    gpu.launch(
+                        k.qsa_indexer_score_tc,
+                        (score_grid_x, (sub as u32).div_ceil(16), 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(sc.qsa_idx_q.ptr + (off * 512 * 4) as u64),
+                            Arg::P(st.idx_pooled_k.ptr),
+                            Arg::P(sc.qsa_scores.ptr),
+                            Arg::I((pos0 + off) as i32),
+                            Arg::P(pos_ptr),
+                            Arg::I(sub as i32),
+                            Arg::I(max_blocks as i32),
+                        ],
+                    )?;
+                } else {
+                    let score_grid_x = ((score_blocks as u32).div_ceil(128)).min(128).max(1);
+                    gpu.launch(
+                        k.qsa_indexer_score,
+                        (score_grid_x, sub as u32, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(sc.qsa_idx_q.ptr + (off * 512 * 4) as u64),
+                            Arg::P(st.idx_pooled_k.ptr),
+                            Arg::P(sc.qsa_scores.ptr),
+                            Arg::I((pos0 + off) as i32),
+                            Arg::P(pos_ptr),
+                            Arg::I(max_blocks as i32),
+                        ],
+                    )?;
+                }
                 gpu.launch(
                     k.qsa_indexer_select,
                     (sub as u32, 1, 1),
@@ -4260,10 +4376,10 @@ impl Q4xEngine {
             g1.wait_value(route_flag, seq)?;
             let g1_preq = pool1.has_q8 && !pool1.has_trellis && !pool1.has_other_non_trellis;
             if use_q8_xch {
-                let n4 = (sub * HIDDEN_DIM) / 4;
+                let n16 = (sub * HIDDEN_DIM) / 16;
                 g1.launch(
                     k1.moe_unpack_x_q8,
-                    ((n4 as u32).div_ceil(256), 1, 1),
+                    ((n16 as u32).div_ceil(256), 1, 1),
                     256,
                     0,
                     &[
@@ -4727,7 +4843,7 @@ impl Q4xEngine {
                         self.gpu0.launch(
                             self.k0.gemv_q8r_dual_mma_t8,
                             (gx, 1, 1),
-                            64,
+                            128,
                             0,
                             &[
                                 Arg::P(qs_a.ptr),
@@ -4822,31 +4938,55 @@ impl Q4xEngine {
             return Ok(Vec::new());
         }
 
-        let mask_id = df2.cfg.dflash_config.mask_token_id;
-        let mut blk_toks = vec![mask_id; block_size];
-        blk_toks[0] = anchor_token;
+        if let Some(mask_buf) = &self.df2_mask_embed_bf16 {
+            // Fast path: gather & HtoD ONLY the 1 anchor token (4 KB vs 32 KB!), broadcast pre-cached GPU mask!
+            let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
+            self.weights.host.gather_embed_bf16(&[anchor_token], &mut emb_u16)?;
+            self.embed_stage.as_mut_slice::<u16>()[..HIDDEN_DIM].copy_from_slice(&emb_u16);
+            self.gpu0.htod_async(
+                self.s0.embed_bf16.ptr,
+                &self.embed_stage.as_slice::<u16>()[..HIDDEN_DIM],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_init_block_embed,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.embed_bf16.ptr),
+                    Arg::P(mask_buf.ptr),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::I(block_size as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                ],
+            )?;
+        } else {
+            let mask_id = df2.cfg.dflash_config.mask_token_id;
+            let mut blk_toks = vec![mask_id; block_size];
+            blk_toks[0] = anchor_token;
 
-        let mut emb_u16 = Vec::with_capacity(block_size * HIDDEN_DIM);
-        self.weights.host.gather_embed_bf16(&blk_toks, &mut emb_u16)?;
-        {
-            let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
-            dst.copy_from_slice(&emb_u16);
+            let mut emb_u16 = Vec::with_capacity(block_size * HIDDEN_DIM);
+            self.weights.host.gather_embed_bf16(&blk_toks, &mut emb_u16)?;
+            {
+                let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
+                dst.copy_from_slice(&emb_u16);
+            }
+            self.gpu0.htod_async(
+                self.s0.embed_bf16.ptr,
+                &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+            )?;
+            self.gpu0.launch(
+                self.k0.bf16_to_f32_vec,
+                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.embed_bf16.ptr),
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::I((block_size * HIDDEN_DIM) as i32),
+                ],
+            )?;
         }
-        self.gpu0.htod_async(
-            self.s0.embed_bf16.ptr,
-            &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
-        )?;
-        self.gpu0.launch(
-            self.k0.bf16_to_f32_vec,
-            (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(self.s0.embed_bf16.ptr),
-                Arg::P(self.s0.df2_h.ptr),
-                Arg::I((block_size * HIDDEN_DIM) as i32),
-            ],
-        )?;
 
         let eps = df2.cfg.rms_norm_eps as f32;
         let theta = df2.cfg.rope_theta as f32;
@@ -4929,7 +5069,7 @@ impl Q4xEngine {
                 self.gpu0.launch(
                     self.k0.gemv_q8r_triple_mma_t8,
                     (gx, 1, 1),
-                    64,
+                    128,
                     0,
                     &[
                         Arg::P(qs_a.ptr),
@@ -5035,6 +5175,7 @@ impl Q4xEngine {
                     Arg::I(df_st.ring_cap as i32),
                     Arg::I(block_size as i32),
                     Arg::I(df_splits as i32),
+                    Arg::I(if df2.cfg.is_causal { 1 } else { 0 }),
                 ],
             )?;
             self.gpu0.launch(
@@ -5237,6 +5378,7 @@ impl Q4xEngine {
         )?;
 
         let draft_h_ptr = self.s0.df2_norm.ptr + (HIDDEN_DIM * 4) as u64; // skip position 0 (anchor)
+        let mut fused_argmax_done = false;
         let (n_vocab, sub_map): (usize, Option<&[u32]>) =
             if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
                 &self.weights.draft_vocab_ids,
@@ -5259,10 +5401,11 @@ impl Q4xEngine {
                     ],
                 )?;
                 if k_out >= 2 {
+                    // Fused 4-warp cp.async.cg MMA + per-CTA argmax -> skips 1.12 MB logits write + argmax_p1!
                     self.gpu0.launch(
-                        self.k0.gemv_q8r_subset_mma_t8,
-                        ((nv as u32).div_ceil(16), 1, 1),
-                        64,
+                        self.k0.gemv_q8r_subset_mma_argmax_t8,
+                        (128, 1, 1),
+                        128,
                         0,
                         &[
                             Arg::P(qs.ptr),
@@ -5270,12 +5413,15 @@ impl Q4xEngine {
                             Arg::P(dev.ptr),
                             Arg::P(self.s0.act_q8.ptr),
                             Arg::P(self.s0.act_d8.ptr),
-                            Arg::P(self.s0.df2_draft_logits.ptr),
+                            Arg::P(self.s0.samp_bv.ptr),
+                            Arg::P(self.s0.samp_bi.ptr),
                             Arg::I(nv as i32),
                             Arg::I(*cols as i32),
                             Arg::I(k_out as i32),
                         ],
                     )?;
+                    fused_argmax_done = true;
+                    (nv, None)
                 } else {
                     self.gpu0.launch(
                         self.k0.gemv_q8r_subset_dp4a,
@@ -5296,8 +5442,8 @@ impl Q4xEngine {
                             Arg::I(nv as i32),
                         ],
                     )?;
+                    (nv, Some(ids.as_slice()))
                 }
-                (nv, Some(ids.as_slice()))
             } else {
                 Self::run_linear(
                     &self.gpu0,
@@ -5312,18 +5458,20 @@ impl Q4xEngine {
             };
 
         // Fast GPU argmax across all `k_out` draft positions (zero full logits download!)
-        self.gpu0.launch(
-            self.k0.sampler_argmax_p1,
-            (128, k_out as u32, 1),
-            256,
-            0,
-            &[
-                Arg::P(self.s0.df2_draft_logits.ptr),
-                Arg::P(self.s0.samp_bv.ptr),
-                Arg::P(self.s0.samp_bi.ptr),
-                Arg::I(n_vocab as i32),
-            ],
-        )?;
+        if !fused_argmax_done {
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p1,
+                (128, k_out as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_draft_logits.ptr),
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::I(n_vocab as i32),
+                ],
+            )?;
+        }
         self.gpu0.launch(
             self.k0.sampler_argmax_p2,
             (k_out as u32, 1, 1),

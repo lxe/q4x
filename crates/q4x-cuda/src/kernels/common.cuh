@@ -72,6 +72,54 @@ __device__ __forceinline__ float softplusf(float x) {
     return x > 20.0f ? x : log1pf(__expf(x));
 }
 
+// ============================================================================
+// SM86 PTX Helpers: cp.async.cg, ldmatrix.x4, streaming L2-bypass stores
+// ============================================================================
+
+__device__ __forceinline__ uint32_t smem_u32(const void* ptr) {
+    return static_cast<uint32_t>(__cvta_generic_to_shared(ptr));
+}
+
+__device__ __forceinline__ void cp_async16_cg(void* smem_dst, const void* gmem_src) {
+    const uint32_t dst = smem_u32(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16;\n"
+                 :: "r"(dst), "l"(gmem_src) : "memory");
+}
+
+__device__ __forceinline__ void cp_async16_cg_z(void* smem_dst, const void* gmem_src, int src_bytes) {
+    const uint32_t dst = smem_u32(smem_dst);
+    asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n"
+                 :: "r"(dst), "l"(gmem_src), "r"(src_bytes) : "memory");
+}
+
+__device__ __forceinline__ void cp_async_commit() {
+    asm volatile("cp.async.commit_group;\n" ::: "memory");
+}
+
+template <int N>
+__device__ __forceinline__ void cp_async_wait() {
+    asm volatile("cp.async.wait_group %0;\n" :: "n"(N) : "memory");
+}
+
+__device__ __forceinline__ void ldmatrix_x4(uint32_t (&r)[4], const void* smem_ptr) {
+    const uint32_t addr = smem_u32(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void ldmatrix_x4_trans(uint32_t (&r)[4], const void* smem_ptr) {
+    const uint32_t addr = smem_u32(smem_ptr);
+    asm volatile("ldmatrix.sync.aligned.m8n8.x4.trans.shared.b16 {%0,%1,%2,%3}, [%4];\n"
+                 : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3])
+                 : "r"(addr) : "memory");
+}
+
+__device__ __forceinline__ void st_global_cs_u2(void* dst, uint2 v) {
+    asm volatile("st.global.cs.v2.u32 [%0], {%1, %2};\n"
+                 :: "l"(dst), "r"(v.x), "r"(v.y) : "memory");
+}
+
 // Convert f32 [n] -> bf16 [n]
 extern "C" __global__ void f32_to_bf16_vec(const float* __restrict__ src, uint16_t* __restrict__ dst, int n) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;

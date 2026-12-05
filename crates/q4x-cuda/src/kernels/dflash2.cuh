@@ -138,7 +138,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) df2_block_attn(
     int ctx_len,                        // number of context positions in ring (<= window)
     int ring_cap,
     int B,
-    int n_splits
+    int n_splits,
+    int is_causal
 ) {
     __shared__ __align__(16) __half s_q[16][DF2_HD];  // 4 KB
     __shared__ __align__(16) __half s_k[16][DF2_HD];  // 4 KB
@@ -281,11 +282,13 @@ extern "C" __global__ void __launch_bounds__(128, 4) df2_block_attn(
         // 3. Online Softmax across 16 KV tokens (16 threads = 16 Q rows)
         if (tid < 16) {
             const int qi = tid;
+            const int bi = b0 + (qi >> 3);
+            const int k_max_idx = is_causal ? (ctx_len + bi) : (total - 1);
             float row_s[16];
             float rmax = -INFINITY;
 #pragma unroll
             for (int ki = 0; ki < 16; ++ki) {
-                if (qi < q_cnt && ki < k_rem) {
+                if (qi < q_cnt && ki < k_rem && (base + ki) <= k_max_idx) {
                     const float sc = s_scores[0][qi][ki] + s_scores[1][qi][ki]
                                    + s_scores[2][qi][ki] + s_scores[3][qi][ki];
                     row_s[ki] = sc;
@@ -411,4 +414,22 @@ extern "C" __global__ void df2_tap_streams_mean(
     float s = 0.0f;
     for (int c = 0; c < HC; ++c) s += st[c * D];
     taps[(size_t)t * (5 * D) + (size_t)slot_idx * D + d] = s / (float)HC;
+}
+
+// Initialize DFlash2 draft block FP32 hidden state `[B, D]` directly on GPU:
+//   row 0 = `anchor_bf16[D]`, rows 1..B-1 = pre-cached `mask_bf16[D]` (7x less host gather & HtoD!).
+// grid (ceil(B * D / 256)), block 256
+extern "C" __global__ void __launch_bounds__(256) df2_init_block_embed(
+    const uint16_t* __restrict__ anchor_bf16, // [D] bf16
+    const uint16_t* __restrict__ mask_bf16,   // [D] bf16
+    float* __restrict__ out_f32,              // [B, D] f32
+    int B,
+    int D
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * D) return;
+    const int b = idx / D;
+    const int d = idx - b * D;
+    const uint16_t bits = (b == 0) ? anchor_bf16[d] : mask_bf16[d];
+    out_f32[idx] = bf16_to_f32(bits);
 }

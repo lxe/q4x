@@ -252,6 +252,9 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
 // GPU1 Coalesced Block-32 Q8 Unpack from mapped host memory -> GPU1 local `x_f32[T, D]` + local sel/wts!
 // Cuts GPU1 PCIe 3.0 x4 read traffic in HALF (`8.0 MB` -> `4.25 MB`, saving ~100 ms/4K prefill!).
 // grid (ceil((T * D / 4) / 256)), block 256
+// Vectorized 128-bit `uint4` unpack of mapped Q8_0 `xch_x_q8[T, D]` + `xch_x_d[T, D/32]` -> GPU1 local `x_f32[T, D]`
+// with warp-broadcast scales (32x fewer scale PCIe reads over PCIe 3.0 x4!).
+// grid (ceil((T * D / 16) / 256)), block 256
 extern "C" __global__ void __launch_bounds__(256) moe_unpack_x_q8(
     const int8_t* __restrict__ xch_x_q8,
     const __half* __restrict__ xch_x_d,
@@ -271,21 +274,32 @@ extern "C" __global__ void __launch_bounds__(256) moe_unpack_x_q8(
             wts_local[i] = xch_wts[i];
         }
     }
-    const int idx4 = blockIdx.x * 256 + tid;
-    const int n4 = (T * D) >> 2;
-    if (idx4 < n4) {
-        const uint32_t packed = reinterpret_cast<const uint32_t*>(xch_x_q8)[idx4];
-        const float sc = __half2float(xch_x_d[idx4 >> 3]);
-        const int8_t q0 = (int8_t)(packed & 255u);
-        const int8_t q1 = (int8_t)((packed >> 8) & 255u);
-        const int8_t q2 = (int8_t)((packed >> 16) & 255u);
-        const int8_t q3 = (int8_t)(packed >> 24);
-        reinterpret_cast<float4*>(x_f32)[idx4] = make_float4(
-            (float)q0 * sc,
-            (float)q1 * sc,
-            (float)q2 * sc,
-            (float)q3 * sc
-        );
+    // Each thread reads 16 consecutive int8 = 1 uint4 (half of a 32-elem Q8_0 block!) -> 512B/warp coalesced!
+    // Even lanes (lane & 1 == 0) read `xch_x_d[blk]` ONCE and broadcast to odd lane via `__shfl_xor_sync(..., 1)`!
+    const int idx16 = blockIdx.x * 256 + tid;
+    const int n16 = (T * D) >> 4;
+    const int lane = tid & 31;
+    const int blk = idx16 >> 1;
+    float sc = 0.0f;
+    if ((lane & 1) == 0 && idx16 < n16) {
+        sc = __half2float(xch_x_d[blk]);
+    }
+    sc = __shfl_sync(0xffffffffu, sc, lane & ~1);
+
+    if (idx16 < n16) {
+        const uint4 raw = reinterpret_cast<const uint4*>(xch_x_q8)[idx16];
+        const uint32_t ws[4] = {raw.x, raw.y, raw.z, raw.w};
+        float4* dst = reinterpret_cast<float4*>(x_f32) + idx16 * 4;
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const uint32_t p = ws[j];
+            dst[j] = make_float4(
+                (float)(int8_t)(p & 255u) * sc,
+                (float)(int8_t)((p >> 8) & 255u) * sc,
+                (float)(int8_t)((p >> 16) & 255u) * sc,
+                (float)(int8_t)(p >> 24) * sc
+            );
+        }
     }
 }
 
