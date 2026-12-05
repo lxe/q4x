@@ -21,7 +21,7 @@ constexpr int DF2_NKV = 2;
 constexpr int DF2_GQA = DF2_NH / DF2_NKV; // 8
 constexpr int DF2_CONV_GRP = 16;
 
-// Dynamic grouped conv1d (kernel_size = 2, group_size = 16) + optional residual add:
+// Dynamic grouped conv1d (kernel_size = 2, group_size = 16) + optional residual add + optional inline Q8_0 emit!
 //   `out[b, c] = (resid ? resid[b, c] : 0) + sum_{o=0..1, b-o>=0} (base[o*H + c] + dyn[b, o*G + c/16]) * x[b-o, c]`
 // grid (ceil(rows * H / 256)), block 256
 extern "C" __global__ void df2_dyn_conv(
@@ -29,7 +29,9 @@ extern "C" __global__ void df2_dyn_conv(
     const float* __restrict__ dyn,        // [rows, dyn_stride] (offset by 0 for pre, 256 for post)
     const uint16_t* __restrict__ base_bf16, // [2, H] bf16
     const float* __restrict__ resid,      // [rows, H] or nullptr
-    float* __restrict__ out,              // [rows, H]
+    float* __restrict__ out,              // [rows, H] (may be nullptr if out_xq != nullptr)
+    int8_t* __restrict__ out_xq,          // [rows, H] i8 or nullptr
+    float* __restrict__ out_xd,           // [rows, H/32] f32 or nullptr
     int rows,
     int H,
     int dyn_stride,
@@ -49,7 +51,68 @@ extern "C" __global__ void df2_dyn_conv(
                       + dyn[(size_t)b * dyn_stride + dyn_offset + o * groups + (c / DF2_CONV_GRP)];
         acc = fmaf(k, x[(size_t)(b - o) * H + c], acc);
     }
-    out[idx] = resid ? (resid[idx] + acc) : acc;
+    const float val = resid ? (resid[idx] + acc) : acc;
+    if (out) out[idx] = val;
+    if (out_xq) q8_emit_warp(val, out_xq, out_xd, (size_t)idx >> 5);
+}
+
+// Fused DFlash2 Post-Op Dynamic Conv + Residual + Next RMSNorm (+ optional Q8 emit of rows 1..B-1 for draft head!):
+// Kills 10 `rmsnorm_f32_bf16w` launches + 10 `df2_h` HBM round-trips + 1 `quantize_f32_to_q8` launch!
+// grid (B), block 256 (H == 2048: 8 warps x 8 blocks of 32 consecutive channels!)
+extern "C" __global__ void __launch_bounds__(256) df2_dyn_conv_resid_rmsnorm(
+    const float* __restrict__ x,            // [B, 2048]
+    const float* __restrict__ dyn,          // [B, dyn_stride]
+    const uint16_t* __restrict__ base_bf16, // [2, 2048] bf16
+    float* __restrict__ resid_h,            // [B, 2048] in/out
+    const uint16_t* __restrict__ norm_w,    // [2048] bf16
+    float* __restrict__ norm_out,           // [B, 2048] f32
+    int8_t* __restrict__ draft_xq,          // [B-1, 2048] i8 (for b >= 1) or nullptr
+    float* __restrict__ draft_xd,           // [B-1, 64] f32 (for b >= 1) or nullptr
+    int dyn_stride,
+    int dyn_offset,
+    float eps
+) {
+    __shared__ float sh[32];
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    constexpr int H = 2048;
+    constexpr int G = H / DF2_CONV_GRP; // 128
+
+    float h_vals[8];
+    float ss = 0.0f;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = warp * 256 + i * 32 + lane;
+        float acc = 0.0f;
+        {
+            const float k0 = bf16_to_f32(base_bf16[c])
+                           + dyn[(size_t)b * dyn_stride + dyn_offset + (c >> 4)];
+            acc = fmaf(k0, x[(size_t)b * H + c], acc);
+        }
+        if (b > 0) {
+            const float k1 = bf16_to_f32(base_bf16[H + c])
+                           + dyn[(size_t)b * dyn_stride + dyn_offset + G + (c >> 4)];
+            acc = fmaf(k1, x[(size_t)(b - 1) * H + c], acc);
+        }
+        const float hv = resid_h[(size_t)b * H + c] + acc;
+        resid_h[(size_t)b * H + c] = hv;
+        h_vals[i] = hv;
+        ss = fmaf(hv, hv, ss);
+    }
+    ss = block_sum(ss, sh);
+    const float inv = rsqrtf(ss * (1.0f / 2048.0f) + eps);
+    const bool emit_q8 = (draft_xq != nullptr && b >= 1);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int c = warp * 256 + i * 32 + lane;
+        const float y = h_vals[i] * inv * bf16_to_f32(norm_w[c]);
+        norm_out[(size_t)b * H + c] = y;
+        if (emit_q8) {
+            q8_emit_warp(y, draft_xq, draft_xd, ((size_t)(b - 1) * H + c) >> 5);
+        }
+    }
 }
 
 // DFlash2 per-head RMSNorm (weight bias = 0.0 — Qwen3 style!) + full 128-dim split-half RoPE!
@@ -378,13 +441,15 @@ extern "C" __global__ void __launch_bounds__(128, 4) df2_block_attn(
     }
 }
 
-// DFlash2 Split-KV Reduce Pass 2: merges `n_splits` partials into `out[B, 16, 128]`.
+// DFlash2 Split-KV Reduce Pass 2: merges `n_splits` partials into `out[B, 16, 128]` (+ optional inline Q8 emit!).
 // grid (B, DF2_NH = 16), block 128
 extern "C" __global__ void __launch_bounds__(128) df2_block_attn_reduce(
     const float* __restrict__ part_o, // [B, 16, n_splits, 128]
     const float* __restrict__ part_m, // [B, 16, n_splits]
     const float* __restrict__ part_l, // [B, 16, n_splits]
-    float* __restrict__ out,          // [B, 16, 128]
+    float* __restrict__ out,          // [B, 16, 128] (may be nullptr if out_xq != nullptr)
+    int8_t* __restrict__ out_xq,      // [B, 2048] i8 or nullptr
+    float* __restrict__ out_xd,       // [B, 64] f32 or nullptr
     int n_splits
 ) {
     const int b = blockIdx.x;
@@ -405,7 +470,10 @@ extern "C" __global__ void __launch_bounds__(128) df2_block_attn_reduce(
         l_sum += ls * w;
         o_sum = fmaf(part_o[(base_meta + sp) * DF2_HD + d], w, o_sum);
     }
-    out[((size_t)b * DF2_NH + h) * DF2_HD + d] = (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
+    const float val = (l_sum > 0.0f) ? (o_sum / l_sum) : 0.0f;
+    const size_t out_off = ((size_t)b * DF2_NH + h) * DF2_HD + d;
+    if (out) out[out_off] = val;
+    if (out_xq) q8_emit_warp(val, out_xq, out_xd, out_off >> 5);
 }
 
 // Tap mean of 4 HC streams `streams[T, 4, D]` into slot `slot_idx` of `taps[T, 5 * D]`!
@@ -492,15 +560,16 @@ extern "C" __global__ void __launch_bounds__(128) df2_quantize_int4_g128(
     }
 }
 
-// Merge `64 * K` partial top-K candidates from `sampler_topk_p1` (`K <= 32`) into global `cand_ids[T, K]`
-// and `unary_logits[T, K]` (applying optional `row_map`, `output_multiplier`, and `pre_softcap`).
+// Merge `n_blocks * K` partial top-K candidates from `sampler_topk_p1` (64) or `gemv_q8r_subset_mma_topk16_t8` (128)
+// (`K <= 32`) into global `cand_ids[T, K]` and `unary_logits[T, K]`.
 // grid (T), block 256
 extern "C" __global__ void __launch_bounds__(256) df2_topk_merge(
-    const float* __restrict__ part_vals, // [T, 64, K]
-    const int* __restrict__ part_ids,    // [T, 64, K]
-    const int* __restrict__ row_map,     // optional [n_sub] global token ids (nullptr if full vocab)
+    const float* __restrict__ part_vals, // [T, n_blocks, K]
+    const int* __restrict__ part_ids,    // [T, n_blocks, K]
+    const int* __restrict__ row_map,     // optional [n_sub] global token ids (nullptr if full vocab or pre-mapped)
     int* __restrict__ cand_ids_out,      // [T, K]
     float* __restrict__ unary_logits_out,// [T, K]
+    int n_blocks,
     int K,
     float output_multiplier,
     float pre_softcap
@@ -514,7 +583,7 @@ extern "C" __global__ void __launch_bounds__(256) df2_topk_merge(
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;
-    const int total = 64 * K;
+    const int total = n_blocks * K;
 
     float lv[8];
     int li[8];

@@ -200,6 +200,7 @@ struct Kernels {
     gemv_q8r_subset_mma_argmax_t8: Kernel,
     gemv_bf16: Kernel,
     gemv_bf16_mma_t8: Kernel,
+    gemv_bf16_mma_w8_t8: Kernel,
     gemv_int4_g128: Kernel,
     dequant_q8r_f16: Kernel,
     dequant_int4_g128_f16: Kernel,
@@ -236,6 +237,7 @@ struct Kernels {
     sampler_topk_p1: Kernel,
     sampler_topk_p2: Kernel,
     df2_dyn_conv: Kernel,
+    df2_dyn_conv_resid_rmsnorm: Kernel,
     df2_norm_rope: Kernel,
     df2_store_v_ring: Kernel,
     df2_block_attn: Kernel,
@@ -324,6 +326,7 @@ impl Kernels {
             gemv_q8r_subset_mma_argmax_t8: g.kernel("gemv_q8r_subset_mma_argmax_t8")?,
             gemv_bf16: g.kernel("gemv_bf16")?,
             gemv_bf16_mma_t8: g.kernel("gemv_bf16_mma_t8")?,
+            gemv_bf16_mma_w8_t8: g.kernel("gemv_bf16_mma_w8_t8")?,
             gemv_int4_g128: g.kernel("gemv_int4_g128")?,
             dequant_q8r_f16: g.kernel("dequant_q8r_f16")?,
             dequant_int4_g128_f16: g.kernel("dequant_int4_g128_f16")?,
@@ -360,6 +363,7 @@ impl Kernels {
             sampler_topk_p1: g.kernel("sampler_topk_p1")?,
             sampler_topk_p2: g.kernel("sampler_topk_p2")?,
             df2_dyn_conv: g.kernel("df2_dyn_conv")?,
+            df2_dyn_conv_resid_rmsnorm: g.kernel("df2_dyn_conv_resid_rmsnorm")?,
             df2_norm_rope: g.kernel("df2_norm_rope")?,
             df2_store_v_ring: g.kernel("df2_store_v_ring")?,
             df2_block_attn: g.kernel("df2_block_attn")?,
@@ -2639,7 +2643,24 @@ impl Q4xEngine {
         y_ptr: u64,
         t_len: usize,
     ) -> Result<()> {
-        if (2..=8).contains(&t_len) && rows >= 16 && cols % 32 == 0 {
+        if (2..=8).contains(&t_len) && (16..=1024).contains(&rows) && cols >= 2048 && cols % 64 == 0 {
+            gpu.launch(
+                k.gemv_bf16_mma_w8_t8,
+                ((rows as u32).div_ceil(16), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(w_bf16),
+                    Arg::P(x_ptr),
+                    Arg::P(y_ptr),
+                    Arg::I(rows as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(t_len as i32),
+                    Arg::I(cols as i32),
+                    Arg::I(rows as i32),
+                ],
+            )
+        } else if (2..=8).contains(&t_len) && rows >= 16 && cols % 32 == 0 {
             gpu.launch(
                 k.gemv_bf16_mma_t8,
                 ((rows as u32).div_ceil(16), 1, 1),
@@ -5407,8 +5428,11 @@ impl Q4xEngine {
             )?;
         }
 
-        for (l, lw) in df2.layers.iter().enumerate() {
-            // 1. Input RMSNorm (Qwen3 style, bias=0)
+        let lm_is_q8 = matches!(self.weights.lm_head, WeightMat::Q8R { .. });
+        let mut draft_preq8 = false;
+
+        if let Some(first_lw) = df2.layers.first() {
+            // Initial input RMSNorm for layer 0 (layers 1..N and final norm are fused into post-MLP dyn_conv!)
             self.gpu0.launch(
                 self.k0.rmsnorm_f32_bf16w,
                 (block_size as u32, 1, 1),
@@ -5416,14 +5440,17 @@ impl Q4xEngine {
                 0,
                 &[
                     Arg::P(self.s0.df2_h.ptr),
-                    Arg::P(lw.input_ln.ptr),
+                    Arg::P(first_lw.input_ln.ptr),
                     Arg::P(self.s0.df2_norm.ptr),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::F(eps),
                     Arg::F(0.0),
                 ],
             )?;
-            // 2. Dynamic grouped conv1d (pre-attn)
+        }
+
+        for (l, lw) in df2.layers.iter().enumerate() {
+            // 1. Dynamic grouped conv1d (pre-attn) + inline Q8_0 emit when Q/K/V are Q8R!
             Self::run_bf16_linear(
                 &self.gpu0,
                 &self.k0,
@@ -5435,6 +5462,10 @@ impl Q4xEngine {
                 self.s0.df2_conv_dyn.ptr,
                 block_size,
             )?;
+            let qkv_is_q8 = matches!(
+                (&lw.q_proj, &lw.k_proj, &lw.v_proj),
+                (WeightMat::Q8R { .. }, WeightMat::Q8R { .. }, WeightMat::Q8R { .. })
+            );
             self.gpu0.launch(
                 self.k0.df2_dyn_conv,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -5445,34 +5476,22 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.attn_conv_base.ptr),
                     Arg::P(0),
-                    Arg::P(self.s0.df2_conv_tmp.ptr),
+                    Arg::P(if qkv_is_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
+                    Arg::P(if qkv_is_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if qkv_is_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(block_size as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(512),
                     Arg::I(0),
                 ],
             )?;
-            // 3. Fused Q+K+V INT8 Tensor Core MMA + norm+RoPE + high-occupancy Split-KV block attention
+            // 2. Fused Q+K+V INT8 Tensor Core MMA + norm+RoPE + high-occupancy Split-KV block attention
             if let (
                 WeightMat::Q8R { qs: qs_a, d: d_a, rows: rows_a, cols },
                 WeightMat::Q8R { qs: qs_b, d: d_b, rows: rows_b, .. },
                 WeightMat::Q8R { qs: qs_c, d: d_c, rows: rows_c, .. },
             ) = (&lw.q_proj, &lw.k_proj, &lw.v_proj)
             {
-                let nb = block_size * (*cols / 32);
-                self.gpu0.launch(
-                    self.k0.quantize_f32_to_q8,
-                    ((nb as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(self.s0.df2_conv_tmp.ptr),
-                        Arg::P(self.s0.act_q8.ptr),
-                        Arg::P(self.s0.act_d8.ptr),
-                        Arg::I(block_size as i32),
-                        Arg::I(*cols as i32),
-                    ],
-                )?;
                 let gx = (*rows_a as u32).div_ceil(16)
                     + (*rows_b as u32).div_ceil(16)
                     + (*rows_c as u32).div_ceil(16);
@@ -5590,6 +5609,7 @@ impl Q4xEngine {
                     Arg::P(params_ptr),
                 ],
             )?;
+            let o_is_q8 = matches!(lw.o_proj, WeightMat::Q8R { .. });
             self.gpu0.launch(
                 self.k0.df2_block_attn_reduce,
                 (block_size as u32, 16, 1),
@@ -5599,11 +5619,13 @@ impl Q4xEngine {
                     Arg::P(self.s0.qsa_part_o.ptr),
                     Arg::P(self.s0.qsa_part_m.ptr),
                     Arg::P(self.s0.qsa_part_l.ptr),
-                    Arg::P(self.s0.df2_attn.ptr),
+                    Arg::P(if o_is_q8 { 0 } else { self.s0.df2_attn.ptr }),
+                    Arg::P(if o_is_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if o_is_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(df_splits as i32),
                 ],
             )?;
-            Self::run_linear(
+            Self::run_linear_opt(
                 &self.gpu0,
                 &self.k0,
                 &self.s0,
@@ -5611,11 +5633,12 @@ impl Q4xEngine {
                 self.s0.df2_attn.ptr,
                 self.s0.df2_o.ptr,
                 block_size,
+                o_is_q8,
             )?;
-            // Post-attn dynamic conv + residual into df2_h!
+            // 3. Fused post-attn dynamic conv + residual into df2_h + post-attn RMSNorm -> df2_norm!
             self.gpu0.launch(
-                self.k0.df2_dyn_conv,
-                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                self.k0.df2_dyn_conv_resid_rmsnorm,
+                (block_size as u32, 1, 1),
                 256,
                 0,
                 &[
@@ -5623,29 +5646,17 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.attn_conv_base.ptr + (2 * HIDDEN_DIM * 2) as u64),
                     Arg::P(self.s0.df2_h.ptr),
-                    Arg::P(self.s0.df2_h.ptr),
-                    Arg::I(block_size as i32),
-                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::P(lw.post_attn_ln.ptr),
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
                     Arg::I(512),
                     Arg::I(256),
+                    Arg::F(eps),
                 ],
             )?;
 
-            // 4. Post-attn RMSNorm + MLP dynamic conv + SwiGLU MLP + residual
-            self.gpu0.launch(
-                self.k0.rmsnorm_f32_bf16w,
-                (block_size as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.df2_h.ptr),
-                    Arg::P(lw.post_attn_ln.ptr),
-                    Arg::P(self.s0.df2_norm.ptr),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::F(eps),
-                    Arg::F(0.0),
-                ],
-            )?;
+            // 4. MLP dynamic conv (+ inline Q8_0 emit) + SwiGLU MLP + fused post-MLP conv + residual + next RMSNorm
             Self::run_bf16_linear(
                 &self.gpu0,
                 &self.k0,
@@ -5657,6 +5668,10 @@ impl Q4xEngine {
                 self.s0.df2_conv_dyn.ptr,
                 block_size,
             )?;
+            let gu_is_q8 = matches!(
+                (&lw.gate_proj, &lw.up_proj),
+                (WeightMat::Q8R { .. }, WeightMat::Q8R { .. })
+            );
             self.gpu0.launch(
                 self.k0.df2_dyn_conv,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -5667,7 +5682,9 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.mlp_conv_base.ptr),
                     Arg::P(0),
-                    Arg::P(self.s0.df2_conv_tmp.ptr),
+                    Arg::P(if gu_is_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
+                    Arg::P(if gu_is_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if gu_is_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(block_size as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(512),
@@ -5679,20 +5696,6 @@ impl Q4xEngine {
                 WeightMat::Q8R { qs: qs_u, d: d_u, .. },
             ) = (&lw.gate_proj, &lw.up_proj)
             {
-                let nb = block_size * (*cols / 32);
-                self.gpu0.launch(
-                    self.k0.quantize_f32_to_q8,
-                    ((nb as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(self.s0.df2_conv_tmp.ptr),
-                        Arg::P(self.s0.act_q8.ptr),
-                        Arg::P(self.s0.act_d8.ptr),
-                        Arg::I(block_size as i32),
-                        Arg::I(*cols as i32),
-                    ],
-                )?;
                 self.gpu0.launch(
                     self.k0.shared_gu_swiglu_q8_mma_t8,
                     ((*inter as u32).div_ceil(16), 1, 1),
@@ -5745,18 +5748,84 @@ impl Q4xEngine {
                     ],
                 )?;
             }
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &lw.down_proj,
-                self.s0.df2_gate.ptr,
-                self.s0.df2_mlp.ptr,
-                block_size,
-            )?;
+            if let WeightMat::Q8R { qs, d, rows, cols } = &lw.down_proj {
+                if (2..=8).contains(&block_size) && *cols % 256 == 0 {
+                    let nb = block_size * (*cols / 32);
+                    self.gpu0.launch(
+                        self.k0.quantize_f32_to_q8,
+                        ((nb as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(self.s0.df2_gate.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::I(block_size as i32),
+                            Arg::I(*cols as i32),
+                        ],
+                    )?;
+                    let n_out = (block_size * *rows) as u32;
+                    self.gpu0.launch(
+                        self.k0.zero_u32_buf,
+                        (n_out.div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[Arg::P(self.s0.df2_mlp.ptr), Arg::I(n_out as i32)],
+                    )?;
+                    let k_splits = if (*cols / 256) % 12 == 0 { 3u32 } else { 4u32 };
+                    self.gpu0.launch(
+                        self.k0.gemv_q8r_mma_splitk_t8,
+                        ((*rows as u32).div_ceil(16), k_splits, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(qs.ptr),
+                            Arg::P(d.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.s0.df2_mlp.ptr),
+                            Arg::I(*rows as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(block_size as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(*rows as i32),
+                        ],
+                    )?;
+                } else {
+                    Self::run_linear(
+                        &self.gpu0,
+                        &self.k0,
+                        &self.s0,
+                        &lw.down_proj,
+                        self.s0.df2_gate.ptr,
+                        self.s0.df2_mlp.ptr,
+                        block_size,
+                    )?;
+                }
+            } else {
+                Self::run_linear(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &lw.down_proj,
+                    self.s0.df2_gate.ptr,
+                    self.s0.df2_mlp.ptr,
+                    block_size,
+                )?;
+            }
+            let is_last = l + 1 == df2.layers.len();
+            let next_ln_ptr = if is_last {
+                df2.norm.ptr
+            } else {
+                df2.layers[l + 1].input_ln.ptr
+            };
+            let emit_draft_q8 = is_last && lm_is_q8;
+            if emit_draft_q8 {
+                draft_preq8 = true;
+            }
             self.gpu0.launch(
-                self.k0.df2_dyn_conv,
-                (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                self.k0.df2_dyn_conv_resid_rmsnorm,
+                (block_size as u32, 1, 1),
                 256,
                 0,
                 &[
@@ -5764,42 +5833,47 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.mlp_conv_base.ptr + (2 * HIDDEN_DIM * 2) as u64),
                     Arg::P(self.s0.df2_h.ptr),
-                    Arg::P(self.s0.df2_h.ptr),
-                    Arg::I(block_size as i32),
-                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::P(next_ln_ptr),
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::P(if emit_draft_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if emit_draft_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(512),
                     Arg::I(256),
+                    Arg::F(eps),
                 ],
             )?;
         }
 
-        // Final norm on positions 1..=k_out -> 40K vocab-truncated draft head (or full lm_head)!
-        self.gpu0.launch(
-            self.k0.rmsnorm_f32_bf16w,
-            (block_size as u32, 1, 1),
-            256,
-            0,
-            &[
-                Arg::P(self.s0.df2_h.ptr),
-                Arg::P(df2.norm.ptr),
-                Arg::P(self.s0.df2_norm.ptr),
-                Arg::I(HIDDEN_DIM as i32),
-                Arg::F(eps),
-                Arg::F(0.0),
-            ],
-        )?;
+        if df2.layers.is_empty() {
+            self.gpu0.launch(
+                self.k0.rmsnorm_f32_bf16w,
+                (block_size as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_h.ptr),
+                    Arg::P(df2.norm.ptr),
+                    Arg::P(self.s0.df2_norm.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::F(eps),
+                    Arg::F(0.0),
+                ],
+            )?;
+        }
 
         let draft_h_ptr = self.s0.df2_norm.ptr + (HIDDEN_DIM * 4) as u64; // skip position 0 (anchor)
 
         // Path A: RadixArk Candidate Selector Markov Walk (top-K unary logits + bigram codebook rescore!)
         if let Some(sel) = &df2.selector {
-            let (n_vocab, row_map_ptr): (usize, u64) =
-                if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
-                    &self.weights.draft_vocab_ids,
-                    &self.weights.draft_vocab_dev,
-                    &self.weights.lm_head,
-                ) {
-                    let nv = ids.len();
+            let out_mult = df2.cfg.dflash_config.output_multiplier as f32;
+            let pre_cap = df2.cfg.dflash_config.final_logit_softcapping.unwrap_or(0.0) as f32;
+            if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
+                &self.weights.draft_vocab_ids,
+                &self.weights.draft_vocab_dev,
+                &self.weights.lm_head,
+            ) {
+                let nv = ids.len();
+                if !draft_preq8 {
                     let nb = k_out * (*cols / 32);
                     self.gpu0.launch(
                         self.k0.quantize_f32_to_q8,
@@ -5814,69 +5888,97 @@ impl Q4xEngine {
                             Arg::I(*cols as i32),
                         ],
                     )?;
-                    self.gpu0.launch(
-                        self.k0.gemv_q8r_subset_mma_t8,
-                        ((nv as u32).div_ceil(16), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(qs.ptr),
-                            Arg::P(d.ptr),
-                            Arg::P(dev.ptr),
-                            Arg::P(self.s0.act_q8.ptr),
-                            Arg::P(self.s0.act_d8.ptr),
-                            Arg::P(self.s0.df2_draft_logits.ptr),
-                            Arg::I(nv as i32),
-                            Arg::I(*cols as i32),
-                            Arg::I(k_out as i32),
-                        ],
-                    )?;
-                    (nv, dev.ptr)
-                } else {
-                    Self::run_linear(
-                        &self.gpu0,
-                        &self.k0,
-                        &self.s0,
-                        &self.weights.lm_head,
-                        draft_h_ptr,
-                        self.s0.df2_draft_logits.ptr,
-                        k_out,
-                    )?;
-                    (self.vocab_size(), 0)
-                };
-
-            // 1. Extract top-K unary candidates per draft slot (64 blocks -> merge to global cand_ids + unary_logits)
-            let out_mult = df2.cfg.dflash_config.output_multiplier as f32;
-            let pre_cap = df2.cfg.dflash_config.final_logit_softcapping.unwrap_or(0.0) as f32;
-            self.gpu0.launch(
-                self.k0.sampler_topk_p1,
-                (64, k_out as u32, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.df2_draft_logits.ptr),
-                    Arg::P(self.s0.samp_part_v.ptr),
-                    Arg::P(self.s0.samp_part_i.ptr),
-                    Arg::I(n_vocab as i32),
-                    Arg::I(sel.top_k as i32),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.df2_topk_merge,
-                (k_out as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.samp_part_v.ptr),
-                    Arg::P(self.s0.samp_part_i.ptr),
-                    Arg::P(row_map_ptr),
-                    Arg::P(self.s0.samp_top_i.ptr),
-                    Arg::P(self.s0.samp_top_p.ptr),
-                    Arg::I(sel.top_k as i32),
-                    Arg::F(out_mult),
-                    Arg::F(pre_cap),
-                ],
-            )?;
+                }
+                self.gpu0.launch(
+                    self.k0.gemv_q8r_subset_mma_t8,
+                    ((nv as u32).div_ceil(16), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(qs.ptr),
+                        Arg::P(d.ptr),
+                        Arg::P(dev.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::I(nv as i32),
+                        Arg::I(*cols as i32),
+                        Arg::I(k_out as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p1,
+                    (64, k_out as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::I(nv as i32),
+                        Arg::I(sel.top_k as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.df2_topk_merge,
+                    (k_out as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(dev.ptr),
+                        Arg::P(self.s0.samp_top_i.ptr),
+                        Arg::P(self.s0.samp_top_p.ptr),
+                        Arg::I(64),
+                        Arg::I(sel.top_k as i32),
+                        Arg::F(out_mult),
+                        Arg::F(pre_cap),
+                    ],
+                )?;
+            } else {
+                Self::run_linear_opt(
+                    &self.gpu0,
+                    &self.k0,
+                    &self.s0,
+                    &self.weights.lm_head,
+                    draft_h_ptr,
+                    self.s0.df2_draft_logits.ptr,
+                    k_out,
+                    draft_preq8,
+                )?;
+                let n_vocab = self.vocab_size();
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p1,
+                    (64, k_out as u32, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::I(n_vocab as i32),
+                        Arg::I(sel.top_k as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.df2_topk_merge,
+                    (k_out as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(0),
+                        Arg::P(self.s0.samp_top_i.ptr),
+                        Arg::P(self.s0.samp_top_p.ptr),
+                        Arg::I(64),
+                        Arg::I(sel.top_k as i32),
+                        Arg::F(out_mult),
+                        Arg::F(pre_cap),
+                    ],
+                )?;
+            }
             // 2. Project post-norm draft hidden states to selector rank (`[k_out, 2048] -> [k_out, rank]`)
             Self::run_bf16_linear(
                 &self.gpu0,
@@ -5925,20 +6027,22 @@ impl Q4xEngine {
                 &self.weights.lm_head,
             ) {
                 let nv = ids.len();
-                let nb = k_out * (*cols / 32);
-                self.gpu0.launch(
-                    self.k0.quantize_f32_to_q8,
-                    ((nb as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(draft_h_ptr),
-                        Arg::P(self.s0.act_q8.ptr),
-                        Arg::P(self.s0.act_d8.ptr),
-                        Arg::I(k_out as i32),
-                        Arg::I(*cols as i32),
-                    ],
-                )?;
+                if !draft_preq8 {
+                    let nb = k_out * (*cols / 32);
+                    self.gpu0.launch(
+                        self.k0.quantize_f32_to_q8,
+                        ((nb as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(draft_h_ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::I(k_out as i32),
+                            Arg::I(*cols as i32),
+                        ],
+                    )?;
+                }
                 if k_out >= 2 {
                     self.gpu0.launch(
                         self.k0.gemv_q8r_subset_mma_argmax_t8,
