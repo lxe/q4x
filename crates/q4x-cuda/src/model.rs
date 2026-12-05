@@ -232,6 +232,8 @@ struct Kernels {
     df2_block_attn_reduce: Kernel,
     df2_tap_streams_mean: Kernel,
     df2_init_block_embed: Kernel,
+    df2_topk_merge: Kernel,
+    df2_selector_walk_i4: Kernel,
 }
 
 impl Kernels {
@@ -344,6 +346,8 @@ impl Kernels {
             df2_block_attn_reduce: g.kernel("df2_block_attn_reduce")?,
             df2_tap_streams_mean: g.kernel("df2_tap_streams_mean")?,
             df2_init_block_embed: g.kernel("df2_init_block_embed")?,
+            df2_topk_merge: g.kernel("df2_topk_merge")?,
+            df2_selector_walk_i4: g.kernel("df2_selector_walk_i4")?,
         })
     }
 }
@@ -462,6 +466,8 @@ struct Scratch {
     df2_up: Buf,           // [8, 6144] f32
     df2_mlp: Buf,          // [8, 2048] f32
     df2_draft_logits: Buf, // [8, 248320] f32 (or 40960)
+    df2_params: Buf,       // [4] i32: {pos0, ctx_start, ctx_len, anchor_token}
+    df2_h_sel: Buf,        // [8, 1024] f32 (selector hidden projection output)
 }
 
 impl Scratch {
@@ -672,6 +678,8 @@ impl Scratch {
             df2_up: g.alloc(8 * 6144 * 4)?,
             df2_mlp: g.alloc(8 * 2048 * 4)?,
             df2_draft_logits: g.alloc(df2_elems * 4)?,
+            df2_params: g.alloc_zeroed(16)?,
+            df2_h_sel: g.alloc(if is_gpu0 { 8 * 1024 * 4 } else { 16 })?,
         })
     }
 }
@@ -763,6 +771,7 @@ pub struct Q4xEngine {
     profile_steps: usize,
     use_graphs: bool,
     graphs: HashMap<(usize, bool), DualGraph>,
+    df2_graphs: HashMap<(usize, usize), GraphExec>,
     pub stats: EngineStats,
 }
 
@@ -892,6 +901,7 @@ impl Q4xEngine {
             profile_steps: 0,
             use_graphs,
             graphs: HashMap::new(),
+            df2_graphs: HashMap::new(),
             stats,
         })
     }
@@ -1976,29 +1986,6 @@ impl Q4xEngine {
                     self.gpu0.sync()?;
                     p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
                     p_t = Instant::now();
-                }
-                if l > 0 {
-                    if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
-                        let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
-                        let dst = if is_pp2 {
-                            self.xch.as_ref().unwrap().pp_df2_taps_dev()
-                        } else {
-                            self.s0.df2_taps.ptr
-                        };
-                        self.gpu0.launch(
-                            self.k0.df2_tap_streams_mean,
-                            ((HIDDEN_DIM as u32).div_ceil(256), t_len as u32, 1),
-                            256,
-                            0,
-                            &[
-                                Arg::P(self.s0.mixed.ptr),
-                                Arg::P(dst),
-                                Arg::I(slot_idx as i32),
-                                Arg::I(HIDDEN_DIM as i32),
-                                Arg::I(1),
-                            ],
-                        )?;
-                    }
                 }
 
                 // --- MoE + Shared Expert + Fused HC combine (+ next layer's HC norm!) ---
@@ -4896,6 +4883,7 @@ impl Q4xEngine {
                     Arg::I(ring_cap),
                     Arg::F(theta),
                     Arg::F(eps),
+                    Arg::P(0),
                 ],
             )?;
             self.gpu0.launch(
@@ -4921,32 +4909,26 @@ impl Q4xEngine {
         Ok(())
     }
 
-    /// Run RadixArk DFlash2 5-layer block-size-8 forward pass and emit `k_draft` (`<= 7`) tokens
-    /// using HyperQwen's 40K vocab-truncated draft head when available!
-    fn draft_dflash2(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
-        let df2 = match &self.weights.dflash2 {
-            Some(d) => d,
-            None => return Ok(Vec::new()),
-        };
-        let df_st = match &self.state.dflash2 {
-            Some(s) => s,
-            None => return Ok(Vec::new()),
-        };
-        let block_size = df2.cfg.dflash_config.block_size.min(8);
-        let k_out = k_draft.min(block_size - 1);
-        if k_out == 0 {
-            return Ok(Vec::new());
-        }
+    /// Enqueue the GPU-side DFlash2 draft body (used both eagerly and inside CUDA Graph capture!).
+    /// Returns `ids_are_global`: `true` if `self.s0.samp_tok[0..k_out]` already contains global token IDs.
+    fn enqueue_draft_dflash2_body(
+        &self,
+        block_size: usize,
+        k_out: usize,
+        df_splits: usize,
+        pos0: usize,
+        ctx_start: usize,
+        ctx_len: usize,
+        anchor_token: u32,
+        use_params_dev: bool,
+    ) -> Result<bool> {
+        let df2 = self.weights.dflash2.as_ref().unwrap();
+        let df_st = self.state.dflash2.as_ref().unwrap();
+        let eps = df2.cfg.rms_norm_eps as f32;
+        let theta = df2.cfg.rope_theta as f32;
+        let params_ptr = if use_params_dev { self.s0.df2_params.ptr } else { 0 };
 
         if let Some(mask_buf) = &self.df2_mask_embed_bf16 {
-            // Fast path: gather & HtoD ONLY the 1 anchor token (4 KB vs 32 KB!), broadcast pre-cached GPU mask!
-            let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
-            self.weights.host.gather_embed_bf16(&[anchor_token], &mut emb_u16)?;
-            self.embed_stage.as_mut_slice::<u16>()[..HIDDEN_DIM].copy_from_slice(&emb_u16);
-            self.gpu0.htod_async(
-                self.s0.embed_bf16.ptr,
-                &self.embed_stage.as_slice::<u16>()[..HIDDEN_DIM],
-            )?;
             self.gpu0.launch(
                 self.k0.df2_init_block_embed,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -4961,20 +4943,6 @@ impl Q4xEngine {
                 ],
             )?;
         } else {
-            let mask_id = df2.cfg.dflash_config.mask_token_id;
-            let mut blk_toks = vec![mask_id; block_size];
-            blk_toks[0] = anchor_token;
-
-            let mut emb_u16 = Vec::with_capacity(block_size * HIDDEN_DIM);
-            self.weights.host.gather_embed_bf16(&blk_toks, &mut emb_u16)?;
-            {
-                let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
-                dst.copy_from_slice(&emb_u16);
-            }
-            self.gpu0.htod_async(
-                self.s0.embed_bf16.ptr,
-                &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
-            )?;
             self.gpu0.launch(
                 self.k0.bf16_to_f32_vec,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -4987,15 +4955,6 @@ impl Q4xEngine {
                 ],
             )?;
         }
-
-        let eps = df2.cfg.rms_norm_eps as f32;
-        let theta = df2.cfg.rope_theta as f32;
-        let pos0 = self.state.pos;
-        let ctx_len = df_st
-            .ctx_pos
-            .saturating_sub(df_st.ctx_start_valid)
-            .min(df_st.ring_cap);
-        let ctx_start = df_st.ctx_pos.saturating_sub(ctx_len);
 
         for (l, lw) in df2.layers.iter().enumerate() {
             // 1. Input RMSNorm (Qwen3 style, bias=0)
@@ -5137,6 +5096,7 @@ impl Q4xEngine {
                     Arg::I(0),
                     Arg::F(theta),
                     Arg::F(eps),
+                    Arg::P(params_ptr),
                 ],
             )?;
             self.gpu0.launch(
@@ -5153,9 +5113,9 @@ impl Q4xEngine {
                     Arg::I(0),
                     Arg::F(theta),
                     Arg::F(eps),
+                    Arg::P(params_ptr),
                 ],
             )?;
-            let df_splits: usize = if ctx_len >= 512 { 16 } else { 8 };
             self.gpu0.launch(
                 self.k0.df2_block_attn,
                 (df_splits as u32, 2, (block_size as u32).div_ceil(2)),
@@ -5176,6 +5136,7 @@ impl Q4xEngine {
                     Arg::I(block_size as i32),
                     Arg::I(df_splits as i32),
                     Arg::I(if df2.cfg.is_causal { 1 } else { 0 }),
+                    Arg::P(params_ptr),
                 ],
             )?;
             self.gpu0.launch(
@@ -5378,8 +5339,135 @@ impl Q4xEngine {
         )?;
 
         let draft_h_ptr = self.s0.df2_norm.ptr + (HIDDEN_DIM * 4) as u64; // skip position 0 (anchor)
+
+        // Path A: RadixArk Candidate Selector Markov Walk (top-K unary logits + bigram codebook rescore!)
+        if let Some(sel) = &df2.selector {
+            let (n_vocab, row_map_ptr): (usize, u64) =
+                if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
+                    &self.weights.draft_vocab_ids,
+                    &self.weights.draft_vocab_dev,
+                    &self.weights.lm_head,
+                ) {
+                    let nv = ids.len();
+                    let nb = k_out * (*cols / 32);
+                    self.gpu0.launch(
+                        self.k0.quantize_f32_to_q8,
+                        ((nb as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(draft_h_ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::I(k_out as i32),
+                            Arg::I(*cols as i32),
+                        ],
+                    )?;
+                    self.gpu0.launch(
+                        self.k0.gemv_q8r_subset_mma_t8,
+                        ((nv as u32).div_ceil(16), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(qs.ptr),
+                            Arg::P(d.ptr),
+                            Arg::P(dev.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.s0.df2_draft_logits.ptr),
+                            Arg::I(nv as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(k_out as i32),
+                        ],
+                    )?;
+                    (nv, dev.ptr)
+                } else {
+                    Self::run_linear(
+                        &self.gpu0,
+                        &self.k0,
+                        &self.s0,
+                        &self.weights.lm_head,
+                        draft_h_ptr,
+                        self.s0.df2_draft_logits.ptr,
+                        k_out,
+                    )?;
+                    (self.vocab_size(), 0)
+                };
+
+            // 1. Extract top-K unary candidates per draft slot (64 blocks -> merge to global cand_ids + unary_logits)
+            let out_mult = df2.cfg.dflash_config.output_multiplier as f32;
+            let pre_cap = df2.cfg.dflash_config.final_logit_softcapping.unwrap_or(0.0) as f32;
+            self.gpu0.launch(
+                self.k0.sampler_topk_p1,
+                (64, k_out as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_draft_logits.ptr),
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::I(n_vocab as i32),
+                    Arg::I(sel.top_k as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.df2_topk_merge,
+                (k_out as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::P(row_map_ptr),
+                    Arg::P(self.s0.samp_top_i.ptr),
+                    Arg::P(self.s0.samp_top_p.ptr),
+                    Arg::I(sel.top_k as i32),
+                    Arg::F(out_mult),
+                    Arg::F(pre_cap),
+                ],
+            )?;
+            // 2. Project post-norm draft hidden states to selector rank (`[k_out, 2048] -> [k_out, rank]`)
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                sel.hidden_proj.ptr,
+                sel.rank,
+                HIDDEN_DIM,
+                draft_h_ptr,
+                self.s0.df2_h_sel.ptr,
+                k_out,
+            )?;
+            // 3. Autoregressive Markov walk across the `k_out` slots (1 CTA, 512 threads, ~10 us!)
+            self.gpu0.launch(
+                self.k0.df2_selector_walk_i4,
+                (1, 1, 1),
+                512,
+                0,
+                &[
+                    Arg::P(self.s0.samp_top_i.ptr),
+                    Arg::P(self.s0.samp_top_p.ptr),
+                    Arg::P(self.s0.df2_h_sel.ptr),
+                    Arg::P(sel.pred_qwords.ptr),
+                    Arg::P(sel.pred_scales.ptr),
+                    Arg::P(sel.succ_qwords.ptr),
+                    Arg::P(sel.succ_scales.ptr),
+                    Arg::P(params_ptr),
+                    Arg::I(anchor_token as i32),
+                    Arg::I(k_out as i32),
+                    Arg::I(sel.top_k as i32),
+                    Arg::I(sel.rank as i32),
+                    Arg::I(sel.vocab_size as i32),
+                    Arg::F(0.0f32),
+                    Arg::P(self.s0.samp_tok.ptr),
+                ],
+            )?;
+            return Ok(true);
+        }
+
+        // Path B: Independent argmax fallback (when candidate_selector weights are absent/disabled)
         let mut fused_argmax_done = false;
-        let (n_vocab, sub_map): (usize, Option<&[u32]>) =
+        let (n_vocab, ids_are_global): (usize, bool) =
             if let (Some(ids), Some(dev), WeightMat::Q8R { qs, d, cols, .. }) = (
                 &self.weights.draft_vocab_ids,
                 &self.weights.draft_vocab_dev,
@@ -5401,7 +5489,6 @@ impl Q4xEngine {
                     ],
                 )?;
                 if k_out >= 2 {
-                    // Fused 4-warp cp.async.cg MMA + per-CTA argmax -> skips 1.12 MB logits write + argmax_p1!
                     self.gpu0.launch(
                         self.k0.gemv_q8r_subset_mma_argmax_t8,
                         (128, 1, 1),
@@ -5421,7 +5508,7 @@ impl Q4xEngine {
                         ],
                     )?;
                     fused_argmax_done = true;
-                    (nv, None)
+                    (nv, true)
                 } else {
                     self.gpu0.launch(
                         self.k0.gemv_q8r_subset_dp4a,
@@ -5442,7 +5529,7 @@ impl Q4xEngine {
                             Arg::I(nv as i32),
                         ],
                     )?;
-                    (nv, Some(ids.as_slice()))
+                    (nv, false)
                 }
             } else {
                 Self::run_linear(
@@ -5454,10 +5541,9 @@ impl Q4xEngine {
                     self.s0.df2_draft_logits.ptr,
                     k_out,
                 )?;
-                (self.vocab_size(), None)
+                (self.vocab_size(), true)
             };
 
-        // Fast GPU argmax across all `k_out` draft positions (zero full logits download!)
         if !fused_argmax_done {
             self.gpu0.launch(
                 self.k0.sampler_argmax_p1,
@@ -5485,14 +5571,136 @@ impl Q4xEngine {
                 Arg::I(128),
             ],
         )?;
+        Ok(ids_are_global)
+    }
+
+    /// Run RadixArk DFlash2 5-layer block-size-8 forward pass and emit `k_draft` (`<= 7`) tokens
+    /// using HyperQwen's 40K vocab-truncated draft head + Candidate Selector Markov Walk (CUDA-graphed!).
+    fn draft_dflash2(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
+        let (block_size, mask_id, has_selector) = match &self.weights.dflash2 {
+            Some(d) => (
+                d.cfg.dflash_config.block_size.min(8),
+                d.cfg.dflash_config.mask_token_id,
+                d.selector.is_some(),
+            ),
+            None => return Ok(Vec::new()),
+        };
+        let (ctx_len, ctx_start) = match &self.state.dflash2 {
+            Some(df_st) => {
+                let cl = df_st
+                    .ctx_pos
+                    .saturating_sub(df_st.ctx_start_valid)
+                    .min(df_st.ring_cap);
+                let cs = df_st.ctx_pos.saturating_sub(cl);
+                (cl, cs)
+            }
+            None => return Ok(Vec::new()),
+        };
+        let k_out = k_draft.min(block_size - 1);
+        if k_out == 0 {
+            return Ok(Vec::new());
+        }
+
+        let pos0 = self.state.pos;
+        let df_splits: usize = if ctx_len >= 512 { 16 } else { 8 };
+
+        // Capture DFlash2 CUDA graph on first hit for `(k_out, df_splits)` when fast mask embed is present!
+        let can_graph = self.use_graphs && self.df2_mask_embed_bf16.is_some();
+        let mut used_graph = false;
+        let mut ids_are_global = has_selector || k_out >= 2 || self.weights.draft_vocab_ids.is_none();
+
+        if can_graph {
+            let key = (k_out, df_splits);
+            if !self.df2_graphs.contains_key(&key) {
+                self.gpu0.sync()?;
+                let cap_res: Result<(GraphExec, bool)> = (|| {
+                    self.gpu0.begin_capture()?;
+                    let global_flag = self.enqueue_draft_dflash2_body(
+                        block_size,
+                        k_out,
+                        df_splits,
+                        pos0,
+                        ctx_start,
+                        ctx_len,
+                        anchor_token,
+                        true,
+                    )?;
+                    let g = self.gpu0.end_capture()?;
+                    Ok((g, global_flag))
+                })();
+                match cap_res {
+                    Ok((g, global_flag)) => {
+                        ids_are_global = global_flag;
+                        self.df2_graphs.insert(key, g);
+                    }
+                    Err(e) => {
+                        self.gpu0.abort_capture();
+                        eprintln!("[q4x-cuda] DFlash2 CUDA graph capture unavailable ({e}); using eager");
+                    }
+                }
+            }
+            if self.df2_graphs.contains_key(&key) {
+                // Upload 1 anchor embedding (4 KB) + 4 i32 dynamic params (16 B), then 1 graph launch!
+                let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
+                self.weights.host.gather_embed_bf16(&[anchor_token], &mut emb_u16)?;
+                self.embed_stage.as_mut_slice::<u16>()[..HIDDEN_DIM].copy_from_slice(&emb_u16);
+                self.gpu0.htod_async(
+                    self.s0.embed_bf16.ptr,
+                    &self.embed_stage.as_slice::<u16>()[..HIDDEN_DIM],
+                )?;
+                let ps = self.pos_stage.as_mut_slice::<i32>();
+                ps[4] = pos0 as i32;
+                ps[5] = ctx_start as i32;
+                ps[6] = ctx_len as i32;
+                ps[7] = anchor_token as i32;
+                self.gpu0.htod_async(
+                    self.s0.df2_params.ptr,
+                    &self.pos_stage.as_slice::<i32>()[4..8],
+                )?;
+                self.gpu0.launch_graph(&self.df2_graphs[&key])?;
+                used_graph = true;
+            }
+        }
+
+        if !used_graph {
+            if self.df2_mask_embed_bf16.is_some() {
+                let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
+                self.weights.host.gather_embed_bf16(&[anchor_token], &mut emb_u16)?;
+                self.embed_stage.as_mut_slice::<u16>()[..HIDDEN_DIM].copy_from_slice(&emb_u16);
+                self.gpu0.htod_async(
+                    self.s0.embed_bf16.ptr,
+                    &self.embed_stage.as_slice::<u16>()[..HIDDEN_DIM],
+                )?;
+            } else {
+                let mut blk_toks = vec![mask_id; block_size];
+                blk_toks[0] = anchor_token;
+                let mut emb_u16 = Vec::with_capacity(block_size * HIDDEN_DIM);
+                self.weights.host.gather_embed_bf16(&blk_toks, &mut emb_u16)?;
+                self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()].copy_from_slice(&emb_u16);
+                self.gpu0.htod_async(
+                    self.s0.embed_bf16.ptr,
+                    &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+                )?;
+            }
+            ids_are_global = self.enqueue_draft_dflash2_body(
+                block_size,
+                k_out,
+                df_splits,
+                pos0,
+                ctx_start,
+                ctx_len,
+                anchor_token,
+                false,
+            )?;
+        }
+
         let raw_ids: Vec<i32> = self.gpu0.download(self.s0.samp_tok.ptr, k_out)?;
-        let out = raw_ids
-            .into_iter()
-            .map(|idx| match sub_map {
-                Some(m) => m[idx as usize],
-                None => idx as u32,
-            })
-            .collect();
+        let out = if ids_are_global {
+            raw_ids.into_iter().map(|idx| idx as u32).collect()
+        } else {
+            let m = self.weights.draft_vocab_ids.as_ref().unwrap();
+            raw_ids.into_iter().map(|idx| m[idx as usize]).collect()
+        };
         Ok(out)
     }
 

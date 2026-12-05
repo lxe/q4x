@@ -209,12 +209,24 @@ pub struct DFlash2LayerWeights {
     pub down_proj: WeightMat,     // [2048, 6144]
 }
 
+pub struct DFlash2SelectorWeights {
+    pub rank: usize,          // e.g. 256 (multiple of 128)
+    pub top_k: usize,         // e.g. 16 (<= 32)
+    pub vocab_size: usize,    // 248320
+    pub hidden_proj: Buf,     // [rank, 2048] bf16
+    pub pred_qwords: Buf,     // [vocab_size, rank/8] u32 (INT4-g128)
+    pub pred_scales: Buf,     // [vocab_size, rank/128] f16
+    pub succ_qwords: Buf,     // [vocab_size, rank/8] u32 (INT4-g128)
+    pub succ_scales: Buf,     // [vocab_size, rank/128] f16
+}
+
 pub struct DFlash2Weights {
     pub cfg: DFlash2Config,
     pub fc: WeightMat,            // [2048, 10240]
     pub hidden_norm: Buf,         // [2048] bf16
     pub layers: Vec<DFlash2LayerWeights>,
     pub norm: Buf,                // [2048] bf16
+    pub selector: Option<DFlash2SelectorWeights>,
 }
 
 /// Backing zero-copy mmap store for host-RAM PLE N-gram shards + `embed_tokens`
@@ -1521,6 +1533,7 @@ impl ModelWeights {
                 repack0,
                 p,
                 opts.dflash2_config_dir.as_deref(),
+                Some(&opts.model_path),
             )?),
             _ => {
                 if let Some(q) = &q4x_holder {
@@ -1530,6 +1543,7 @@ impl ModelWeights {
                             repack0,
                             q.as_ref(),
                             opts.dflash2_config_dir.as_deref(),
+                            Some(&opts.model_path),
                         )?)
                     } else {
                         None
@@ -1580,12 +1594,170 @@ impl ModelWeights {
     }
 }
 
+fn upload_codebook_int4_g128(
+    gpu0: &Gpu,
+    quant_k: Kernel,
+    stage: &Buf,
+    chunk_rows: usize,
+    bytes: &[u8],
+    rows: usize,
+    cols: usize,
+) -> Result<(Buf, Buf)> {
+    if cols == 0 || cols % 128 != 0 {
+        bail!("DFlash2 selector codebook cols={cols} must be a positive multiple of 128");
+    }
+    let expected = rows * cols * 2;
+    if bytes.len() != expected {
+        bail!(
+            "DFlash2 selector codebook byte length mismatch: got {}, expected {expected}",
+            bytes.len()
+        );
+    }
+    let qwords = gpu0.alloc(rows * (cols / 8) * 4)?;
+    let scales = gpu0.alloc(rows * (cols / 128) * 2)?;
+
+    let mut r0 = 0usize;
+    while r0 < rows {
+        let rc = (rows - r0).min(chunk_rows);
+        let src_off = r0 * cols * 2;
+        let src_len = rc * cols * 2;
+        gpu0.htod_sync(stage.ptr, &bytes[src_off..src_off + src_len])?;
+
+        let total_groups = rc * (cols / 128);
+        let q_dst = qwords.ptr + (r0 * (cols / 8) * 4) as u64;
+        let s_dst = scales.ptr + (r0 * (cols / 128) * 2) as u64;
+        gpu0.launch(
+            quant_k,
+            ((total_groups as u32).div_ceil(4), 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(stage.ptr),
+                Arg::I(rc as i32),
+                Arg::I(cols as i32),
+                Arg::P(q_dst),
+                Arg::P(s_dst),
+            ],
+        )?;
+        gpu0.sync()?;
+        r0 += rc;
+    }
+    Ok((qwords, scales))
+}
+
+fn try_load_dflash2_selector(
+    gpu0: &Gpu,
+    src: &WeightSource<'_>,
+    pfx: &str,
+    cfg: &DFlash2Config,
+    search_dirs: &[PathBuf],
+) -> Result<Option<DFlash2SelectorWeights>> {
+    if std::env::var("Q4X_DFLASH2_NO_SELECTOR")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+        .unwrap_or(false)
+    {
+        return Ok(None);
+    }
+    let rank = cfg.dflash_config.selector_rank;
+    let top_k = cfg.dflash_config.selector_top_k;
+    if rank == 0 || rank % 128 != 0 || rank > 1024 || top_k == 0 || top_k > 32 {
+        return Ok(None);
+    }
+
+    let k_proj = format!("{pfx}candidate_selector.hidden_projection.weight");
+    let k_pred = format!("{pfx}candidate_selector.predecessor_codebook");
+    let k_succ = format!("{pfx}candidate_selector.successor_codebook");
+
+    let ext_st: Option<SafeTensors> = if src.contains(&k_proj)
+        && src.contains(&k_pred)
+        && src.contains(&k_succ)
+    {
+        None
+    } else {
+        let mut found = None;
+        for dir in search_dirs {
+            let cand = dir.join("model.safetensors");
+            if cand.is_file() {
+                if let Ok(st) = SafeTensors::open_file(&cand) {
+                    if st.contains("candidate_selector.hidden_projection.weight")
+                        && st.contains("candidate_selector.predecessor_codebook")
+                        && st.contains("candidate_selector.successor_codebook")
+                    {
+                        found = Some(st);
+                        break;
+                    }
+                }
+            }
+        }
+        if found.is_none() {
+            return Ok(None);
+        }
+        found
+    };
+
+    let (proj_bytes, pred_bytes, succ_bytes, vocab_size): (&[u8], &[u8], &[u8], usize) =
+        if let Some(st) = &ext_st {
+            let (_, pb) = st.tensor_bytes("candidate_selector.hidden_projection.weight")?;
+            let (pm, prb) = st.tensor_bytes("candidate_selector.predecessor_codebook")?;
+            let (_, sub) = st.tensor_bytes("candidate_selector.successor_codebook")?;
+            (pb, prb, sub, pm.shape[0])
+        } else {
+            match src {
+                WeightSource::Q4x(q) => {
+                    let (_, pb) = q.tensor_bytes(&k_proj)?;
+                    let (pm, prb) = q.tensor_bytes(&k_pred)?;
+                    let (_, sub) = q.tensor_bytes(&k_succ)?;
+                    (pb, prb, sub, pm.shape[0])
+                }
+                WeightSource::Bf16St(st) => {
+                    let (_, pb) = st.tensor_bytes(&k_proj)?;
+                    let (pm, prb) = st.tensor_bytes(&k_pred)?;
+                    let (_, sub) = st.tensor_bytes(&k_succ)?;
+                    (pb, prb, sub, pm.shape[0])
+                }
+            }
+        };
+
+    let hidden_proj = gpu0.upload(proj_bytes)?;
+    let quant_k = gpu0.kernel("df2_quantize_int4_g128")?;
+    // Stream in 32K-row chunks (~16 MB temp staging) so peak VRAM during quantization stays tiny!
+    let chunk_rows = 32768usize.min(vocab_size);
+    let stage = gpu0.alloc(chunk_rows * rank * 2)?;
+    let (pred_qwords, pred_scales) =
+        upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, pred_bytes, vocab_size, rank)?;
+    let (succ_qwords, succ_scales) =
+        upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, succ_bytes, vocab_size, rank)?;
+    drop(stage);
+
+    let vram_mb = (hidden_proj.bytes
+        + pred_qwords.bytes
+        + pred_scales.bytes
+        + succ_qwords.bytes
+        + succ_scales.bytes) as f64
+        / (1024.0 * 1024.0);
+    eprintln!(
+        "[q4x] loaded DFlash2 candidate_selector (rank={rank}, top_k={top_k}, vocab={vocab_size}, INT4-g128, {vram_mb:.1} MiB on GPU0)"
+    );
+
+    Ok(Some(DFlash2SelectorWeights {
+        rank,
+        top_k,
+        vocab_size,
+        hidden_proj,
+        pred_qwords,
+        pred_scales,
+        succ_qwords,
+        succ_scales,
+    }))
+}
+
 fn load_dflash2_from_src(
     gpu0: &Gpu,
     repack0: Kernel,
     src: &WeightSource<'_>,
     cfg: DFlash2Config,
     pfx: &str,
+    search_dirs: &[PathBuf],
 ) -> Result<DFlash2Weights> {
     let fc = src.upload_mat(gpu0, repack0, &format!("{pfx}fc.weight"))?;
     let hidden_norm = src.upload_bf16(gpu0, &format!("{pfx}hidden_norm.weight"))?;
@@ -1619,13 +1791,45 @@ fn load_dflash2_from_src(
         });
     }
 
+    let selector = try_load_dflash2_selector(gpu0, src, pfx, &cfg, search_dirs)?;
+
     Ok(DFlash2Weights {
         cfg,
         fc,
         hidden_norm,
         layers,
         norm,
+        selector,
     })
+}
+
+fn dflash2_search_dirs(
+    cfg_dir: Option<&Path>,
+    dflash2_path: Option<&Path>,
+    model_path: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut dirs = Vec::new();
+    if let Some(d) = cfg_dir {
+        dirs.push(d.to_path_buf());
+    }
+    if let Some(p) = dflash2_path {
+        if p.is_dir() {
+            dirs.push(p.to_path_buf());
+        } else if let Some(parent) = p.parent() {
+            dirs.push(parent.to_path_buf());
+            dirs.push(parent.join("Qwen4-35B-A3B-Dflash2"));
+        }
+    }
+    if let Some(mp) = model_path {
+        if let Some(parent) = mp.parent() {
+            dirs.push(parent.join("Qwen4-35B-A3B-Dflash2"));
+            if let Some(gp) = parent.parent() {
+                dirs.push(gp.join("Qwen4-35B-A3B-Dflash2"));
+            }
+        }
+    }
+    dirs.push(PathBuf::from("/home/lxe/ai/qwen4/Qwen4-35B-A3B-Dflash2"));
+    dirs
 }
 
 fn load_dflash2_embedded(
@@ -1633,6 +1837,7 @@ fn load_dflash2_embedded(
     repack0: Kernel,
     q4x: &Q4xFile,
     cfg_dir: Option<&Path>,
+    model_path: Option<&Path>,
 ) -> Result<DFlash2Weights> {
     let cfg = if let Some(cv) = q4x
         .header
@@ -1650,7 +1855,8 @@ fn load_dflash2_embedded(
         ))?
     };
     let src = WeightSource::Q4x(q4x);
-    load_dflash2_from_src(gpu0, repack0, &src, cfg, "dflash2.")
+    let search = dflash2_search_dirs(cfg_dir, None, model_path);
+    load_dflash2_from_src(gpu0, repack0, &src, cfg, "dflash2.", &search)
 }
 
 fn load_dflash2(
@@ -1658,6 +1864,7 @@ fn load_dflash2(
     repack0: Kernel,
     path: &Path,
     cfg_dir: Option<&Path>,
+    model_path: Option<&Path>,
 ) -> Result<DFlash2Weights> {
     let is_q4x = path.is_file()
         && path
@@ -1706,5 +1913,6 @@ fn load_dflash2(
         DFlash2Config::from_file(&cfg_path)?
     };
 
-    load_dflash2_from_src(gpu0, repack0, &src, cfg, "")
+    let search = dflash2_search_dirs(cfg_dir, Some(path), model_path);
+    load_dflash2_from_src(gpu0, repack0, &src, cfg, "", &search)
 }
