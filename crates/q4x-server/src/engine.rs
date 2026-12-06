@@ -288,18 +288,36 @@ struct Job {
     queued: Instant,
 }
 
-/// Cloneable handle to the single engine worker thread.
-#[derive(Clone)]
-pub struct EngineHandle {
+struct ReplicaSlot {
     tx: std_mpsc::Sender<Job>,
     pending: Arc<AtomicUsize>,
+    last_prefix_hash: std::sync::Mutex<u64>,
+}
+
+/// Fast FNV-1a hash of the leading 64 prompt tokens for prefix-cache affinity routing.
+#[inline]
+fn prompt_prefix_hash(prompt: &[u32]) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &t in prompt.iter().take(64) {
+        h ^= t as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Cloneable handle to one or more independent engine worker threads (single-instance or
+/// `--replicas N --gpus 0,1` multi-replica serving with slot-aware + prefix-affinity routing).
+#[derive(Clone)]
+pub struct EngineHandle {
+    replicas: Arc<Vec<ReplicaSlot>>,
+    rr: Arc<AtomicUsize>,
     max_ctx: usize,
     vision: bool,
     spec_mode: SpecMode,
 }
 
 impl EngineHandle {
-    /// Spawn the dedicated engine OS thread. `make` constructs the engine on that thread.
+    /// Spawn a single dedicated engine OS thread. `make` constructs the engine on that thread.
     pub fn spawn<E, F>(
         make: F,
         cache_cfg: PrefixCacheConfig,
@@ -309,35 +327,80 @@ impl EngineHandle {
         E: InferenceEngine + 'static,
         F: FnOnce() -> Result<E> + Send + 'static,
     {
-        let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(usize, bool, SpecMode)>>(1);
-        let (job_tx, job_rx) = std_mpsc::channel::<Job>();
-        let pending = Arc::new(AtomicUsize::new(0));
-        let pend_bg = pending.clone();
+        Self::spawn_replicas(vec![make], cache_cfg, fingerprint)
+    }
 
-        std::thread::Builder::new()
-            .name("q4x-engine".into())
-            .spawn(move || match make() {
-                Ok(mut engine) => {
-                    let meta = (
-                        engine.context_limit(),
-                        engine.supports_vision(),
-                        engine.spec_mode(),
-                    );
-                    let _ = init_tx.send(Ok(meta));
-                    run_worker(&mut engine, job_rx, pend_bg, cache_cfg, fingerprint);
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(e));
-                }
-            })?;
+    /// Spawn `N >= 1` independent engine replicas in parallel (e.g. 1 replica per RTX 3090).
+    /// Incoming requests route to the least-loaded replica, breaking ties by prefix-cache affinity!
+    pub fn spawn_replicas<E, F>(
+        makers: Vec<F>,
+        cache_cfg: PrefixCacheConfig,
+        fingerprint: CacheContextFingerprint,
+    ) -> Result<Self>
+    where
+        E: InferenceEngine + 'static,
+        F: FnOnce() -> Result<E> + Send + 'static,
+    {
+        if makers.is_empty() {
+            anyhow::bail!("spawn_replicas requires at least one replica");
+        }
+        let n_rep = makers.len();
+        let mut init_rxs = Vec::with_capacity(n_rep);
+        let mut replicas = Vec::with_capacity(n_rep);
 
-        let (max_ctx, vision, spec_mode) = init_rx
-            .recv()
-            .map_err(|_| anyhow::anyhow!("engine worker thread exited during initialization"))??;
+        for (idx, make) in makers.into_iter().enumerate() {
+            let (init_tx, init_rx) = std_mpsc::sync_channel::<Result<(usize, bool, SpecMode)>>(1);
+            let (job_tx, job_rx) = std_mpsc::channel::<Job>();
+            let pending = Arc::new(AtomicUsize::new(0));
+            let pend_bg = pending.clone();
+            let ccfg = cache_cfg.clone();
+            let fp = fingerprint.clone();
+
+            std::thread::Builder::new()
+                .name(format!("q4x-engine-r{idx}"))
+                .spawn(move || match make() {
+                    Ok(mut engine) => {
+                        let meta = (
+                            engine.context_limit(),
+                            engine.supports_vision(),
+                            engine.spec_mode(),
+                        );
+                        let _ = init_tx.send(Ok(meta));
+                        run_worker(&mut engine, job_rx, pend_bg, ccfg, fp);
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(e));
+                    }
+                })?;
+
+            init_rxs.push(init_rx);
+            replicas.push(ReplicaSlot {
+                tx: job_tx,
+                pending,
+                last_prefix_hash: std::sync::Mutex::new(0),
+            });
+        }
+
+        let mut max_ctx = usize::MAX;
+        let mut vision = true;
+        let mut spec_mode = SpecMode::None;
+        for (idx, rx) in init_rxs.into_iter().enumerate() {
+            let (c, v, sm) = rx
+                .recv()
+                .map_err(|_| anyhow::anyhow!("engine replica {idx} exited during initialization"))??;
+            if idx == 0 {
+                max_ctx = c;
+                vision = v;
+                spec_mode = sm;
+            } else {
+                max_ctx = max_ctx.min(c);
+                vision &= v;
+            }
+        }
 
         Ok(Self {
-            tx: job_tx,
-            pending,
+            replicas: Arc::new(replicas),
+            rr: Arc::new(AtomicUsize::new(0)),
             max_ctx,
             vision,
             spec_mode,
@@ -351,7 +414,49 @@ impl EngineHandle {
         params: GenParams,
     ) -> Result<mpsc::UnboundedReceiver<EngineEvent>> {
         let (tx, rx) = mpsc::unbounded_channel();
-        self.pending.fetch_add(1, Ordering::SeqCst);
+        let ph = prompt_prefix_hash(&prompt);
+
+        // Slot-aware + prefix-affinity selection:
+        // 1. Find minimum pending count across all replicas (eliminates long-prefix load skew!).
+        // 2. Among least-loaded replicas, prefer one whose last prefix hash matches `ph`.
+        // 3. Otherwise round-robin cleanly across least-loaded replicas.
+        let n = self.replicas.len();
+        let chosen_idx = if n == 1 {
+            0
+        } else {
+            let mut min_p = usize::MAX;
+            for r in self.replicas.iter() {
+                min_p = min_p.min(r.pending.load(Ordering::SeqCst));
+            }
+            let start = self.rr.fetch_add(1, Ordering::Relaxed) % n;
+            let mut affinity_hit = None;
+            let mut first_min = None;
+            for off in 0..n {
+                let idx = (start + off) % n;
+                let r = &self.replicas[idx];
+                if r.pending.load(Ordering::SeqCst) == min_p {
+                    if first_min.is_none() {
+                        first_min = Some(idx);
+                    }
+                    if ph != 0
+                        && r.last_prefix_hash
+                            .lock()
+                            .map(|g| *g == ph)
+                            .unwrap_or(false)
+                    {
+                        affinity_hit = Some(idx);
+                        break;
+                    }
+                }
+            }
+            affinity_hit.or(first_min).unwrap_or(0)
+        };
+
+        let slot = &self.replicas[chosen_idx];
+        slot.pending.fetch_add(1, Ordering::SeqCst);
+        if let Ok(mut g) = slot.last_prefix_hash.lock() {
+            *g = ph;
+        }
         let job = Job {
             id,
             prompt,
@@ -359,15 +464,22 @@ impl EngineHandle {
             tx,
             queued: Instant::now(),
         };
-        if self.tx.send(job).is_err() {
-            self.pending.fetch_sub(1, Ordering::SeqCst);
-            anyhow::bail!("engine worker thread is gone");
+        if slot.tx.send(job).is_err() {
+            slot.pending.fetch_sub(1, Ordering::SeqCst);
+            anyhow::bail!("engine worker replica {chosen_idx} is gone");
         }
         Ok(rx)
     }
 
     pub fn pending(&self) -> usize {
-        self.pending.load(Ordering::SeqCst)
+        self.replicas
+            .iter()
+            .map(|r| r.pending.load(Ordering::SeqCst))
+            .sum()
+    }
+
+    pub fn replica_count(&self) -> usize {
+        self.replicas.len()
     }
 
     pub fn context_limit(&self) -> usize {

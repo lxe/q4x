@@ -438,3 +438,55 @@ fn bench_runner_reports_speculative_acceptance_and_gpu_wait() {
     assert!(report.gpu0_wait_us_per_step > 0.0);
     assert!(report.gpu1_wait_us_per_step > 0.0);
 }
+
+#[tokio::test]
+async fn multi_replica_serves_concurrent_requests_and_reports_health() {
+    let tok = Arc::new(MockTokenizer::new());
+    let makers: Vec<_> = (0..2)
+        .map(|_| {
+            move || {
+                Ok(MockEngine::new(MockEngineConfig {
+                    vocab_size: 4096,
+                    context_limit: 8192,
+                    spec_mode: SpecMode::Dflash2,
+                    ..Default::default()
+                }))
+            }
+        })
+        .collect();
+    let engine = EngineHandle::spawn_replicas(
+        makers,
+        PrefixCacheConfig::default(),
+        CacheContextFingerprint::mock(),
+    )
+    .unwrap();
+    assert_eq!(engine.replica_count(), 2);
+
+    let state = AppState::new(engine, tok, ServerConfig::default());
+    let app = router(state);
+
+    let (st, raw_h) = get_req(&app, "/health", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let h: Value = serde_json::from_str(&raw_h).unwrap();
+    assert_eq!(h["replicas"], 2);
+
+    // Fire 4 concurrent chat completions across the 2 replicas
+    let body = json!({
+        "model": "Qwen4-35B-A3B",
+        "messages": [{"role": "user", "content": "Hello replica test"}],
+        "max_tokens": 16,
+        "temperature": 0.0,
+        "stream": false
+    });
+    let (r0, r1, r2, r3) = tokio::join!(
+        post_json(&app, "/v1/chat/completions", body.clone(), None),
+        post_json(&app, "/v1/chat/completions", body.clone(), None),
+        post_json(&app, "/v1/chat/completions", body.clone(), None),
+        post_json(&app, "/v1/chat/completions", body.clone(), None),
+    );
+    for (status, raw) in [r0, r1, r2, r3] {
+        assert_eq!(status, StatusCode::OK);
+        let resp: Value = serde_json::from_str(&raw).unwrap();
+        assert!(resp["usage"]["completion_tokens"].as_u64().unwrap() > 0);
+    }
+}

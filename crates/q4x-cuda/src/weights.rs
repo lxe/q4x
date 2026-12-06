@@ -1180,8 +1180,8 @@ fn upload_expert_pool(
     let slots_dev = gpu.upload(&slots)?;
     let only_mul1_10_12 = has_trellis
         && slots.iter().filter(|s| s.gu_ptr != 0).all(|s| {
-            (s.gu_fmt != 1 || (s.cb == 2 && (s.gu_k2 == 8 || s.gu_k2 == 10 || s.gu_k2 == 12)))
-                && (s.dn_fmt != 1 || (s.cb == 2 && (s.dn_k2 == 8 || s.dn_k2 == 10 || s.dn_k2 == 12)))
+            (s.gu_fmt != 1 || (s.cb == 2 && matches!(s.gu_k2, 4 | 6 | 8 | 10 | 12)))
+                && (s.dn_fmt != 1 || (s.cb == 2 && matches!(s.dn_k2, 4 | 6 | 8 | 10 | 12)))
         });
     Ok(LayerExpertPool {
         slots_dev,

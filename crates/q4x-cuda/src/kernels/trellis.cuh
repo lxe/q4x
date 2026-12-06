@@ -112,14 +112,14 @@ __device__ __forceinline__ void exl3_dq8(
         w[2] = s;
         w[1] = s >> 4;
         w[0] = s >> 8;
-    } else if constexpr (KA == 5) {
-        // Ultra-fast 5.0 bpw (k2 = 10, 2/3 of all Qwen4-best weights!): 3*5+16 = 31 <= 32 bits!
+    } else if constexpr (KA <= 5) {
+        // Ultra-fast 2.0 / 3.0 / 5.0 bpw (k2 = 4, 6, 10): 3*KA + 16 <= 31 <= 32 bits!
         // Single 32-bit `__funnelshift_r` per 4-weight group (ZERO 64-bit arithmetic!).
 #pragma unroll
         for (int g = 0; g < 2; ++g) {
             const int toff = t_offset + g * 4;
-            const int b0 = (toff + 257) * 5 - 16;
-            const int b2 = b0 + 31;
+            const int b0 = (toff + 257) * KA - 16;
+            const int b2 = b0 + 3 * KA + 16;
             int i0 = b0 >> 5;
             int i2 = (b2 - 1) >> 5;
             const int s2 = ((i2 + 1) << 5) - b2;
@@ -129,9 +129,9 @@ __device__ __forceinline__ void exl3_dq8(
             const uint32_t b = ptr[i2];
             const uint32_t v = __funnelshift_r(b, a, s2);
             w[g * 4 + 3] = v;
-            w[g * 4 + 2] = v >> 5;
-            w[g * 4 + 1] = v >> 10;
-            w[g * 4 + 0] = v >> 15;
+            w[g * 4 + 2] = v >> KA;
+            w[g * 4 + 1] = v >> (KA * 2);
+            w[g * 4 + 0] = v >> (KA * 3);
         }
     } else {
         // Fast 6.0 bpw (k2 = 12): two 32-bit `__funnelshift_r` (ZERO 64-bit registers!).
@@ -294,7 +294,9 @@ extern "C" __global__ void __launch_bounds__(128) trellis_dequant_nk_f16(
     else if (cb == 1) trellis_dequant_nk_impl<K2V, 1>(packed, out_nk, s_tile, s_out, N, K); \
     else trellis_dequant_nk_impl<K2V, 0>(packed, out_nk, s_tile, s_out, N, K)
 
-    if (k2 == 8)       { DISPATCH_CB(8); }
+    if (k2 == 4)       { DISPATCH_CB(4); }
+    else if (k2 == 6)  { DISPATCH_CB(6); }
+    else if (k2 == 8)  { DISPATCH_CB(8); }
     else if (k2 == 9)  { DISPATCH_CB(9); }
     else if (k2 == 10) { DISPATCH_CB(10); }
     else if (k2 == 11) { DISPATCH_CB(11); }
@@ -943,7 +945,9 @@ extern "C" __global__ void __launch_bounds__(128) trellis_gemv_inner(
         else trellis_gemv_inner_impl<K2V, 0, 16>(packed, x_had, y_inner, s_tile, N, K, T, ldx, ldy); \
     }
 
-    if (k2 == 8)       { DISPATCH_CB(8); }
+    if (k2 == 4)       { DISPATCH_CB(4); }
+    else if (k2 == 6)  { DISPATCH_CB(6); }
+    else if (k2 == 8)  { DISPATCH_CB(8); }
     else if (k2 == 9)  { DISPATCH_CB(9); }
     else if (k2 == 10) { DISPATCH_CB(10); }
     else if (k2 == 11) { DISPATCH_CB(11); }

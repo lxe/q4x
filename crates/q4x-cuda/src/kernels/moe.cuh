@@ -1147,6 +1147,8 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_inner_m1(
         if (k2 == 10)      trellis_splitk_grouped_impl<10, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
         else if (k2 == 12) trellis_splitk_grouped_impl<12, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
         else if (k2 == 8)  trellis_splitk_grouped_impl<8, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+        else if (k2 == 6)  trellis_splitk_grouped_impl<6, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+        else if (k2 == 4)  trellis_splitk_grouped_impl<4, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
         else if (k2 == 9)  trellis_splitk_grouped_impl<9, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
         else if (k2 == 11) trellis_splitk_grouped_impl<11, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
         return;
@@ -1202,6 +1204,8 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_inner_grouped(
         if (k2 == 10)      { RUN_G(10, 2); }
         else if (k2 == 12) { RUN_G(12, 2); }
         else if (k2 == 8)  { RUN_G(8, 2); }
+        else if (k2 == 6)  { RUN_G(6, 2); }
+        else if (k2 == 4)  { RUN_G(4, 2); }
         else if (k2 == 9)  { RUN_G(9, 2); }
         else if (k2 == 11) { RUN_G(11, 2); }
         return;
@@ -1254,6 +1258,8 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_inner_mma_grouped(
         if (k2 == 10)      trellis_splitk_mma_grouped_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         else if (k2 == 12) trellis_splitk_mma_grouped_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         else if (k2 == 8)  trellis_splitk_mma_grouped_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+        else if (k2 == 6)  trellis_splitk_mma_grouped_impl<6, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+        else if (k2 == 4)  trellis_splitk_mma_grouped_impl<4, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         else if (k2 == 9)  trellis_splitk_mma_grouped_impl<9, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         else if (k2 == 11) trellis_splitk_mma_grouped_impl<11, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         return;
@@ -1298,7 +1304,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1(
     __shared__ __align__(16) uint32_t s_tile[4][2][48];
     __shared__ float sh_red[4][16][16];
 
-    if (k2 == 8)       trellis_splitk_mma_grouped_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+    if (k2 == 4)       trellis_splitk_mma_grouped_impl<4, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+    else if (k2 == 6)  trellis_splitk_mma_grouped_impl<6, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+    else if (k2 == 8)  trellis_splitk_mma_grouped_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
     else if (k2 == 10) trellis_splitk_mma_grouped_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
     else if (k2 == 12) trellis_splitk_mma_grouped_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
 }
@@ -1332,7 +1340,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1_
             const int cnt = uniq_cnt[u];
             const int* slots_u = uniq_slots + u * Q4X_MAXT;
             const uint32_t* packed = reinterpret_cast<const uint32_t*>(wptr);
-            if (k2 == 8)       trellis_splitk_mma_n32_t8_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            if (k2 == 4)       trellis_splitk_mma_n32_t8_impl<4, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            else if (k2 == 6)  trellis_splitk_mma_n32_t8_impl<6, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            else if (k2 == 8)  trellis_splitk_mma_n32_t8_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
             else if (k2 == 10) trellis_splitk_mma_n32_t8_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
             else if (k2 == 12) trellis_splitk_mma_n32_t8_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         }
@@ -1372,7 +1382,9 @@ extern "C" __global__ void __launch_bounds__(128, 4) moe_trellis_inner_mma_prefi
     __shared__ __align__(16) __half s_x[2][64][16];
     __shared__ int s_slots[64];
 
-    if (k2 == 8)       trellis_n64_mma_prefill64_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    if (k2 == 4)       trellis_n64_mma_prefill64_impl<4, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    else if (k2 == 6)  trellis_n64_mma_prefill64_impl<6, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    else if (k2 == 8)  trellis_n64_mma_prefill64_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
     else if (k2 == 10) trellis_n64_mma_prefill64_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
     else if (k2 == 12) trellis_n64_mma_prefill64_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
 }
@@ -1401,7 +1413,9 @@ extern "C" __global__ void __launch_bounds__(128, 8) moe_trellis_inner_m1_mul1(
     __shared__ __align__(16) uint32_t s_tile[4][2][48];
     __shared__ float sh_red[4][16];
 
-    if (k2 == 8)       trellis_splitk_grouped_impl<8, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+    if (k2 == 4)       trellis_splitk_grouped_impl<4, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+    else if (k2 == 6)  trellis_splitk_grouped_impl<6, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+    else if (k2 == 8)  trellis_splitk_grouped_impl<8, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
     else if (k2 == 10) trellis_splitk_grouped_impl<10, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
     else if (k2 == 12) trellis_splitk_grouped_impl<12, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
 }

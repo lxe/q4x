@@ -161,6 +161,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
             "status": "ok",
             "model": st.cfg.model_name,
             "ctx": st.cfg.ctx,
+            "replicas": st.engine.replica_count(),
             "pending": st.engine.pending(),
             "vision": st.engine.supports_vision(),
             "spec_mode": st.engine.spec_mode().as_str()

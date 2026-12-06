@@ -125,6 +125,15 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override (0.0..1.0).
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Primary CUDA device index (default 0; e.g. `--topology single --device 1`).
+        #[arg(long, default_value_t = 0)]
+        device: usize,
+        /// Number of independent single-GPU replicas to spawn (e.g. `--replicas 2 --gpus 0,1`).
+        #[arg(long, default_value_t = 1)]
+        replicas: usize,
+        /// Comma-separated CUDA GPU IDs for `--replicas` (e.g. `0,1`).
+        #[arg(long)]
+        gpus: Option<String>,
         /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
         #[arg(long = "loop")]
         loop_dir: Option<PathBuf>,
@@ -186,6 +195,9 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Primary CUDA device index (default 0).
+        #[arg(long, default_value_t = 0)]
+        device: usize,
         /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
         #[arg(long = "loop")]
         loop_dir: Option<PathBuf>,
@@ -241,6 +253,9 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Primary CUDA device index (default 0).
+        #[arg(long, default_value_t = 0)]
+        device: usize,
         /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
         #[arg(long = "loop")]
         loop_dir: Option<PathBuf>,
@@ -394,6 +409,9 @@ async fn main() -> Result<()> {
             spec,
             kv_mode,
             gpu0_expert_frac,
+            device,
+            replicas,
+            gpus,
             loop_dir,
             loop_depth,
             loop_cd_omega,
@@ -467,7 +485,14 @@ async fn main() -> Result<()> {
                     spec_mode,
                     ..Default::default()
                 };
-                let handle = EngineHandle::spawn(move || Ok(MockEngine::new(mcfg)), cache_cfg, fp)?;
+                let n_rep = replicas.max(1);
+                let makers: Vec<_> = (0..n_rep)
+                    .map(|_| {
+                        let c = mcfg.clone();
+                        move || Ok(MockEngine::new(c))
+                    })
+                    .collect();
+                let handle = EngineHandle::spawn_replicas(makers, cache_cfg, fp)?;
                 (handle, tok)
             } else {
                 #[cfg(feature = "cuda")]
@@ -488,18 +513,32 @@ async fn main() -> Result<()> {
                     } else {
                         None
                     };
-                    let opts = CudaEngineOptions {
+                    let n_rep = replicas.max(1);
+                    let gpu_ids: Vec<usize> = if let Some(gstr) = &gpus {
+                        gstr.split(',')
+                            .filter(|s| !s.trim().is_empty())
+                            .map(|s| s.trim().parse::<usize>())
+                            .collect::<std::result::Result<Vec<_>, _>>()
+                            .context("parse `--gpus` comma-separated CUDA device indices")?
+                    } else if n_rep > 1 {
+                        (0..n_rep).collect()
+                    } else {
+                        vec![device]
+                    };
+                    let eff_topo = if n_rep > 1 { Topology::Single } else { topo };
+                    let base_opts = CudaEngineOptions {
                         model_path,
                         ple_dir: ple.or(Some(tok_dir)),
                         dflash2_path: dflash2,
                         dflash2_config_dir: dflash2_cfg_dir,
                         draft_vocab_path: draft_vocab,
                         expert_rank_path: rank,
-                        topology: topo,
+                        topology: eff_topo,
                         spec_mode,
                         kv_mode: kv_mode.into(),
                         max_ctx: ctx,
                         load_mtp: spec_mode == SpecMode::Mtp,
+                        gpu0_device: gpu_ids[0],
                         gpu0_expert_frac,
                         loop_dir,
                         loop_depth,
@@ -507,19 +546,27 @@ async fn main() -> Result<()> {
                         tokenizer: Some(tokenizer.clone()),
                     };
                     tracing::info!(
-                        model = %opts.model_path.display(),
-                        topology = topo.as_str(),
+                        model = %base_opts.model_path.display(),
+                        topology = eff_topo.as_str(),
                         spec = spec_mode.as_str(),
+                        replicas = n_rep,
+                        gpus = ?gpu_ids,
                         ctx,
-                        "loading CUDA Q4xEngine on dedicated worker thread"
+                        "loading CUDA Q4xEngine replica(s)"
                     );
-                    let handle =
-                        EngineHandle::spawn(move || CudaEngine::load(opts), cache_cfg, fp)?;
+                    let makers: Vec<_> = (0..n_rep)
+                        .map(|r| {
+                            let mut opts = base_opts.clone();
+                            opts.gpu0_device = gpu_ids[r % gpu_ids.len()];
+                            move || CudaEngine::load(opts)
+                        })
+                        .collect();
+                    let handle = EngineHandle::spawn_replicas(makers, cache_cfg, fp)?;
                     (handle, tokenizer as Arc<dyn ChatTokenizer>)
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -562,6 +609,7 @@ async fn main() -> Result<()> {
             topology,
             kv_mode,
             gpu0_expert_frac,
+            device,
             loop_dir,
             loop_depth,
             loop_cd_omega,
@@ -622,6 +670,7 @@ async fn main() -> Result<()> {
                         kv_mode: kv_mode.into(),
                         max_ctx: ctx.max(max_seq_len + 64),
                         load_mtp: false,
+                        gpu0_device: device,
                         gpu0_expert_frac,
                         loop_dir,
                         loop_depth,
@@ -634,7 +683,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega, ctx, teacher, per_pos, max_seqs);
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, ctx, teacher, per_pos, max_seqs);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -652,6 +701,7 @@ async fn main() -> Result<()> {
             topology,
             kv_mode,
             gpu0_expert_frac,
+            device,
             loop_dir,
             loop_depth,
             loop_cd_omega,
@@ -721,6 +771,7 @@ async fn main() -> Result<()> {
                         kv_mode: kv_mode.into(),
                         max_ctx: ctx.max(prompt_len + gen_len + 64),
                         load_mtp: spec_mode == SpecMode::Mtp,
+                        gpu0_device: device,
                         gpu0_expert_frac,
                         loop_dir,
                         loop_depth,
@@ -733,7 +784,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );

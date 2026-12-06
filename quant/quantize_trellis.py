@@ -126,6 +126,18 @@ def get_bit_plan(plan_name: str, num_layers: int = 40) -> List[Tuple[float, floa
             k_dn = 5.0 if l < 16 else 6.0
             plan.append((k_gu, k_dn))
         return plan
+    if plan_name.startswith("json:"):
+        cfg = json.load(open(plan_name[5:], "r", encoding="utf-8"))
+        layers = cfg["layers"] if isinstance(cfg, dict) else cfg
+        assert len(layers) == num_layers, f"Expected {num_layers} layers in {plan_name}, got {len(layers)}"
+        return [(float(p[0]), float(p[1])) for p in layers]
+    if plan_name == "trellis_3.0":
+        return [(3.0, 3.0)] * num_layers
+    if plan_name == "trellis_2.0":
+        return [(2.0, 2.0)] * num_layers
+    if plan_name == "trellis_2.0_gu32":
+        # Candidate 2.0 bpw gate_up for front 32 layers (L32..39 back-half stays >= 3.0 bpw)
+        return [(2.0 if l < 32 else 3.0, 3.0) for l in range(num_layers)]
     if plan_name == "trellis_mixed_5.3":
         # High-fidelity sweet spot: early/late (0..3, 36..39) at (6.0, 6.0), middle at (5.0, 5.5) -> avg 5.333 bpw
         plan = []

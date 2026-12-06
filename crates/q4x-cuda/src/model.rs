@@ -83,6 +83,7 @@ pub struct Q4xEngineConfig {
     pub kv_mode: KvMode,
     pub max_ctx: usize,
     pub load_mtp: bool,
+    pub gpu0_device: usize,
     pub gpu0_expert_frac: Option<f32>,
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
@@ -105,6 +106,7 @@ impl Default for Q4xEngineConfig {
             kv_mode: KvMode::Int8,
             max_ctx: 65536,
             load_mtp: false,
+            gpu0_device: 0,
             gpu0_expert_frac: None,
             loop_dir: None,
             loop_depth: None,
@@ -1280,9 +1282,14 @@ impl Q4xEngine {
             cfg.topology
         };
 
-        let gpu0 = Gpu::new(0)?;
+        let gpu0_idx = cfg.gpu0_device;
+        if gpu0_idx >= n_gpus {
+            bail!("requested CUDA device {gpu0_idx} out of range (detected {n_gpus} GPUs)");
+        }
+        let gpu0 = Gpu::new(gpu0_idx)?;
         let gpu1 = if topology != Topology::SingleGpu && n_gpus >= 2 {
-            Some(Gpu::new(1)?)
+            let gpu1_idx = if gpu0_idx == 0 { 1 } else { 0 };
+            Some(Gpu::new(gpu1_idx)?)
         } else {
             None
         };
@@ -8849,7 +8856,7 @@ pub fn self_test_trellis() -> Result<()> {
         (2i32, TrellisCodebook::Mul1, "mul1"),
     ];
 
-    for &k2 in &[8usize, 9, 10, 11, 12] {
+    for &k2 in &[4usize, 6, 8, 9, 10, 11, 12] {
         for &(cb_id, cb_enum, cb_name) in &cbs {
             let tb = trellis_bytes(k2, cols, n);
             let mut tr = vec![0u8; tb];
