@@ -1766,26 +1766,34 @@ impl Q4xEngine {
         if max_k > 0 {
             match self.cfg.spec_mode {
                 SpecMode::Lookup => {
-                    draft = self
-                        .suffix_drafter
-                        .draft(&self.state.token_history, last_token, max_k, 3);
+                    let (cand, allow_wide) = self.suffix_drafter.draft_with_confidence(
+                        &self.state.token_history,
+                        last_token,
+                        max_k,
+                        3,
+                    );
+                    draft = cand;
                     used_suffix_drafter = !draft.is_empty();
-                    // Break-even: 8..=10 eager loses to graphed M=8; >=11 wins via wide verify!
-                    if (8..=10).contains(&draft.len()) && self.use_graphs {
+                    if (!allow_wide || (8..=10).contains(&draft.len())) && self.use_graphs {
                         draft.truncate(7);
                     }
                 }
                 SpecMode::Dflash2 => {
                     // Try SuffixDrafter v5 first (raw prompt SAM + JSON/diff shadow SAM + numeric
-                    // progressions). Short coincidences (<5) fall through to DFlash2; medium
-                    // matches (5..=10) cap at 7 to hit the 10ms M=8 CUDA graph; long verbatim/shadow
-                    // matches (>=11, up to 63!) run ONE wide batched verify pass (1,000+ tok/s!).
-                    draft = self
-                        .suffix_drafter
-                        .draft(&self.state.token_history, last_token, max_k, 4);
-                    if draft.len() >= 11 {
+                    // progressions). Require >=6-token match to preempt DFlash2, and ONLY break out
+                    // of the 10ms M=8 CUDA graph for wide verify (M=12..=64) on high-confidence
+                    // matches (locked cursor, >=10-token SAM match, or polynomial progression)!
+                    let (cand, allow_wide) = self.suffix_drafter.draft_with_confidence(
+                        &self.state.token_history,
+                        last_token,
+                        max_k,
+                        6,
+                    );
+                    if allow_wide && cand.len() >= 11 {
+                        draft = cand;
                         used_suffix_drafter = true;
-                    } else if draft.len() >= 5 {
+                    } else if cand.len() >= 5 {
+                        draft = cand;
                         draft.truncate(7);
                         used_suffix_drafter = true;
                     } else if self.weights.dflash2.is_some() {

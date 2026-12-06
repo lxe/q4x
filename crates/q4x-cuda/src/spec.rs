@@ -1008,7 +1008,9 @@ impl SuffixDrafter {
         let Some(cur) = self.cursor.take() else {
             return;
         };
-        if n_acc == 0 {
+        // Require >= 4 accepted tokens before locking on for wide (M>8) continuation so
+        // accidental 1-2 token coincidences never trigger eager M=64 verification.
+        if n_acc < 4 {
             return;
         }
         let sam = match cur.source {
@@ -1067,13 +1069,27 @@ impl SuffixDrafter {
         max_draft: usize,
         min_match: usize,
     ) -> Vec<u32> {
+        self.draft_with_confidence(history, last_token, max_draft, min_match).0
+    }
+
+    /// Returns `(draft_tokens, allow_wide)` where `allow_wide == true` ONLY for high-confidence
+    /// continuations (locked cursor after >=4 accepted, raw/shadow SAM match >= 10 tokens, or
+    /// fitted polynomial numeric progression). Low-confidence matches stay `<= 7` tokens so
+    /// verification never drops out of the 10 ms `M=8` CUDA graph on coincidental n-gram hits!
+    pub fn draft_with_confidence(
+        &mut self,
+        history: &[u32],
+        last_token: u32,
+        max_draft: usize,
+        min_match: usize,
+    ) -> (Vec<u32>, bool) {
         if max_draft == 0 || history.len() < min_match {
             self.cursor = None;
-            return Vec::new();
+            return (Vec::new(), false);
         }
         self.ensure_sams(history);
 
-        // 1. O(1) cursor continuation if previous SAM match was fully aligned with bonus token.
+        // 1. O(1) cursor continuation if previous SAM match had >=4 accepted and aligned with bonus.
         if let Some(cur) = self.cursor {
             let sam = match cur.source {
                 CursorSource::RawSam => &self.raw_sam,
@@ -1085,63 +1101,71 @@ impl SuffixDrafter {
                     source: cur.source,
                     cont_pos: cur.cont_pos,
                 });
-                return out;
+                return (out, true);
             }
             self.cursor = None;
         }
 
-        // 2. Trailing recent-generation n-gram lookup (last 2,048 tokens — catches self-repetition).
+        // 2. Trailing recent-generation n-gram lookup (last 2,048 tokens — stays <= 7 unless long).
         let recent_start = history.len().saturating_sub(2048);
         let recent_draft = prompt_lookup_draft(
             &history[recent_start..],
             last_token,
-            max_draft,
+            max_draft.min(7),
             min_match,
-            8,
+            10,
         );
 
         // 3. Raw prompt Suffix Automaton (handles up to 32K prompt in O(64)).
         let mut best_draft = recent_draft;
+        let mut best_mlen: usize = if best_draft.is_empty() { 0 } else { min_match };
         let mut best_cursor: Option<DraftCursor> = None;
+        let mut allow_wide = false;
         if let Some((mlen, cont_pos)) = self.raw_sam.query_longest(history, last_token, min_match) {
-            let d = self.raw_sam.emit_from(cont_pos, max_draft);
-            if d.len() > best_draft.len() || (d.len() == best_draft.len() && mlen >= 6) {
+            let cap = if mlen >= 10 { max_draft } else { max_draft.min(7) };
+            let d = self.raw_sam.emit_from(cont_pos, cap);
+            if mlen > best_mlen || (mlen == best_mlen && d.len() > best_draft.len()) {
                 best_cursor = Some(DraftCursor {
                     source: CursorSource::RawSam,
                     cont_pos,
                 });
                 best_draft = d;
+                best_mlen = mlen;
+                allow_wide = mlen >= 10;
             }
         }
 
         // 4. Shadow Suffix Automaton (JSON-escaped + unified diff `+`/` ` prompt views).
-        // Require match >= 5 to avoid spurious short JSON escape collisions.
-        if best_draft.len() < max_draft {
+        if !allow_wide {
             let sh_min = min_match.max(5);
-            if let Some((_, cont_pos)) = self.shadow_sam.query_longest(history, last_token, sh_min)
+            if let Some((mlen, cont_pos)) =
+                self.shadow_sam.query_longest(history, last_token, sh_min)
             {
-                let d = self.shadow_sam.emit_from(cont_pos, max_draft);
-                if d.len() > best_draft.len() {
+                let cap = if mlen >= 10 { max_draft } else { max_draft.min(7) };
+                let d = self.shadow_sam.emit_from(cont_pos, cap);
+                if mlen > best_mlen || (mlen == best_mlen && d.len() > best_draft.len()) {
                     best_cursor = Some(DraftCursor {
                         source: CursorSource::ShadowSam,
                         cont_pos,
                     });
                     best_draft = d;
+                    allow_wide = mlen >= 10;
                 }
             }
         }
 
         // 5. Polynomial numeric progression drafter (tables, line numbers, JSON arrays).
-        if best_draft.len() < 5 {
+        if !allow_wide && best_draft.len() < 5 {
             let num_d = numeric_progression_draft(history, last_token, self.digit0_id, max_draft);
             if num_d.len() > best_draft.len() {
                 best_cursor = None;
                 best_draft = num_d;
+                allow_wide = true;
             }
         }
 
         self.cursor = best_cursor;
-        best_draft
+        (best_draft, allow_wide)
     }
 }
 
@@ -1222,18 +1246,21 @@ mod tests {
         let mut drafter = SuffixDrafter::new(None);
         drafter.on_prefill(prompt.len());
 
-        // Query ends with [109, 110, 111, 112] + last=113 -> longest match is 5 tokens at idx 9 -> continues 114..
+        // Query ends with [109, 110, 111, 112] + last=113 -> longest match is 5 tokens at idx 9 ->
+        // continues 114.., capped to 7 tokens (allow_wide=false) until cursor locks on!
         let mut hist = prompt.clone();
         hist.extend_from_slice(&[777, 109, 110, 111, 112]);
-        let d = drafter.draft(&hist, 113, 16, 4);
-        assert_eq!(d, (114..130).collect::<Vec<u32>>());
+        let (d, wide1) = drafter.draft_with_confidence(&hist, 113, 16, 4);
+        assert!(!wide1);
+        assert_eq!(d, (114..121).collect::<Vec<u32>>());
 
-        // Simulate full acceptance of all 16 draft tokens + bonus token 130 -> cursor advances to 131!
-        drafter.on_accept(16, 130);
+        // Simulate full acceptance of all 7 draft tokens + bonus token 121 -> cursor locks on and unlocks wide!
+        drafter.on_accept(7, 121);
         hist.push(113);
         hist.extend_from_slice(&d);
-        let d2 = drafter.draft(&hist, 130, 10, 4);
-        assert_eq!(d2, (131..141).collect::<Vec<u32>>());
+        let (d2, wide2) = drafter.draft_with_confidence(&hist, 121, 16, 4);
+        assert!(wide2);
+        assert_eq!(d2, (122..138).collect::<Vec<u32>>());
     }
 
     #[test]
