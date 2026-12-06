@@ -88,6 +88,11 @@ pub struct Q4xEngineConfig {
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
     pub loop_cd_omega: Option<f32>,
+    /// Optional runtime steering / refusal control vector GGUF (`<path>[:<scale>]`).
+    pub control_vector: Option<String>,
+    pub cvec_mode: q4x_core::cvec::CvecMode,
+    pub cvec_layer_start: usize,
+    pub cvec_layer_end: usize,
     /// Optional tokenizer for SuffixDrafter v5 JSON-escaped & unified-diff shadow views.
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
@@ -111,6 +116,10 @@ impl Default for Q4xEngineConfig {
             loop_dir: None,
             loop_depth: None,
             loop_cd_omega: None,
+            control_vector: None,
+            cvec_mode: q4x_core::cvec::CvecMode::Project,
+            cvec_layer_start: 1,
+            cvec_layer_end: 39,
             tokenizer: None,
         }
     }
@@ -165,6 +174,7 @@ struct Kernels {
     hc_apply_up_mix: Kernel,
     hc_combine: Kernel,
     mtp_add_emb_to_streams: Kernel,
+    cvec_apply_streams: Kernel,
     ple_gate_and_norm: Kernel,
     ple_dilated_conv_residual: Kernel,
     ple_history_advance: Kernel,
@@ -323,6 +333,7 @@ impl Kernels {
             hc_apply_up_mix: g.kernel("hc_apply_up_mix")?,
             hc_combine: g.kernel("hc_combine")?,
             mtp_add_emb_to_streams: g.kernel("mtp_add_emb_to_streams")?,
+            cvec_apply_streams: g.kernel("cvec_apply_streams")?,
             ple_gate_and_norm: g.kernel("ple_gate_and_norm")?,
             ple_dilated_conv_residual: g.kernel("ple_dilated_conv_residual")?,
             ple_history_advance: g.kernel("ple_history_advance")?,
@@ -1282,8 +1293,8 @@ impl Q4xEngine {
             cfg.topology
         };
 
-        let gpu0_idx = cfg.gpu0_device;
-        if gpu0_idx >= n_gpus {
+        let gpu0_idx = cfg.gpu0_device as i32;
+        if gpu0_idx < 0 || gpu0_idx >= n_gpus {
             bail!("requested CUDA device {gpu0_idx} out of range (detected {n_gpus} GPUs)");
         }
         let gpu0 = Gpu::new(gpu0_idx)?;
@@ -1318,6 +1329,10 @@ impl Q4xEngine {
             loop_dir: cfg.loop_dir.clone(),
             loop_depth: cfg.loop_depth,
             loop_cd_omega: cfg.loop_cd_omega,
+            control_vector: cfg.control_vector.clone(),
+            cvec_mode: cfg.cvec_mode,
+            cvec_layer_start: cfg.cvec_layer_start,
+            cvec_layer_end: cfg.cvec_layer_end,
         };
 
         let weights = ModelWeights::load(&gpu0, gpu1.as_ref(), &load_opts)?;
@@ -1458,6 +1473,77 @@ impl Q4xEngine {
         self.suffix_drafter.reset();
         self.last_logits = None;
         self.stats.kv_pos = 0;
+        Ok(())
+    }
+
+    /// Update the active runtime control-vector scale (`None` restores CLI default, `Some(0.0)`
+    /// disables steering for this request). Writes a single 4-byte device float so captured CUDA
+    /// graphs require zero re-capture.
+    pub fn set_cvec_scale(&mut self, scale: Option<f32>) -> Result<()> {
+        let Some(cv) = self.weights.cvec.as_mut() else {
+            return Ok(());
+        };
+        let target = scale.unwrap_or(cv.default_scale);
+        if (target - cv.active_scale).abs() <= 1e-7 {
+            return Ok(());
+        }
+        let bytes = target.to_le_bytes();
+        self.gpu0.htod_sync(cv.scale_g0.ptr, &bytes)?;
+        if let (Some(g1), Some(sc1)) = (self.gpu1.as_ref(), cv.scale_g1.as_ref()) {
+            g1.htod_sync(sc1.ptr, &bytes)?;
+        }
+        cv.active_scale = target;
+        Ok(())
+    }
+
+    fn apply_cvec_layer(&self, dense_gpu: usize, layer: usize, t_len: usize) -> Result<()> {
+        let Some(cv) = self.weights.cvec.as_ref() else {
+            return Ok(());
+        };
+        let mode = cv.mode.as_i32();
+        if dense_gpu == 0 {
+            let Some(dir) = cv.dirs_g0.get(layer).and_then(|v| v.as_ref()) else {
+                return Ok(());
+            };
+            self.gpu0.launch(
+                self.k0.cvec_apply_streams,
+                (4, t_len as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::P(dir.ptr),
+                    Arg::P(cv.scale_g0.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                    Arg::I(mode),
+                ],
+            )?;
+        } else if let (Some(g1), Some(k1), Some(s1), Some(d1), Some(sc1)) = (
+            self.gpu1.as_ref(),
+            self.k1.as_ref(),
+            self.s1_full.as_ref(),
+            cv.dirs_g1.as_ref(),
+            cv.scale_g1.as_ref(),
+        ) {
+            let Some(dir) = d1.get(layer).and_then(|v| v.as_ref()) else {
+                return Ok(());
+            };
+            g1.launch(
+                k1.cvec_apply_streams,
+                (4, t_len as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(s1.streams.ptr),
+                    Arg::P(dir.ptr),
+                    Arg::P(sc1.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
+                    Arg::I(mode),
+                ],
+            )?;
+        }
         Ok(())
     }
 
@@ -2053,8 +2139,10 @@ impl Q4xEngine {
             }
 
             // Can we fuse MoE combine + next layer's `attn_hc` grouped norm?
-            // Safe whenever next layer exists, is not a loop boundary, has no PLE, stays on the same dense GPU, and t_len <= MAX_EXCHANGE_TOKENS!
+            // Safe whenever next layer exists, is not a loop boundary, has no PLE, stays on the same dense GPU, has no cvec on this layer, and t_len <= MAX_EXCHANGE_TOKENS!
+            let has_cvec = self.weights.cvec.as_ref().is_some_and(|cv| cv.covers(l));
             let can_fuse_next_norm = !step.next_is_boundary
+                && !has_cvec
                 && t_len <= MAX_EXCHANGE_TOKENS
                 && l + 1 < n_layers
                 && self.weights.layers[l + 1].ple.is_none()
@@ -2206,6 +2294,11 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
                 next_norm_fused = can_fuse_next_norm;
+            }
+
+            if has_cvec {
+                self.apply_cvec_layer(dense_gpu, l, t_len)?;
+                next_norm_fused = false;
             }
 
             if self.run_loop_post_step(step, t_len)? {
@@ -2927,7 +3020,9 @@ impl Q4xEngine {
                 }
             }
 
+            let has_cvec = self.weights.cvec.as_ref().is_some_and(|cv| cv.covers(l));
             let can_fuse_next_norm = !step.next_is_boundary
+                && !has_cvec
                 && t_len <= MAX_EXCHANGE_TOKENS
                 && l + 1 < n_layers
                 && self.weights.layers[l + 1].ple.is_none()
@@ -3117,6 +3212,11 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
                 next_norm_fused = can_fuse_next_norm;
+            }
+
+            if has_cvec {
+                self.apply_cvec_layer(dense_gpu, l, t_len)?;
+                next_norm_fused = false;
             }
 
             if self.run_loop_post_step(step, t_len)? {

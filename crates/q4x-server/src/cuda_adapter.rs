@@ -10,7 +10,7 @@ use crate::engine::{
 };
 use crate::sample::Sampler;
 
-pub use q4x_cuda::KvMode;
+pub use q4x_cuda::{CvecMode, KvMode};
 
 /// Configuration for constructing a CUDA-backed `CudaEngine`.
 #[derive(Debug, Clone)]
@@ -31,6 +31,10 @@ pub struct CudaEngineOptions {
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
     pub loop_cd_omega: Option<f32>,
+    pub control_vector: Option<String>,
+    pub cvec_mode: CvecMode,
+    pub cvec_layer_start: usize,
+    pub cvec_layer_end: usize,
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
 
@@ -79,6 +83,10 @@ impl CudaEngine {
             loop_dir: opts.loop_dir,
             loop_depth: opts.loop_depth,
             loop_cd_omega: opts.loop_cd_omega,
+            control_vector: opts.control_vector,
+            cvec_mode: opts.cvec_mode,
+            cvec_layer_start: opts.cvec_layer_start,
+            cvec_layer_end: opts.cvec_layer_end,
             tokenizer: opts.tokenizer,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
@@ -109,6 +117,10 @@ impl InferenceEngine for CudaEngine {
 
     fn reset(&mut self) -> Result<()> {
         self.inner.reset()
+    }
+
+    fn set_cvec_scale(&mut self, scale: Option<f32>) -> Result<()> {
+        self.inner.set_cvec_scale(scale)
     }
 
     fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {

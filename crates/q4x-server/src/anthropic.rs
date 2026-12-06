@@ -44,6 +44,12 @@ pub struct MessagesRequest {
     pub thinking: Option<AnthropicThinking>,
     #[serde(default)]
     pub output_config: Option<AnthropicOutputConfig>,
+    #[serde(default)]
+    pub control_vector: Option<bool>,
+    #[serde(default)]
+    pub experimental_speed_projection: Option<bool>,
+    #[serde(default)]
+    pub cvec_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -129,6 +135,11 @@ pub async fn messages(
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
         max_draft: 63,
+        cvec_scale: crate::openai::resolve_cvec_scale(
+            req.cvec_scale,
+            req.control_vector,
+            req.experimental_speed_projection,
+        ),
     };
 
     let msg_id = request_id("msg_");

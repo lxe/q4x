@@ -228,6 +228,11 @@ pub trait InferenceEngine: Send {
         anyhow::bail!("vision encoder is not loaded")
     }
 
+    /// Update active runtime control-vector scale (`None` = server default, `Some(0.0)` = disabled).
+    fn set_cvec_scale(&mut self, _scale: Option<f32>) -> Result<()> {
+        Ok(())
+    }
+
     /// Current engine telemetry & timing breakdown.
     fn stats(&self) -> EngineStats;
 }
@@ -243,6 +248,8 @@ pub struct GenParams {
     pub images: Arc<Vec<ImageInput>>,
     /// Max speculative draft tokens per step (0 = auto / disabled if engine spec_mode == None).
     pub max_draft: usize,
+    /// Optional per-request runtime control-vector scale override (`None` = server default, `Some(0.0)` = off).
+    pub cvec_scale: Option<f32>,
 }
 
 impl Default for GenParams {
@@ -253,6 +260,7 @@ impl Default for GenParams {
             stop_token_ids: Vec::new(),
             images: Arc::new(Vec::new()),
             max_draft: 63,
+            cvec_scale: None,
         }
     }
 }
@@ -564,8 +572,10 @@ fn execute_job<E: InferenceEngine>(
     }
 
     let t_prefill = Instant::now();
-    // Vision requests bypass text-only prefix caching so image embeddings are never aliased.
-    let use_cache = cache.enabled() && job.params.images.is_empty();
+    engine.set_cvec_scale(job.params.cvec_scale)?;
+    // Vision requests or per-request control-vector overrides bypass prefix caching so KV states are never aliased.
+    let use_cache =
+        cache.enabled() && job.params.images.is_empty() && job.params.cvec_scale.is_none();
 
     let (session_id, cached_tokens, mut logits) = if use_cache {
         let plan = cache.prepare_prompt(engine, &job.prompt)?;

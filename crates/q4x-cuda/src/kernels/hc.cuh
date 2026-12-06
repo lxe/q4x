@@ -1311,3 +1311,59 @@ extern "C" __global__ void mtp_add_emb_to_streams(
         st[c * D] += e;
     }
 }
+
+// Runtime steering / refusal control vector applied in place to all HC residual streams.
+// Reads `*scale_dev` from device memory so per-request enable/disable/scaling works inside
+// captured CUDA graphs with zero re-capture.
+//   mode == 0 (Project): x <- x - (*scale_dev) * (x . v_hat) * v_hat
+//   mode == 1 (Add):     x <- x + (*scale_dev) * v
+// grid (HC, T, 1), block 256
+extern "C" __global__ void __launch_bounds__(256) cvec_apply_streams(
+    float* __restrict__ streams,
+    const float* __restrict__ dir,
+    const float* __restrict__ scale_dev,
+    int D,
+    int HC,
+    int mode
+) {
+    const float scale = *scale_dev;
+    if (scale == 0.0f) return;
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    float* x = streams + ((size_t)t * HC + c) * D;
+    if (mode == 1) {
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            x[d] = fmaf(scale, dir[d], x[d]);
+        }
+        return;
+    }
+    __shared__ float sh[32];
+    if (D == 2048) {
+        float xv[8], vv[8];
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = threadIdx.x + i * 256;
+            xv[i] = x[d];
+            vv[i] = dir[d];
+            dot = fmaf(xv[i], vv[i], dot);
+        }
+        dot = block_sum(dot, sh);
+        const float coeff = -scale * dot;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = threadIdx.x + i * 256;
+            x[d] = fmaf(coeff, vv[i], xv[i]);
+        }
+    } else {
+        float dot = 0.0f;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            dot = fmaf(x[d], dir[d], dot);
+        }
+        dot = block_sum(dot, sh);
+        const float coeff = -scale * dot;
+        for (int d = threadIdx.x; d < D; d += blockDim.x) {
+            x[d] = fmaf(coeff, dir[d], x[d]);
+        }
+    }
+}

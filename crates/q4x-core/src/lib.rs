@@ -3,6 +3,7 @@
 
 pub mod config;
 pub mod cpu_ref;
+pub mod cvec;
 pub mod format;
 pub mod ple;
 pub mod q8;

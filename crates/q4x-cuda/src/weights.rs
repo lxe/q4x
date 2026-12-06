@@ -11,6 +11,7 @@ use crate::gpu::{Arg, Buf, Gpu, Kernel};
 use crate::handoff::Topology;
 use anyhow::{bail, Context, Result};
 use q4x_core::config::{DFlash2Config, LayerType, Qwen4Config, Qwen4TextConfig};
+use q4x_core::cvec::{ControlVector, CvecMode};
 use q4x_core::format::{
     DType, DraftVocabFile, ExpertRank, Q4xFile, TensorMeta, TrellisCodebook, TrellisMeta,
 };
@@ -735,6 +736,30 @@ impl LmHeadMat {
     }
 }
 
+/// GPU-resident runtime control vector (refusal / steering direction per layer).
+pub struct CvecWeights {
+    pub dirs_g0: Vec<Option<Buf>>,
+    pub dirs_g1: Option<Vec<Option<Buf>>>,
+    pub scale_g0: Buf,
+    pub scale_g1: Option<Buf>,
+    pub default_scale: f32,
+    pub active_scale: f32,
+    pub mode: CvecMode,
+    pub layer_start: usize,
+    pub layer_end: usize,
+}
+
+impl CvecWeights {
+    pub fn covers(&self, layer: usize) -> bool {
+        self.dirs_g0.get(layer).is_some_and(|v| v.is_some())
+            || self
+                .dirs_g1
+                .as_ref()
+                .and_then(|v| v.get(layer))
+                .is_some_and(|v| v.is_some())
+    }
+}
+
 /// Complete loaded GPU + host-RAM weights for `Qwen/Qwen4-35B-A3B`.
 pub struct ModelWeights {
     pub cfg: Qwen4Config,
@@ -751,6 +776,7 @@ pub struct ModelWeights {
     pub mtp: Option<MtpWeights>,
     pub dflash2: Option<DFlash2Weights>,
     pub loop_adapter: Option<LoopAdapterWeights>,
+    pub cvec: Option<CvecWeights>,
     pub host: Arc<HostEmbedPle>,
     pub ple_prefetch: PlePrefetcher,
     pub gpu0_weight_bytes: usize,
@@ -1433,6 +1459,10 @@ pub struct LoadOptions {
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
     pub loop_cd_omega: Option<f32>,
+    pub control_vector: Option<String>,
+    pub cvec_mode: CvecMode,
+    pub cvec_layer_start: usize,
+    pub cvec_layer_end: usize,
 }
 
 impl ModelWeights {
@@ -1791,6 +1821,20 @@ impl ModelWeights {
             None => None,
         };
 
+        let cvec = match &opts.control_vector {
+            Some(spec) if !spec.is_empty() => Some(load_cvec_weights(
+                gpu0,
+                gpu1,
+                &layers,
+                spec,
+                opts.cvec_mode,
+                opts.cvec_layer_start,
+                opts.cvec_layer_end,
+                tc.hidden_size,
+            )?),
+            _ => None,
+        };
+
         let host = if is_amalgam {
             Arc::new(HostEmbedPle::open_from_q4x(
                 Arc::clone(q4x_holder.as_ref().unwrap()),
@@ -1825,6 +1869,7 @@ impl ModelWeights {
             mtp,
             dflash2,
             loop_adapter,
+            cvec,
             host,
             ple_prefetch,
             gpu0_weight_bytes: free0_before.saturating_sub(free0_after),
@@ -2396,4 +2441,76 @@ fn load_dflash2(
 
     let search = dflash2_search_dirs(cfg_dir, Some(path), model_path);
     load_dflash2_from_src(gpu0, repack0, &src, cfg, "", &search)
+}
+
+fn load_cvec_weights(
+    gpu0: &Gpu,
+    gpu1: Option<&Gpu>,
+    layers: &[LayerWeights],
+    spec: &str,
+    mode: CvecMode,
+    layer_start: usize,
+    layer_end: usize,
+    hidden_dim: usize,
+) -> Result<CvecWeights> {
+    let (path_str, scale) = ControlVector::parse_path_scale(spec);
+    let n_layers = layers.len();
+    let cv = ControlVector::from_gguf(
+        Path::new(&path_str),
+        scale,
+        mode,
+        layer_start,
+        layer_end,
+        n_layers,
+        hidden_dim,
+    )?;
+
+    let mut dirs_g0: Vec<Option<Buf>> = (0..n_layers).map(|_| None).collect();
+    let has_g1_dense = gpu1.is_some() && layers.iter().any(|l| l.dense_gpu != 0);
+    let mut dirs_g1: Option<Vec<Option<Buf>>> = if has_g1_dense {
+        Some((0..n_layers).map(|_| None).collect())
+    } else {
+        None
+    };
+
+    for (l, maybe_dir) in cv.dirs.iter().enumerate() {
+        let Some(v) = maybe_dir else { continue };
+        if layers[l].dense_gpu == 0 {
+            dirs_g0[l] = Some(gpu0.upload(v)?);
+        } else if let (Some(g1), Some(d1)) = (gpu1, dirs_g1.as_mut()) {
+            d1[l] = Some(g1.upload(v)?);
+        }
+    }
+
+    let scale_g0 = gpu0.upload(&[scale])?;
+    let scale_g1 = if has_g1_dense {
+        match gpu1 {
+            Some(g1) => Some(g1.upload(&[scale])?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    eprintln!(
+        "[q4x] loaded runtime control vector {} ({} active layers in L{}..={}, mode={:?}, scale={:.3})",
+        path_str,
+        cv.num_active_layers(),
+        layer_start,
+        layer_end,
+        mode,
+        scale,
+    );
+
+    Ok(CvecWeights {
+        dirs_g0,
+        dirs_g1,
+        scale_g0,
+        scale_g1,
+        default_scale: scale,
+        active_scale: scale,
+        mode,
+        layer_start,
+        layer_end,
+    })
 }

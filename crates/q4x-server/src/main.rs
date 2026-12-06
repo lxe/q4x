@@ -24,7 +24,7 @@ use q4x_server::prefix_cache::{CacheContextFingerprint, PrefixCacheConfig};
 use q4x_server::webui::resolve_webui_dir;
 
 #[cfg(feature = "cuda")]
-use q4x_server::cuda_adapter::{CudaEngine, CudaEngineOptions, KvMode};
+use q4x_server::cuda_adapter::{CudaEngine, CudaEngineOptions, CvecMode, KvMode};
 
 #[derive(Parser)]
 #[command(
@@ -91,6 +91,22 @@ impl From<CliKvMode> for KvMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, ValueEnum)]
+enum CliCvecMode {
+    Project,
+    Add,
+}
+
+#[cfg(feature = "cuda")]
+impl From<CliCvecMode> for CvecMode {
+    fn from(v: CliCvecMode) -> Self {
+        match v {
+            CliCvecMode::Project => CvecMode::Project,
+            CliCvecMode::Add => CvecMode::Add,
+        }
+    }
+}
+
 #[derive(Subcommand)]
 enum Cmd {
     /// Start the OpenAI + Anthropic + llama.cpp WebUI HTTP server.
@@ -143,6 +159,18 @@ enum Cmd {
         /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
         #[arg(long = "loopcd-omega")]
         loop_cd_omega: Option<f32>,
+        /// Optional runtime steering / refusal control vector GGUF (`<path>[:<scale>]`).
+        #[arg(long)]
+        control_vector: Option<String>,
+        /// Control vector mode (`project` orthogonal projection or `add` additive steering).
+        #[arg(long, value_enum, default_value_t = CliCvecMode::Project)]
+        cvec_mode: CliCvecMode,
+        /// First layer (inclusive) to apply control vector (default 1).
+        #[arg(long, default_value_t = 1)]
+        cvec_layer_start: usize,
+        /// Last layer (inclusive) to apply control vector (default 39).
+        #[arg(long, default_value_t = 39)]
+        cvec_layer_end: usize,
         /// Context window length (tokens).
         #[arg(long, default_value_t = 262_144)]
         ctx: usize,
@@ -207,6 +235,18 @@ enum Cmd {
         /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
         #[arg(long = "loopcd-omega")]
         loop_cd_omega: Option<f32>,
+        /// Optional runtime steering / refusal control vector GGUF (`<path>[:<scale>]`).
+        #[arg(long)]
+        control_vector: Option<String>,
+        /// Control vector mode (`project` or `add`).
+        #[arg(long, value_enum, default_value_t = CliCvecMode::Project)]
+        cvec_mode: CliCvecMode,
+        /// First layer (inclusive) to apply control vector (default 1).
+        #[arg(long, default_value_t = 1)]
+        cvec_layer_start: usize,
+        /// Last layer (inclusive) to apply control vector (default 39).
+        #[arg(long, default_value_t = 39)]
+        cvec_layer_end: usize,
         /// Context window length.
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
@@ -265,6 +305,18 @@ enum Cmd {
         /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
         #[arg(long = "loopcd-omega")]
         loop_cd_omega: Option<f32>,
+        /// Optional runtime steering / refusal control vector GGUF (`<path>[:<scale>]`).
+        #[arg(long)]
+        control_vector: Option<String>,
+        /// Control vector mode (`project` or `add`).
+        #[arg(long, value_enum, default_value_t = CliCvecMode::Project)]
+        cvec_mode: CliCvecMode,
+        /// First layer (inclusive) to apply control vector (default 1).
+        #[arg(long, default_value_t = 1)]
+        cvec_layer_start: usize,
+        /// Last layer (inclusive) to apply control vector (default 39).
+        #[arg(long, default_value_t = 39)]
+        cvec_layer_end: usize,
         /// Prompt length in tokens.
         #[arg(long, default_value_t = 4096)]
         prompt_len: usize,
@@ -415,6 +467,10 @@ async fn main() -> Result<()> {
             loop_dir,
             loop_depth,
             loop_cd_omega,
+            control_vector,
+            cvec_mode,
+            cvec_layer_start,
+            cvec_layer_end,
             ctx,
             host,
             port,
@@ -543,6 +599,10 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        control_vector,
+                        cvec_mode: cvec_mode.into(),
+                        cvec_layer_start,
+                        cvec_layer_end,
                         tokenizer: Some(tokenizer.clone()),
                     };
                     tracing::info!(
@@ -566,7 +626,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -613,6 +673,10 @@ async fn main() -> Result<()> {
             loop_dir,
             loop_depth,
             loop_cd_omega,
+            control_vector,
+            cvec_mode,
+            cvec_layer_start,
+            cvec_layer_end,
             ctx,
             teacher,
             per_pos,
@@ -675,6 +739,10 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        control_vector,
+                        cvec_mode: cvec_mode.into(),
+                        cvec_layer_start,
+                        cvec_layer_end,
                         tokenizer: None,
                     };
                     let mut eng = CudaEngine::load(opts)?;
@@ -683,7 +751,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, ctx, teacher, per_pos, max_seqs);
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -705,6 +773,10 @@ async fn main() -> Result<()> {
             loop_dir,
             loop_depth,
             loop_cd_omega,
+            control_vector,
+            cvec_mode,
+            cvec_layer_start,
+            cvec_layer_end,
             prompt_len,
             gen_len,
             spec,
@@ -776,6 +848,10 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        control_vector,
+                        cvec_mode: cvec_mode.into(),
+                        cvec_layer_start,
+                        cvec_layer_end,
                         tokenizer: bench_tok,
                     };
                     let mut eng = CudaEngine::load(opts)?;
@@ -784,7 +860,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );

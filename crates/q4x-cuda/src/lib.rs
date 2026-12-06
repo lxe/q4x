@@ -14,6 +14,7 @@ pub mod state;
 pub mod weights;
 
 pub use handoff::{Topology, MAX_EXCHANGE_TOKENS, MAX_VERIFY_TOKENS};
+pub use q4x_core::cvec::CvecMode;
 pub use spec::{
     lossless_verify, numeric_progression_draft, prompt_lookup_draft, SamplerParams, SpecMode,
     SpecStepOut, SuffixDrafter,

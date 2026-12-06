@@ -74,6 +74,29 @@ pub struct ChatCompletionRequest {
     pub enable_thinking: Option<bool>,
     #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
+    /// Per-request toggle for loaded runtime control vector (`false` sets scale=0.0).
+    #[serde(default)]
+    pub control_vector: Option<bool>,
+    /// Alias for `control_vector` matching Strata's request parameter name.
+    #[serde(default)]
+    pub experimental_speed_projection: Option<bool>,
+    /// Explicit per-request runtime control vector scale override.
+    #[serde(default)]
+    pub cvec_scale: Option<f32>,
+}
+
+pub(crate) fn resolve_cvec_scale(
+    cvec_scale: Option<f32>,
+    control_vector: Option<bool>,
+    experimental_speed_projection: Option<bool>,
+) -> Option<f32> {
+    if let Some(s) = cvec_scale {
+        return Some(s);
+    }
+    match control_vector.or(experimental_speed_projection) {
+        Some(false) => Some(0.0),
+        _ => None,
+    }
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -165,6 +188,11 @@ pub async fn chat_completions(
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
         max_draft: 63,
+        cvec_scale: resolve_cvec_scale(
+            req.cvec_scale,
+            req.control_vector,
+            req.experimental_speed_projection,
+        ),
     };
 
     let id = request_id("chatcmpl-");
@@ -533,6 +561,12 @@ pub struct ResponsesRequest {
     pub top_k: Option<usize>,
     #[serde(default)]
     pub reasoning: Option<ResponsesReasoning>,
+    #[serde(default)]
+    pub control_vector: Option<bool>,
+    #[serde(default)]
+    pub experimental_speed_projection: Option<bool>,
+    #[serde(default)]
+    pub cvec_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -631,6 +665,11 @@ pub async fn responses(
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
         max_draft: 63,
+        cvec_scale: resolve_cvec_scale(
+            req.cvec_scale,
+            req.control_vector,
+            req.experimental_speed_projection,
+        ),
     };
 
     let resp_id = request_id("resp_");
