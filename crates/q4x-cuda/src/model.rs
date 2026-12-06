@@ -1647,12 +1647,13 @@ impl Q4xEngine {
         if max_k > 0 {
             match self.cfg.spec_mode {
                 SpecMode::Lookup => {
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 3, 6);
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 3, 6);
                 }
                 SpecMode::Dflash2 => {
                     // Only short-circuit DFlash2 on long verbatim n-gram spans (>= 5 tokens)
                     // so short 2-4 token coincidences never throw away a 7-token DFlash2 block!
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 4, 8);
+                    // Cap at 7 so M = draft + 1 <= 8 stays inside the CUDA graph (avoiding 19ms eager fallback).
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 4, 8);
                     if draft.len() < 5 && self.weights.dflash2.is_some() {
                         let k_df = max_k.min(7);
                         let bs = self.weights.dflash2.as_ref().unwrap().cfg.dflash_config.block_size.min(8);
@@ -1672,7 +1673,7 @@ impl Q4xEngine {
                     }
                 }
                 SpecMode::Mtp => {
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k, 4, 8);
+                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 4, 8);
                     if draft.len() < 2 {
                         draft = self.draft_mtp(last_token, max_k.min(4))?;
                     }
@@ -7388,10 +7389,12 @@ impl Q4xEngine {
         };
         let (ctx_len, ctx_start) = match &self.state.dflash2 {
             Some(df_st) => {
+                // Reserve 8 guard slots so speculative verify writes (r = n_keep..7) never alias
+                // live attention context `[ctx_pos - ctx_len .. ctx_pos - 1]` mod `ring_cap`!
                 let cl = df_st
                     .ctx_pos
                     .saturating_sub(df_st.ctx_start_valid)
-                    .min(df_st.ring_cap);
+                    .min(df_st.ring_cap.saturating_sub(8));
                 let cs = df_st.ctx_pos.saturating_sub(cl);
                 (cl, cs)
             }

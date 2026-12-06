@@ -661,6 +661,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_gu_q8_dp4a(
     if (r >= inter) return;
 
     const int e = sel[(size_t)t * MOE_K + j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     if (s.gu_ptr == 0 || s.gu_fmt != 0) return;
 
@@ -727,6 +728,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_down_q8_dp4a(
     if (r < D) {
         for (int j = 0; j < MOE_K; ++j) {
             const int e = sel[(size_t)t * MOE_K + j];
+            if (e < 0) continue;
             const ExpertSlot s = tab[e];
             if (s.dn_ptr == 0 || s.dn_fmt != 0) continue;
             const int8_t* qs = reinterpret_cast<const int8_t*>(s.dn_ptr) + (size_t)r * inter;
@@ -850,6 +852,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_gu_dense_or_q8(
     if (r >= inter) return;
 
     const int e = sel[(size_t)t * MOE_K + j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     if (s.gu_ptr == 0 || s.gu_fmt == 1) return; // skip non-resident or trellis (handled by trellis path)
 
@@ -882,6 +885,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_down_dense_or_q8(
     float sum = 0.0f;
     for (int j = 0; j < MOE_K; ++j) {
         const int e = sel[(size_t)t * MOE_K + j];
+        if (e < 0) continue;
         const ExpertSlot s = tab[e];
         if (s.dn_ptr == 0 || s.dn_fmt == 1) continue;
         const float* hj = h_in + ((size_t)t * MOE_K + j) * inter;
@@ -1127,6 +1131,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_inner_m1(
 ) {
     const int j = blockIdx.y;
     const int e = sel[j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     const uint64_t wptr = is_down ? s.dn_ptr : s.gu_ptr;
     const int fmt = is_down ? s.dn_fmt : s.gu_fmt;
@@ -1385,6 +1390,7 @@ extern "C" __global__ void __launch_bounds__(128, 8) moe_trellis_inner_m1_mul1(
 ) {
     const int j = blockIdx.y;
     const int e = sel[j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     const uint64_t wptr = is_down ? s.dn_ptr : s.gu_ptr;
     const int fmt = is_down ? s.dn_fmt : s.gu_fmt;
@@ -1432,7 +1438,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     // Pass 1: parallel shared-memory histogram over all `T * 8` slots!
     for (int i = tid; i < n_tot; i += 256) {
         const int e = __ldg(&sel[i]);
-        atomicAdd(&s_cnt_e[e], 1);
+        if (e >= 0) atomicAdd(&s_cnt_e[e], 1);
     }
     __syncthreads();
 
@@ -1452,7 +1458,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_group_unique_csr(
     // Pass 2: scatter slot indices into CSR array!
     for (int i = tid; i < n_tot; i += 256) {
         const int e = __ldg(&sel[i]);
-        if (s_wpos[e] >= 0) {
+        if (e >= 0 && s_wpos[e] >= 0) {
             const int dst = atomicAdd(&s_wpos[e], 1);
             uniq_slots[dst] = i;
         }

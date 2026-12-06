@@ -134,6 +134,7 @@ extern "C" __global__ void df2_norm_rope(
     __shared__ float y_sh[DF2_HD];
     if (df2_params != nullptr) pos0 = df2_params[0];
     const int r = blockIdx.x;
+    if (ring_cap > 0 && df2_params != nullptr && r >= df2_params[1]) return;
     const int h = blockIdx.y;
     const int d = threadIdx.x; // 0..127
 
@@ -182,6 +183,7 @@ extern "C" __global__ void df2_store_v_ring(
     const int row_elems = nkv * DF2_HD;
     if (idx >= rows * row_elems) return;
     const int r = idx / row_elems;
+    if (pos_dev != nullptr && r >= pos_dev[1]) return;
     const int col = idx % row_elems;
     const int dst_row = (pos0 + r) % ring_cap;
     v_ring[(size_t)dst_row * row_elems + col] = __float2half_rn(v_in[idx]);
