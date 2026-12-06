@@ -277,7 +277,8 @@ def calibrate_layer_kl_sensitivities(
     )
 
     print("[rco] Measuring exact end-to-end KL sensitivity across depth strata on teacher_eval.bin ...")
-    tseqs = load_teacher_eval(teacher_eval_path)[:max_seqs]
+    _, all_tseqs = load_teacher_eval(teacher_eval_path)
+    tseqs = all_tseqs[:max_seqs]
     seqs_ids = [torch.from_numpy(s.input_ids) for s in tseqs]
     store = ShardedSafetensorsStore(src_dir)
 
@@ -310,8 +311,7 @@ def calibrate_layer_kl_sensitivities(
         kl_sum, pos_sum = 0.0, 0
         for s, lg in zip(tseqs, logits_list):
             m = compute_kl_and_top1(lg.to(device), s.topk_ids, s.topk_logprobs)
-            # Use Prose+Long (high-mass) positions so masked chat-prompt noise doesn't skew RCO!
-            if m["kl"] < 0.5:
+            if math.isfinite(m["kl"]):
                 kl_sum += m["kl"] * m["positions"]
                 pos_sum += m["positions"]
         return kl_sum / max(pos_sum, 1)
