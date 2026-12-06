@@ -291,14 +291,14 @@ SPEED_WORKLOADS = [
         "Below is `geometry.py`. Please output the ENTIRE updated file verbatim with ONLY two small edits: change `fov: float = 2.4` to `fov: float = 2.8` and change `dist: float = 4.0` to `dist: float = 4.5`. Output ONLY the complete updated Python code block.\n\n```python\n"
         + CODE_FILE
         + "```",
-        600,
+        900,
     ),
     (
         "agentic_json_write_file",
         'You are a coding agent. Update `geometry.py` below so that `fov: float = 2.4` becomes `fov: float = 3.0` and keep EVERY OTHER LINE IDENTICAL. Respond ONLY with a single raw JSON object of the form `{"tool": "write_file", "path": "geometry.py", "content": "..."}` where `content` is the complete JSON-escaped updated file.\n\n```python\n'
         + CODE_FILE
         + "```",
-        700,
+        1024,
     ),
     (
         "numeric_progression",

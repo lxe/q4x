@@ -138,6 +138,14 @@ def get_bit_plan(plan_name: str, num_layers: int = 40) -> List[Tuple[float, floa
     if plan_name == "trellis_2.0_gu32":
         # Candidate 2.0 bpw gate_up for front 32 layers (L32..39 back-half stays >= 3.0 bpw)
         return [(2.0 if l < 32 else 3.0, 3.0) for l in range(num_layers)]
+    if plan_name == "trellis_rco_frontier":
+        # Complete the empirically discovered Qwen4 front-heavy RCO frontier:
+        #   - L00..15 (17x higher KL Jacobian): unlock 6.0 bpw for gu & dn
+        #   - L30..39 (17x lower KL Jacobian): unlock 2.0 bpw for gu & dn
+        return [
+            (6.0, 6.0) if l < 16 else ((2.0, 2.0) if l >= 30 else (4.0, 4.0))
+            for l in range(num_layers)
+        ]
     if plan_name == "trellis_mixed_5.3":
         # High-fidelity sweet spot: early/late (0..3, 36..39) at (6.0, 6.0), middle at (5.0, 5.5) -> avg 5.333 bpw
         plan = []
