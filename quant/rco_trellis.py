@@ -276,9 +276,13 @@ def calibrate_layer_kl_sensitivities(
         run_streamed_forward,
     )
 
-    print("[rco] Measuring exact end-to-end KL sensitivity across depth strata on teacher_eval.bin ...")
+    print("[rco] Measuring exact UNMASKED (mass>=0.99) end-to-end KL sensitivity across depth strata ...")
     _, all_tseqs = load_teacher_eval(teacher_eval_path)
-    tseqs = all_tseqs[:max_seqs]
+    # Use diverse real domains (Rust, Math, Factual Prose, Python) and filter strictly to
+    # high-mass (teacher top-256 mass >= 0.99) generation positions so masked chat-template
+    # `<|im_start|>system/user` prompt tokens never bias the layer sensitivity Jacobian!
+    preferred = {"code_rust", "math_proof", "factual_recall", "code_python"}
+    tseqs = [s for s in all_tseqs if s.name in preferred] or all_tseqs[:max_seqs]
     seqs_ids = [torch.from_numpy(s.input_ids) for s in tseqs]
     store = ShardedSafetensorsStore(src_dir)
 
@@ -310,10 +314,23 @@ def calibrate_layer_kl_sensitivities(
         assert logits_list is not None
         kl_sum, pos_sum = 0.0, 0
         for s, lg in zip(tseqs, logits_list):
-            m = compute_kl_and_top1(lg.to(device), s.topk_ids, s.topk_logprobs)
-            if math.isfinite(m["kl"]):
-                kl_sum += m["kl"] * m["positions"]
-                pos_sum += m["positions"]
+            lg_d = lg.to(device)
+            tk_ids = torch.from_numpy(s.topk_ids).to(device=device, dtype=torch.long)
+            tk_lp = torch.from_numpy(s.topk_logprobs).to(device=device, dtype=torch.float32)
+            n_pos = lg_d.shape[0]
+            for st in range(0, n_pos, 128):
+                en = min(st + 128, n_pos)
+                p_t = tk_lp[st:en].exp()
+                mass = p_t.sum(dim=-1)
+                valid = mass >= 0.99
+                if not bool(valid.any()):
+                    continue
+                log_q = torch.nn.functional.log_softmax(lg_d[st:en].float(), dim=-1)
+                q_at_tk = log_q.gather(dim=-1, index=tk_ids[st:en])
+                kl_pos = (p_t * (tk_lp[st:en] - q_at_tk)).sum(dim=-1) / mass.clamp_min(1e-8)
+                kl_v = kl_pos[valid]
+                kl_sum += float(kl_v.sum().item())
+                pos_sum += int(kl_v.numel())
         return kl_sum / max(pos_sum, 1)
 
     # Probe 8 depth bands x 2 roles = 16 exact end-to-end KL measurements (~5 min total!)

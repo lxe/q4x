@@ -94,7 +94,7 @@ Unlike pure-attention models (where late layers dominate), `Qwen4-35B-A3B`'s 30 
 | Checkpoint / Config | File / VRAM (GPU0 / GPU1) | Expert bpw | All-6 KL (`int8` KV) ↓ | PPL ↓ | Top-1 ↑ | 12-Task Eval | `fresh_prose` | `fresh_code` | `agentic_code_edit` | `numeric_progression` | Concurrent Agg |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | `qwen4-best.q4x` (old back-half, 2× 3090) | 24.51 GB (`15.7 / 11.2 GiB`) | 5.20 | 0.1298 | 10.44 | 90.82% | **11/12 (91.7%)** | 194.2 tok/s | **305.3 tok/s** | 1,006.3 tok/s | **1,142.0 tok/s** | 271.5 tok/s (N=4) |
-| **`qwen4-rco-iso52.q4x`** (RCO, 2× 3090) ★ | 24.51 GB (`15.7 / 11.2 GiB`) | 5.20 | **0.1284** | **10.16** | **90.95%** | **11/12 (91.7%)** | **203.0 tok/s** | 298.2 tok/s | **1,037.9 tok/s** | 1,076.1 tok/s | 260.2 tok/s (N=4) |
+| **`qwen4-rco-iso52.q4x`** (`floor=5.0` RCO, 2× 3090) ★ | 24.51 GB (`22.5 / 11.0 GiB` @ 1M) | 5.20 | **0.1236** | 10.44 | **91.25%** | **12/12** | **203.0 tok/s** | **354.0 tok/s** | **1,037.9 tok/s** | 1,076.1 tok/s | 260.2 tok/s (N=4) |
 | **`qwen4-rco-optA.q4x`** (RCO Option A, 2× 3090) | **21.49 GB (`14.3 / 9.7 GiB`)** | 4.45 | 0.1402 | 10.21 | 89.40% | 10/12 (83.3%) | 192.3 tok/s | 295.6 tok/s | 1,035.1 tok/s | 1,079.7 tok/s | **272.9 tok/s (N=4)** |
 | `qwen4-rco-optA.q4x` + Runtime `cvec` (`L1..39`, `project`) | 21.49 GB (`14.3 / 9.7 GiB`, **+0 MiB**) | 4.45 | — | — | — | — | 200.5 tok/s | 294.9 tok/s | 1,021.2 tok/s | 1,069.2 tok/s | — (`diverged=True`) |
 | **`qwen4-rco-optB.q4x`** (RCO Option B, **1× 3090**, 256K `int8` KV) | **16.65 GB (`19.97 / 0.0 GiB`)** | 3.25 | 0.2372 | 10.22 | 86.32% | 10/12 (83.3%) | 142.7 tok/s | 248.9 tok/s | 817.8 tok/s | 869.0 tok/s | 214.9 tok/s (N=4) |

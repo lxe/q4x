@@ -51,7 +51,7 @@ All three **Trellis-RCO** checkpoints use empirical front-heavy bit allocation (
 
 | Pick this when you want… | Checkpoint & Flags | GPUs / VRAM | Quality & Speed (2× / 1× RTX 3090) |
 |---|---|---|---|
-| **Highest quality + fastest solo speed + 1M ctx** *(recommended default)* | **`qwen4-rco-iso52.q4x`** (`5.20 bpw`, 24.5 GB) `--topology expert-split --kv-mode nvfp4 --ctx 1048576` | 2× 3090 (`23.0 / 11.2 GiB`) | Best KL (`0.1284`), PPL (`10.16`), 11/12 live tasks · **203** prose / **298** code / **1,038 tok/s** edits |
+| **Highest quality + fastest solo speed + 1M ctx** *(recommended default)* | **`qwen4-rco-iso52.q4x`** (`5.20 bpw` floor-5.0 RCO, 24.5 GB) `--topology expert-split --kv-mode nvfp4 --ctx 1048576` | 2× 3090 (`22.5 / 11.0 GiB`) | **Record KL (`0.1236`)**, **`91.25%` Top-1**, `0.0182` prose KL, `-13%` Rust KL · **203–354** code/prose / **1,038 tok/s** edits |
 | **Lower VRAM on 2× GPUs** (extra ~3 GB headroom for huge `int8` KV) | **`qwen4-rco-optA.q4x`** (`4.45 bpw`, 21.5 GB) `--topology expert-split --kv-mode nvfp4` | 2× 3090 (`14.3 / 9.7 GiB` @ 256K) | `0.1402` KL, `10.21` PPL, 10/12 tasks · **192** prose / **296** code / **1,035 tok/s** edits |
 | **Single-GPU serving (1× 24 GB card, 0% offload)** | **`qwen4-rco-optB.q4x`** (`3.25 bpw`, 16.7 GB) `--topology single --device 0 --kv-mode int8 --ctx 262144` | **1× 3090** (`20.0 GiB`, 4.6 GiB free) | `0.2372` KL, `10.22` PPL, 10/12 tasks · **143** prose / **249** code / **818 tok/s** edits |
 | **Max concurrent / multi-agent throughput** | **`qwen4-rco-optB.q4x`** `--replicas 2 --gpus 0,1 --kv-mode int8 --ctx 262144` | 2× 3090 (`20.0 / 20.0 GiB`) | 2 independent 256K replicas · **345 tok/s aggregate** (+27% over single 2×3090 instance) |
