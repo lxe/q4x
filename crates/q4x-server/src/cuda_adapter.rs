@@ -26,6 +26,9 @@ pub struct CudaEngineOptions {
     pub max_ctx: usize,
     pub load_mtp: bool,
     pub gpu0_expert_frac: Option<f32>,
+    pub loop_dir: Option<PathBuf>,
+    pub loop_depth: Option<usize>,
+    pub loop_cd_omega: Option<f32>,
 }
 
 /// Thin adapter implementing `InferenceEngine` over `q4x_cuda::Q4xEngine`.
@@ -69,6 +72,9 @@ impl CudaEngine {
             max_ctx: opts.max_ctx,
             load_mtp,
             gpu0_expert_frac,
+            loop_dir: opts.loop_dir,
+            loop_depth: opts.loop_depth,
+            loop_cd_omega: opts.loop_cd_omega,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
         Ok(Self {

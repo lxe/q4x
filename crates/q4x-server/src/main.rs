@@ -125,6 +125,15 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override (0.0..1.0).
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
+        #[arg(long = "loop")]
+        loop_dir: Option<PathBuf>,
+        /// Optional recurrent-depth pass count override (`1`, `2`, or `3`).
+        #[arg(long)]
+        loop_depth: Option<usize>,
+        /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
+        #[arg(long = "loopcd-omega")]
+        loop_cd_omega: Option<f32>,
         /// Context window length (tokens).
         #[arg(long, default_value_t = 262_144)]
         ctx: usize,
@@ -177,6 +186,15 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
+        #[arg(long = "loop")]
+        loop_dir: Option<PathBuf>,
+        /// Optional recurrent-depth pass count override (`1`, `2`, or `3`).
+        #[arg(long)]
+        loop_depth: Option<usize>,
+        /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
+        #[arg(long = "loopcd-omega")]
+        loop_cd_omega: Option<f32>,
         /// Context window length.
         #[arg(long, default_value_t = 8192)]
         ctx: usize,
@@ -223,6 +241,15 @@ enum Cmd {
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
+        /// Optional Looped-Qwen4 recurrent-depth sidecar directory or `.safetensors` path.
+        #[arg(long = "loop")]
+        loop_dir: Option<PathBuf>,
+        /// Optional recurrent-depth pass count override (`1`, `2`, or `3`).
+        #[arg(long)]
+        loop_depth: Option<usize>,
+        /// Optional LoopCD-Hidden contrastive depth omega (e.g. `0.15`; `0.0` disables).
+        #[arg(long = "loopcd-omega")]
+        loop_cd_omega: Option<f32>,
         /// Prompt length in tokens.
         #[arg(long, default_value_t = 4096)]
         prompt_len: usize,
@@ -367,6 +394,9 @@ async fn main() -> Result<()> {
             spec,
             kv_mode,
             gpu0_expert_frac,
+            loop_dir,
+            loop_depth,
+            loop_cd_omega,
             ctx,
             host,
             port,
@@ -471,6 +501,9 @@ async fn main() -> Result<()> {
                         max_ctx: ctx,
                         load_mtp: spec_mode == SpecMode::Mtp,
                         gpu0_expert_frac,
+                        loop_dir,
+                        loop_depth,
+                        loop_cd_omega,
                     };
                     tracing::info!(
                         model = %opts.model_path.display(),
@@ -485,7 +518,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -528,6 +561,9 @@ async fn main() -> Result<()> {
             topology,
             kv_mode,
             gpu0_expert_frac,
+            loop_dir,
+            loop_depth,
+            loop_cd_omega,
             ctx,
             teacher,
             per_pos,
@@ -586,6 +622,9 @@ async fn main() -> Result<()> {
                         max_ctx: ctx.max(max_seq_len + 64),
                         load_mtp: false,
                         gpu0_expert_frac,
+                        loop_dir,
+                        loop_depth,
+                        loop_cd_omega,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
@@ -593,7 +632,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, ctx, teacher, per_pos, max_seqs);
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega, ctx, teacher, per_pos, max_seqs);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -611,6 +650,9 @@ async fn main() -> Result<()> {
             topology,
             kv_mode,
             gpu0_expert_frac,
+            loop_dir,
+            loop_depth,
+            loop_cd_omega,
             prompt_len,
             gen_len,
             spec,
@@ -675,6 +717,9 @@ async fn main() -> Result<()> {
                         max_ctx: ctx.max(prompt_len + gen_len + 64),
                         load_mtp: spec_mode == SpecMode::Mtp,
                         gpu0_expert_frac,
+                        loop_dir,
+                        loop_depth,
+                        loop_cd_omega,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_bench(&mut eng, &bcfg)?;
@@ -682,7 +727,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, loop_dir, loop_depth, loop_cd_omega);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );

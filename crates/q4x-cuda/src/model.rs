@@ -83,6 +83,9 @@ pub struct Q4xEngineConfig {
     pub max_ctx: usize,
     pub load_mtp: bool,
     pub gpu0_expert_frac: Option<f32>,
+    pub loop_dir: Option<PathBuf>,
+    pub loop_depth: Option<usize>,
+    pub loop_cd_omega: Option<f32>,
 }
 
 impl Default for Q4xEngineConfig {
@@ -100,6 +103,9 @@ impl Default for Q4xEngineConfig {
             max_ctx: 65536,
             load_mtp: false,
             gpu0_expert_frac: None,
+            loop_dir: None,
+            loop_depth: None,
+            loop_cd_omega: None,
         }
     }
 }
@@ -246,6 +252,12 @@ struct Kernels {
     df2_init_block_embed: Kernel,
     df2_topk_merge: Kernel,
     df2_selector_walk_i4: Kernel,
+    loop_workspace_prep: Kernel,
+    loop_add_inplace: Kernel,
+    loop_workspace_apply: Kernel,
+    loop_grouped_rmsnorm: Kernel,
+    loop_mixer_apply: Kernel,
+    loop_cd_hidden: Kernel,
 }
 
 impl Kernels {
@@ -372,6 +384,12 @@ impl Kernels {
             df2_init_block_embed: g.kernel("df2_init_block_embed")?,
             df2_topk_merge: g.kernel("df2_topk_merge")?,
             df2_selector_walk_i4: g.kernel("df2_selector_walk_i4")?,
+            loop_workspace_prep: g.kernel("loop_workspace_prep")?,
+            loop_add_inplace: g.kernel("loop_add_inplace")?,
+            loop_workspace_apply: g.kernel("loop_workspace_apply")?,
+            loop_grouped_rmsnorm: g.kernel("loop_grouped_rmsnorm")?,
+            loop_mixer_apply: g.kernel("loop_mixer_apply")?,
+            loop_cd_hidden: g.kernel("loop_cd_hidden")?,
         })
     }
 }
@@ -801,6 +819,35 @@ struct DualGraph {
     g1: Option<GraphExec>,
 }
 
+/// GPU0 scratch buffers for `Looped-Qwen4-35B-A3B` recurrent depth (allocated ONLY when `--loop` is loaded).
+struct LoopScratch {
+    anchor: Buf,      // [C, 8192] f32
+    m_prev: Buf,      // [C, 8192] f32
+    m0: Option<Buf>,  // [C, 8192] f32 (only when loop_cd_omega != 0)
+    ns: Buf,          // [C, 8192] f32
+    na: Buf,          // [C, 8192] f32 (also reused as `delta` after entry_a_a!)
+    mid: Buf,         // [C, rank] f32
+    mid_b: Buf,       // [C, rank] f32
+    rms: Buf,         // [C, 8] f32
+}
+
+impl LoopScratch {
+    fn alloc(g: &Gpu, rank: usize, need_m0: bool) -> Result<Self> {
+        let c = PREFILL_CHUNK;
+        let st_bytes = c * HC_DIM * 4;
+        Ok(Self {
+            anchor: g.alloc(st_bytes)?,
+            m_prev: g.alloc(st_bytes)?,
+            m0: if need_m0 { Some(g.alloc(st_bytes)?) } else { None },
+            ns: g.alloc(st_bytes)?,
+            na: g.alloc(st_bytes)?,
+            mid: g.alloc(c * rank * 4)?,
+            mid_b: g.alloc(c * rank * 4)?,
+            rms: g.alloc(c * 8 * 4)?,
+        })
+    }
+}
+
 pub struct Q4xEngine {
     pub cfg: Q4xEngineConfig,
     gpu0: Gpu,
@@ -813,6 +860,7 @@ pub struct Q4xEngine {
     s0: Scratch,
     s1_full: Option<Scratch>,
     s1_aux: Option<AuxMoeScratch>,
+    loop_sc: Option<LoopScratch>,
     /// Pinned host staging buffers for zero-sync async H2D of embed_tokens, PLE, and pos0!
     embed_stage: HostBuf,
     ple_stage: HostBuf,
@@ -829,7 +877,286 @@ pub struct Q4xEngine {
     pub stats: EngineStats,
 }
 
+#[derive(Clone, Copy)]
+struct LayerStep {
+    l: usize,
+    pass_idx: usize,
+    save_anchor_after: bool,
+    run_entry_before: bool,
+    run_mixer_before: bool,
+    save_m_prev_after: bool,
+    save_m0_after: bool,
+    run_cd_after: bool,
+    next_is_boundary: bool,
+    allow_df2_tap: bool,
+}
+
 impl Q4xEngine {
+    fn build_layer_schedule(&self) -> Vec<LayerStep> {
+        let n_layers = self.weights.layers.len();
+        let Some(la) = &self.weights.loop_adapter else {
+            return (0..n_layers)
+                .map(|l| LayerStep {
+                    l,
+                    pass_idx: 0,
+                    save_anchor_after: false,
+                    run_entry_before: false,
+                    run_mixer_before: false,
+                    save_m_prev_after: false,
+                    save_m0_after: false,
+                    run_cd_after: false,
+                    next_is_boundary: false,
+                    allow_df2_tap: true,
+                })
+                .collect();
+        };
+        let cs = la.core_start;
+        let ce = la.core_end;
+        let t_passes = la.num_passes;
+        let has_cd = la.loop_cd_omega != 0.0;
+        let mut sched = Vec::with_capacity(n_layers + (t_passes - 1) * (ce - cs));
+        for l in 0..cs {
+            sched.push(LayerStep {
+                l,
+                pass_idx: 0,
+                save_anchor_after: l + 1 == cs,
+                run_entry_before: false,
+                run_mixer_before: false,
+                save_m_prev_after: false,
+                save_m0_after: false,
+                run_cd_after: false,
+                next_is_boundary: false,
+                allow_df2_tap: true,
+            });
+        }
+        for p in 0..t_passes {
+            let is_last_pass = p + 1 == t_passes;
+            for l in cs..ce {
+                let is_last_in_core = l + 1 == ce;
+                let next_has_mixer = p >= 1 && !is_last_in_core && la.mixers[l + 1].is_some();
+                let next_is_boundary =
+                    (is_last_in_core && (!is_last_pass || has_cd)) || next_has_mixer;
+                let allow_df2_tap = if l == cs { p == 0 } else { is_last_pass };
+                sched.push(LayerStep {
+                    l,
+                    pass_idx: p,
+                    save_anchor_after: false,
+                    run_entry_before: p >= 1 && l == cs,
+                    run_mixer_before: p >= 1 && la.mixers[l].is_some(),
+                    save_m_prev_after: is_last_in_core && !is_last_pass,
+                    save_m0_after: is_last_in_core && p == 0 && has_cd,
+                    run_cd_after: is_last_in_core && is_last_pass && has_cd,
+                    next_is_boundary,
+                    allow_df2_tap,
+                });
+            }
+        }
+        for l in ce..n_layers {
+            sched.push(LayerStep {
+                l,
+                pass_idx: 0,
+                save_anchor_after: false,
+                run_entry_before: false,
+                run_mixer_before: false,
+                save_m_prev_after: false,
+                save_m0_after: false,
+                run_cd_after: false,
+                next_is_boundary: false,
+                allow_df2_tap: true,
+            });
+        }
+        sched
+    }
+
+    fn run_loop_pre_step(&self, step: LayerStep, t_len: usize) -> Result<bool> {
+        let (Some(la), Some(lsc)) = (&self.weights.loop_adapter, &self.loop_sc) else {
+            return Ok(false);
+        };
+        let mut mutated = false;
+        if step.run_entry_before {
+            let p_slot = step.pass_idx - 1;
+            self.gpu0.launch(
+                self.k0.loop_workspace_prep,
+                (t_len as u32, 4, 1),
+                256,
+                0,
+                &[
+                    Arg::P(lsc.anchor.ptr),
+                    Arg::P(lsc.m_prev.ptr),
+                    Arg::P(la.norm_a_w.ptr),
+                    Arg::P(la.norm_s_w.ptr),
+                    Arg::P(lsc.ns.ptr),
+                    Arg::P(lsc.na.ptr),
+                    Arg::P(lsc.rms.ptr),
+                    Arg::I(if la.s_hat_mul_ref { 1 } else { 0 }),
+                ],
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                la.entry_a_s_bf16.ptr,
+                la.rank,
+                HC_DIM,
+                lsc.ns.ptr,
+                lsc.mid.ptr,
+                t_len,
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                la.entry_a_a_bf16.ptr,
+                la.rank,
+                HC_DIM,
+                lsc.na.ptr,
+                lsc.mid_b.ptr,
+                t_len,
+            )?;
+            let n_mid = (t_len * la.rank) as i32;
+            self.gpu0.launch(
+                self.k0.loop_add_inplace,
+                ((n_mid as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(lsc.mid.ptr), Arg::P(lsc.mid_b.ptr), Arg::I(n_mid)],
+            )?;
+            // `na` is dead now; reuse it for `delta [T, 8192]`!
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                la.entry_b_bf16.ptr,
+                HC_DIM,
+                la.rank,
+                lsc.mid.ptr,
+                lsc.na.ptr,
+                t_len,
+            )?;
+            self.gpu0.launch(
+                self.k0.loop_workspace_apply,
+                (t_len as u32, 4, 1),
+                256,
+                0,
+                &[
+                    Arg::P(lsc.anchor.ptr),
+                    Arg::P(lsc.ns.ptr),
+                    Arg::P(lsc.na.ptr),
+                    Arg::P(lsc.rms.ptr),
+                    Arg::P(la.pass_gs[p_slot].ptr),
+                    Arg::P(la.pass_gm[p_slot].ptr),
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::I(if la.delta_rms_match { 1 } else { 0 }),
+                ],
+            )?;
+            mutated = true;
+        }
+        if step.run_mixer_before {
+            let p_slot = step.pass_idx - 1;
+            let mx = la.mixers[step.l].as_ref().unwrap();
+            self.gpu0.launch(
+                self.k0.loop_grouped_rmsnorm,
+                (t_len as u32, 4, 1),
+                256,
+                0,
+                &[Arg::P(lsc.m_prev.ptr), Arg::P(mx.norm_w.ptr), Arg::P(lsc.ns.ptr)],
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                mx.mix_a_bf16.ptr,
+                la.rank,
+                HC_DIM,
+                lsc.ns.ptr,
+                lsc.mid.ptr,
+                t_len,
+            )?;
+            Self::run_bf16_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                mx.mix_b_bf16.ptr,
+                HC_DIM,
+                la.rank,
+                lsc.mid.ptr,
+                lsc.na.ptr,
+                t_len,
+            )?;
+            self.gpu0.launch(
+                self.k0.loop_mixer_apply,
+                (t_len as u32, 4, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::P(lsc.na.ptr),
+                    Arg::P(mx.pass_one_plus_dk[p_slot].ptr),
+                    Arg::P(mx.pass_gamma[p_slot].ptr),
+                    Arg::I(if la.delta_rms_match { 1 } else { 0 }),
+                ],
+            )?;
+            mutated = true;
+        }
+        Ok(mutated)
+    }
+
+    fn run_loop_post_step(&self, step: LayerStep, t_len: usize) -> Result<bool> {
+        let (Some(la), Some(lsc)) = (&self.weights.loop_adapter, &self.loop_sc) else {
+            return Ok(false);
+        };
+        let n = (t_len * HC_DIM) as i32;
+        if step.save_anchor_after {
+            self.gpu0.launch(
+                self.k0.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(self.s0.streams.ptr), Arg::P(lsc.anchor.ptr), Arg::I(n)],
+            )?;
+        }
+        if step.save_m_prev_after {
+            self.gpu0.launch(
+                self.k0.copy_f32,
+                ((n as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[Arg::P(self.s0.streams.ptr), Arg::P(lsc.m_prev.ptr), Arg::I(n)],
+            )?;
+        }
+        if step.save_m0_after {
+            if let Some(m0) = &lsc.m0 {
+                self.gpu0.launch(
+                    self.k0.copy_f32,
+                    ((n as u32).div_ceil(256), 1, 1),
+                    256,
+                    0,
+                    &[Arg::P(self.s0.streams.ptr), Arg::P(m0.ptr), Arg::I(n)],
+                )?;
+            }
+        }
+        if step.run_cd_after {
+            let ref_ptr = if la.loop_cd_ref_first {
+                lsc.m0.as_ref().unwrap().ptr
+            } else {
+                lsc.m_prev.ptr
+            };
+            self.gpu0.launch(
+                self.k0.loop_cd_hidden,
+                (t_len as u32, 4, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.streams.ptr),
+                    Arg::P(ref_ptr),
+                    Arg::F(la.loop_cd_omega),
+                ],
+            )?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
     pub fn load(cfg: Q4xEngineConfig) -> Result<Self> {
         let n_gpus = Gpu::count()?;
         if n_gpus < 1 {
@@ -869,6 +1196,9 @@ impl Q4xEngine {
             topology,
             load_mtp: cfg.load_mtp || cfg.spec_mode == SpecMode::Mtp,
             gpu0_expert_frac: cfg.gpu0_expert_frac,
+            loop_dir: cfg.loop_dir.clone(),
+            loop_depth: cfg.loop_depth,
+            loop_cd_omega: cfg.loop_cd_omega,
         };
 
         let weights = ModelWeights::load(&gpu0, gpu1.as_ref(), &load_opts)?;
@@ -884,6 +1214,10 @@ impl Q4xEngine {
             .dflash2
             .as_ref()
             .map(|d| (d.layers.len(), d.cfg.sliding_window.unwrap_or(2048)));
+        let loop_core = weights
+            .loop_adapter
+            .as_ref()
+            .map(|la| (la.core_start, la.core_end, la.num_passes));
 
         let state = ModelState::allocate(
             &gpu0,
@@ -894,9 +1228,14 @@ impl Q4xEngine {
             cfg.kv_mode,
             weights.mtp.is_some(),
             df2_info,
+            loop_core,
         )?;
 
         let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true)?;
+        let loop_sc = match &weights.loop_adapter {
+            Some(la) => Some(LoopScratch::alloc(&gpu0, la.rank, la.loop_cd_omega != 0.0)?),
+            None => None,
+        };
         let (s1_full, s1_aux) = match (&gpu1, topology) {
             (Some(g1), Topology::Pp2) => (
                 Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false)?),
@@ -945,6 +1284,7 @@ impl Q4xEngine {
             s0,
             s1_full,
             s1_aux,
+            loop_sc,
             embed_stage,
             ple_stage,
             pos_stage,
@@ -1444,9 +1784,11 @@ impl Q4xEngine {
         };
 
         let n_layers = self.weights.layers.len();
+        let schedule = self.build_layer_schedule();
         let mut pp_on_gpu1 = false;
         let mut next_norm_fused = false;
-        for l in 0..n_layers {
+        for (step_idx, step) in schedule.iter().copied().enumerate() {
+            let l = step.l;
             let dense_gpu = self.weights.layers[l].dense_gpu;
             if self.cfg.topology == Topology::Pp2 && dense_gpu == 1 && !pp_on_gpu1 {
                 let g1 = self.gpu1.as_ref().unwrap();
@@ -1474,14 +1816,19 @@ impl Q4xEngine {
                 next_norm_fused = false;
             }
 
+            if self.run_loop_pre_step(step, t_len)? {
+                next_norm_fused = false;
+            }
+
             if self.weights.layers[l].ple.is_some() {
                 self.run_ple_layer(l, t_len, None, save_spec_snap, eps, None)?;
                 next_norm_fused = false;
             }
 
             // Can we fuse MoE combine + next layer's `attn_hc` grouped norm?
-            // Safe whenever next layer exists, has no PLE, stays on the same dense GPU, and t_len <= MAX_EXCHANGE_TOKENS!
-            let can_fuse_next_norm = t_len <= MAX_EXCHANGE_TOKENS
+            // Safe whenever next layer exists, is not a loop boundary, has no PLE, stays on the same dense GPU, and t_len <= MAX_EXCHANGE_TOKENS!
+            let can_fuse_next_norm = !step.next_is_boundary
+                && t_len <= MAX_EXCHANGE_TOKENS
                 && l + 1 < n_layers
                 && self.weights.layers[l + 1].ple.is_none()
                 && self.weights.layers[l + 1].dense_gpu == dense_gpu;
@@ -1507,7 +1854,7 @@ impl Q4xEngine {
                         true,
                     )?
                 };
-                if l > 0 {
+                if l > 0 && step.allow_df2_tap {
                     if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
                         let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
                         let dst = if is_pp2 {
@@ -1532,11 +1879,11 @@ impl Q4xEngine {
                 }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
-                        let st = self.state.gdn[l].as_ref().unwrap();
+                        let st = self.state.gdn_for(step.pass_idx, l);
                         Self::run_gdn(&self.gpu0, &self.k0, &self.s0, gw, st, t_len, save_spec_snap, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
-                        let st = self.state.qsa[l].as_ref().unwrap();
+                        let st = self.state.qsa_for(step.pass_idx, l);
                         Self::run_qsa(
                             &self.gpu0,
                             &self.k0,
@@ -1563,7 +1910,7 @@ impl Q4xEngine {
                     true,
                 )?;
                 let next_hc = if can_fuse_next_norm { Some(l + 1) } else { None };
-                self.run_moe_layer_gpu0(l, t_len, true, next_hc, eps, mlp_preq8)?;
+                self.run_moe_layer_gpu0(l, step_idx, t_len, true, next_hc, eps, mlp_preq8)?;
                 next_norm_fused = can_fuse_next_norm;
             } else {
                 let g1 = self.gpu1.as_ref().unwrap();
@@ -1574,7 +1921,7 @@ impl Q4xEngine {
                 } else {
                     Self::run_hc_mix_opt(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps, true)?
                 };
-                if l > 0 {
+                if l > 0 && step.allow_df2_tap {
                     if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
                         if self.cfg.topology == Topology::Pp2 && self.xch.is_some() {
                             g1.launch(
@@ -1595,11 +1942,11 @@ impl Q4xEngine {
                 }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
-                        let st = self.state.gdn[l].as_ref().unwrap();
+                        let st = self.state.gdn_for(step.pass_idx, l);
                         Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
-                        let st = self.state.qsa[l].as_ref().unwrap();
+                        let st = self.state.qsa_for(step.pass_idx, l);
                         Self::run_qsa(
                             g1,
                             k1,
@@ -1632,6 +1979,10 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
                 next_norm_fused = can_fuse_next_norm;
+            }
+
+            if self.run_loop_post_step(step, t_len)? {
+                next_norm_fused = false;
             }
         }
 
@@ -1669,12 +2020,12 @@ impl Q4xEngine {
             }
         }
 
-        // Reset all static dual-GPU graph flags now that GPU1 has completed all 40 layers!
+        // Reset all static dual-GPU graph flags now that GPU1 has completed all layers!
         if let Some(xch) = &self.xch {
             self.gpu0.launch(
                 self.k0.zero_u32_buf,
-                (1, 1, 1),
-                128,
+                ((NUM_GRAPH_FLAGS as u32).div_ceil(256), 1, 1),
+                256,
                 0,
                 &[Arg::P(xch.g_flags_dev()), Arg::I(NUM_GRAPH_FLAGS as i32)],
             )?;
@@ -1905,7 +2256,9 @@ impl Q4xEngine {
         }
         let p_embed_ms = if do_prof { p_t.elapsed().as_secs_f64() * 1e3 } else { 0.0 };
 
-        for l in 0..n_layers {
+        let schedule = self.build_layer_schedule();
+        for (step_idx, step) in schedule.iter().copied().enumerate() {
+            let l = step.l;
             let dense_gpu = self.weights.layers[l].dense_gpu;
 
             // PP2 handoff GPU0 -> GPU1 at split layer!
@@ -1936,6 +2289,10 @@ impl Q4xEngine {
                 next_norm_fused = false;
             }
 
+            if self.run_loop_pre_step(step, t_len)? {
+                next_norm_fused = false;
+            }
+
             // Layer-1 PLE injection (runs on GPU0 before Layer 1's attn_hyper_connection)
             if self.weights.layers[l].ple.is_some() {
                 let ple_u16 = self.weights.ple_prefetch.wait()?;
@@ -1952,7 +2309,8 @@ impl Q4xEngine {
                 }
             }
 
-            let can_fuse_next_norm = t_len <= MAX_EXCHANGE_TOKENS
+            let can_fuse_next_norm = !step.next_is_boundary
+                && t_len <= MAX_EXCHANGE_TOKENS
                 && l + 1 < n_layers
                 && self.weights.layers[l + 1].ple.is_none()
                 && self.weights.layers[l + 1].dense_gpu == dense_gpu;
@@ -1985,7 +2343,7 @@ impl Q4xEngine {
                     p_hc_ms += p_t.elapsed().as_secs_f64() * 1e3;
                     p_t = Instant::now();
                 }
-                if l > 0 {
+                if l > 0 && step.allow_df2_tap {
                     if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
                         let is_pp2 = self.cfg.topology == Topology::Pp2 && self.xch.is_some();
                         let dst = if is_pp2 {
@@ -2019,7 +2377,7 @@ impl Q4xEngine {
                 // --- GDN or QSA ---
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
-                        let st = self.state.gdn[l].as_ref().unwrap();
+                        let st = self.state.gdn_for(step.pass_idx, l);
                         Self::run_gdn(
                             &self.gpu0,
                             &self.k0,
@@ -2038,7 +2396,7 @@ impl Q4xEngine {
                         }
                     }
                     AttnWeights::Qsa(qw) => {
-                        let st = self.state.qsa[l].as_ref().unwrap();
+                        let st = self.state.qsa_for(step.pass_idx, l);
                         Self::run_qsa(
                             &self.gpu0,
                             &self.k0,
@@ -2086,7 +2444,7 @@ impl Q4xEngine {
 
                 // --- MoE + Shared Expert + Fused HC combine (+ next layer's HC norm!) ---
                 let next_hc = if can_fuse_next_norm { Some(l + 1) } else { None };
-                self.run_moe_layer_gpu0(l, t_len, false, next_hc, eps, mlp_preq8)?;
+                self.run_moe_layer_gpu0(l, step_idx, t_len, false, next_hc, eps, mlp_preq8)?;
                 next_norm_fused = can_fuse_next_norm;
                 if do_prof {
                     self.gpu0.sync()?;
@@ -2103,7 +2461,7 @@ impl Q4xEngine {
                 } else {
                     Self::run_hc_mix_opt(g1, k1, s1, &self.weights.layers[l].attn_hc, t_len, eps, true)?
                 };
-                if l > 0 {
+                if l > 0 && step.allow_df2_tap {
                     if let Some(slot_idx) = df2_targets.iter().position(|&id| id == l - 1) {
                         if self.cfg.topology == Topology::Pp2 && self.xch.is_some() {
                             g1.launch(
@@ -2124,11 +2482,11 @@ impl Q4xEngine {
                 }
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
-                        let st = self.state.gdn[l].as_ref().unwrap();
+                        let st = self.state.gdn_for(step.pass_idx, l);
                         Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
-                        let st = self.state.qsa[l].as_ref().unwrap();
+                        let st = self.state.qsa_for(step.pass_idx, l);
                         Self::run_qsa(g1, k1, s1, qw, st, pos0, 0, None, t_len, theta, eps, attn_preq8)?;
                     }
                 }
@@ -2140,6 +2498,10 @@ impl Q4xEngine {
                 };
                 Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
                 next_norm_fused = can_fuse_next_norm;
+            }
+
+            if self.run_loop_post_step(step, t_len)? {
+                next_norm_fused = false;
             }
 
             // Debug layer output captures
@@ -4621,6 +4983,7 @@ impl Q4xEngine {
     fn run_moe_layer_gpu0(
         &mut self,
         l: usize,
+        graph_slot: usize,
         t_len: usize,
         use_graph_flags: bool,
         next_hc_layer: Option<usize>,
@@ -4718,7 +5081,7 @@ impl Q4xEngine {
             let sub = (t_len - off).min(hop_max);
             let xch = self.xch.as_mut().unwrap();
             let (route_flag, gpu1_flag, seq) = if use_graph_flags {
-                (xch.g_route_dev(l), xch.g_gpu1_dev(l), 1u32)
+                (xch.g_route_dev(graph_slot), xch.g_gpu1_dev(graph_slot), 1u32)
             } else {
                 let s = xch.next_moe_seq(&self.gpu0, g1)?;
                 (xch.flag_route_dev(), xch.flag_gpu1_dev(), s)

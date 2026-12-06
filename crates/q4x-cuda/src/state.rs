@@ -139,6 +139,9 @@ pub struct ModelState {
     pub gdn: Vec<Option<GdnLayerState>>,
     /// Indexed by model layer `0..40` (Some for QSA layers)
     pub qsa: Vec<Option<QsaLayerState>>,
+    /// Extra looped-pass states for `p in 1..num_passes`, indexed `[p - 1][l]` (Some only in `core_start..core_end`)
+    pub loop_gdn: Vec<Vec<Option<GdnLayerState>>>,
+    pub loop_qsa: Vec<Vec<Option<QsaLayerState>>>,
     /// Optional MTP layer QSA cache
     pub mtp_qsa: Option<QsaLayerState>,
     /// Optional DFlash2 sliding-window KV ring
@@ -159,6 +162,7 @@ impl ModelState {
         kv_mode: KvMode,
         has_mtp: bool,
         dflash2_layers: Option<(usize, usize)>, // (n_layers, window)
+        loop_core: Option<(usize, usize, usize)>, // (core_start, core_end, num_passes)
     ) -> Result<Self> {
         let pick_gpu = |idx: usize| -> &Gpu {
             if idx == 1 {
@@ -226,6 +230,58 @@ impl ModelState {
             let _ = l;
         }
 
+        let mut loop_gdn = Vec::new();
+        let mut loop_qsa = Vec::new();
+        if let Some((cs, ce, num_passes)) = loop_core {
+            for _p in 1..num_passes {
+                let mut pgdn: Vec<Option<GdnLayerState>> = (0..layer_dense_gpu.len()).map(|_| None).collect();
+                let mut pqsa: Vec<Option<QsaLayerState>> = (0..layer_dense_gpu.len()).map(|_| None).collect();
+                for l in cs..ce.min(layer_dense_gpu.len()) {
+                    let gidx = layer_dense_gpu[l];
+                    let g = pick_gpu(gidx);
+                    if is_full_attn[l] {
+                        let k_cache = g.alloc_zeroed(kv_bytes)?;
+                        let v_cache = g.alloc_zeroed(kv_bytes)?;
+                        let k_scales = g.alloc_zeroed(sc_bytes)?;
+                        let v_scales = g.alloc_zeroed(sc_bytes)?;
+                        let idx_raw_k = g.alloc_zeroed(raw_k_bytes)?;
+                        let idx_pooled_k = g.alloc_zeroed(pool_k_bytes)?;
+                        kv_vram_bytes += k_cache.bytes
+                            + v_cache.bytes
+                            + k_scales.bytes
+                            + v_scales.bytes
+                            + idx_raw_k.bytes
+                            + idx_pooled_k.bytes;
+                        pqsa[l] = Some(QsaLayerState {
+                            gpu_idx: gidx,
+                            kv_mode,
+                            k_cache,
+                            v_cache,
+                            k_scales,
+                            v_scales,
+                            idx_raw_k,
+                            idx_pooled_k,
+                        });
+                    } else {
+                        let s_f16 = g.alloc_zeroed(s_bytes)?;
+                        let conv_hist = g.alloc_zeroed(conv_bytes)?;
+                        let snap_s = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * s_bytes)?;
+                        let snap_conv = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * conv_bytes)?;
+                        kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
+                        pgdn[l] = Some(GdnLayerState {
+                            gpu_idx: gidx,
+                            s_f16,
+                            conv_hist,
+                            snap_s,
+                            snap_conv,
+                        });
+                    }
+                }
+                loop_gdn.push(pgdn);
+                loop_qsa.push(pqsa);
+            }
+        }
+
         let mtp_qsa = if has_mtp {
             Some(QsaLayerState {
                 gpu_idx: 0,
@@ -266,7 +322,11 @@ impl ModelState {
             let mut s_snap = Vec::new();
             let mut c_dst = Vec::new();
             let mut c_snap = Vec::new();
-            for st in gdn.iter().flatten() {
+            for st in gdn
+                .iter()
+                .flatten()
+                .chain(loop_gdn.iter().flat_map(|v| v.iter().flatten()))
+            {
                 if st.gpu_idx == target_gidx {
                     s_dst.push(st.s_f16.ptr);
                     s_snap.push(st.snap_s.ptr);
@@ -301,6 +361,8 @@ impl ModelState {
             ple_hsnap,
             gdn,
             qsa,
+            loop_gdn,
+            loop_qsa,
             mtp_qsa,
             dflash2,
             rb_g0,
@@ -309,11 +371,34 @@ impl ModelState {
         })
     }
 
+    #[inline]
+    pub fn gdn_for(&self, pass_idx: usize, l: usize) -> &GdnLayerState {
+        if pass_idx == 0 {
+            self.gdn[l].as_ref().unwrap()
+        } else {
+            self.loop_gdn[pass_idx - 1][l].as_ref().unwrap()
+        }
+    }
+
+    #[inline]
+    pub fn qsa_for(&self, pass_idx: usize, l: usize) -> &QsaLayerState {
+        if pass_idx == 0 {
+            self.qsa[l].as_ref().unwrap()
+        } else {
+            self.loop_qsa[pass_idx - 1][l].as_ref().unwrap()
+        }
+    }
+
     pub fn reset(&mut self, gpu0: &Gpu, gpu1: Option<&Gpu>) -> Result<()> {
         self.pos = 0;
         self.token_history.clear();
         gpu0.memset(self.ple_hist.ptr, self.ple_hist.bytes)?;
-        for st in self.gdn.iter().flatten() {
+        for st in self
+            .gdn
+            .iter()
+            .flatten()
+            .chain(self.loop_gdn.iter().flat_map(|v| v.iter().flatten()))
+        {
             let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
             g.memset(st.s_f16.ptr, st.s_f16.bytes)?;
             g.memset(st.conv_hist.ptr, st.conv_hist.bytes)?;
@@ -428,7 +513,12 @@ impl ModelState {
             )?;
             let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
             let c_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
-            for st in self.gdn.iter().flatten() {
+            for st in self
+                .gdn
+                .iter()
+                .flatten()
+                .chain(self.loop_gdn.iter().flat_map(|v| v.iter().flatten()))
+            {
                 let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
                 g.dtod(
                     st.s_f16.ptr,
@@ -470,8 +560,13 @@ impl ModelState {
         // PLE history
         let ple_bytes: Vec<u8> = gpu0.download(self.ple_hist.ptr, self.ple_hist.bytes)?;
         gdn_buf.extend_from_slice(&ple_bytes);
-        // 30 GDN layers
-        for st in self.gdn.iter().flatten() {
+        // GDN layers (base + any extra looped passes)
+        for st in self
+            .gdn
+            .iter()
+            .flatten()
+            .chain(self.loop_gdn.iter().flat_map(|v| v.iter().flatten()))
+        {
             let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
             let sb: Vec<u8> = g.download(st.s_f16.ptr, st.s_f16.bytes)?;
             let cb: Vec<u8> = g.download(st.conv_hist.ptr, st.conv_hist.bytes)?;
@@ -491,7 +586,12 @@ impl ModelState {
             Vec::with_capacity(10 * (2 * kv_slice_bytes + 2 * sc_slice_bytes + raw_k_slice + pool_k_slice) + 16);
         qsa_buf.extend_from_slice(&(self.kv_mode.as_i32() as u32).to_le_bytes());
         qsa_buf.extend_from_slice(&(pos as u64).to_le_bytes());
-        for st in self.qsa.iter().flatten() {
+        for st in self
+            .qsa
+            .iter()
+            .flatten()
+            .chain(self.loop_qsa.iter().flat_map(|v| v.iter().flatten()))
+        {
             let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
             if kv_slice_bytes > 0 {
                 qsa_buf.extend_from_slice(&g.download::<u8>(st.k_cache.ptr, kv_slice_bytes)?);
@@ -567,7 +667,12 @@ impl ModelState {
         gpu0.htod_sync(self.ple_hist.ptr, &g[cur..cur + ple_n])?;
         cur += ple_n;
 
-        for st in self.gdn.iter().flatten() {
+        for st in self
+            .gdn
+            .iter()
+            .flatten()
+            .chain(self.loop_gdn.iter().flat_map(|v| v.iter().flatten()))
+        {
             let dev = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
             let sn = st.s_f16.bytes;
             let cn = st.conv_hist.bytes;
@@ -593,7 +698,12 @@ impl ModelState {
         let raw_k_slice = pos * QSA_IDX_HD * 2;
         let pool_k_slice = n_blocks * QSA_IDX_HD * 2;
 
-        for st in self.qsa.iter().flatten() {
+        for st in self
+            .qsa
+            .iter()
+            .flatten()
+            .chain(self.loop_qsa.iter().flat_map(|v| v.iter().flatten()))
+        {
             let dev = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
             if kv_slice_bytes > 0 {
                 dev.htod_sync(st.k_cache.ptr, &q[qc..qc + kv_slice_bytes])?;

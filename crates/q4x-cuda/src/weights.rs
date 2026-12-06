@@ -644,6 +644,36 @@ impl PlePrefetcher {
     }
 }
 
+/// Per-layer cross-pass residual mixer weights for `Looped-Qwen4-35B-A3B` (`L15, 19, 23, 27`).
+pub struct LoopMixerLayerWeights {
+    pub norm_w: Buf,              // [8192] f32 (zero-centered: 1 + w)
+    pub mix_a_bf16: Buf,          // [rank, 8192] bf16 (transposed from [8192, rank])
+    pub mix_b_bf16: Buf,          // [8192, rank] bf16 (transposed from [rank, 8192])
+    pub pass_gamma: Vec<Buf>,     // [num_passes - 1], each [8192] f32
+    pub pass_one_plus_dk: Vec<Buf>, // [num_passes - 1], each [8192] f32
+}
+
+/// Loaded `Looped-Qwen4-35B-A3B` Open-Channel pure-recurrence sidecar (`mlx/default_t*` or `sushi/default_t*`).
+pub struct LoopAdapterWeights {
+    pub num_passes: usize,        // effective passes T (2 or 3)
+    pub core_start: usize,        // 12
+    pub core_end: usize,          // 28
+    pub rank: usize,              // 128
+    pub delta_rms_match: bool,
+    pub s_hat_mul_ref: bool,
+    pub loop_cd_omega: f32,
+    pub loop_cd_ref_first: bool,
+    pub norm_a_w: Buf,            // [8192] f32 (zero-centered: 1 + w)
+    pub norm_s_w: Buf,            // [8192] f32 (zero-centered: 1 + w)
+    pub entry_a_s_bf16: Buf,      // [rank, 8192] bf16 (ns half of [16384, rank])
+    pub entry_a_a_bf16: Buf,      // [rank, 8192] bf16 (na half of [16384, rank])
+    pub entry_b_bf16: Buf,        // [8192, rank] bf16 (transposed from [rank, 8192])
+    pub pass_gs: Vec<Buf>,        // [num_passes - 1], each [8192] f32
+    pub pass_gm: Vec<Buf>,        // [num_passes - 1], each [8192] f32
+    /// Indexed by layer `0..n_layers` (`Some` at `mixer_layers`, e.g. `[15, 19, 23, 27]`)
+    pub mixers: Vec<Option<LoopMixerLayerWeights>>,
+}
+
 /// Complete loaded GPU + host-RAM weights for `Qwen/Qwen4-35B-A3B`.
 pub struct ModelWeights {
     pub cfg: Qwen4Config,
@@ -657,6 +687,7 @@ pub struct ModelWeights {
     pub draft_vocab_dev: Option<Buf>,
     pub mtp: Option<MtpWeights>,
     pub dflash2: Option<DFlash2Weights>,
+    pub loop_adapter: Option<LoopAdapterWeights>,
     pub host: Arc<HostEmbedPle>,
     pub ple_prefetch: PlePrefetcher,
     pub gpu0_weight_bytes: usize,
@@ -1336,6 +1367,9 @@ pub struct LoadOptions {
     pub topology: Topology,
     pub load_mtp: bool,
     pub gpu0_expert_frac: Option<f32>,
+    pub loop_dir: Option<PathBuf>,
+    pub loop_depth: Option<usize>,
+    pub loop_cd_omega: Option<f32>,
 }
 
 impl ModelWeights {
@@ -1604,6 +1638,17 @@ impl ModelWeights {
             }
         };
 
+        let loop_adapter = match &opts.loop_dir {
+            Some(p) => load_loop_adapter(
+                gpu0,
+                p,
+                layers.len(),
+                opts.loop_depth,
+                opts.loop_cd_omega,
+            )?,
+            None => None,
+        };
+
         let host = if is_amalgam {
             Arc::new(HostEmbedPle::open_from_q4x(
                 Arc::clone(q4x_holder.as_ref().unwrap()),
@@ -1636,12 +1681,224 @@ impl ModelWeights {
             draft_vocab_dev,
             mtp,
             dflash2,
+            loop_adapter,
             host,
             ple_prefetch,
             gpu0_weight_bytes: free0_before.saturating_sub(free0_after),
             gpu1_weight_bytes: free1_before.saturating_sub(free1_after),
         })
     }
+}
+
+fn load_loop_adapter(
+    gpu0: &Gpu,
+    path: &Path,
+    n_layers: usize,
+    depth_override: Option<usize>,
+    cd_omega_override: Option<f32>,
+) -> Result<Option<LoopAdapterWeights>> {
+    let (json_path, st_path) = if path.is_dir() {
+        (
+            path.join("loop_adapter_mlx.json"),
+            path.join("loop_adapter_mlx.safetensors"),
+        )
+    } else {
+        (path.with_extension("json"), path.to_path_buf())
+    };
+    if !st_path.exists() {
+        bail!("loop adapter safetensors not found: {}", st_path.display());
+    }
+    let meta: serde_json::Value = if json_path.exists() {
+        serde_json::from_str(&std::fs::read_to_string(&json_path)?)
+            .with_context(|| format!("parse {}", json_path.display()))?
+    } else {
+        serde_json::json!({})
+    };
+
+    let ckpt_passes = meta.get("num_passes").and_then(|v| v.as_u64()).unwrap_or(3) as usize;
+    let num_passes = depth_override.unwrap_or(ckpt_passes);
+    if num_passes <= 1 {
+        eprintln!("[q4x] --loop-depth {num_passes} -> loop adapter disabled (stock T=1)");
+        return Ok(None);
+    }
+    if num_passes > ckpt_passes {
+        bail!(
+            "requested --loop-depth {num_passes} exceeds sidecar num_passes {ckpt_passes} ({})",
+            json_path.display()
+        );
+    }
+    let core_start = meta.get("core_start").and_then(|v| v.as_u64()).unwrap_or(12) as usize;
+    let core_end = meta.get("core_end").and_then(|v| v.as_u64()).unwrap_or(28) as usize;
+    let delta_rms_match = meta
+        .get("delta_rms_match")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(true);
+    let s_hat_mul_ref = meta
+        .get("s_hat_mode")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s == "mul_ref_rms");
+    let loop_cd_omega = cd_omega_override.unwrap_or_else(|| {
+        meta.get("loop_cd_omega")
+            .and_then(|v| v.as_f64())
+            .unwrap_or(0.0) as f32
+    });
+    let loop_cd_ref_first = meta
+        .get("loop_cd_ref")
+        .and_then(|v| v.as_str())
+        .map(|s| s != "prev")
+        .unwrap_or(true);
+    let mixer_layers: Vec<usize> = meta
+        .get("mixer_layers")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|x| x.as_u64().map(|u| u as usize))
+                .collect()
+        })
+        .unwrap_or_else(|| vec![15, 19, 23, 27]);
+
+    let st = SafeTensors::open_file(&st_path)?;
+
+    let read_f32_buf = |name: &str| -> Result<Buf> {
+        let (meta_t, raw) = st.tensor_bytes(name)?;
+        let vals: Vec<f32> = match meta_t.dtype.as_str() {
+            "F32" => bytemuck::cast_slice::<u8, f32>(raw).to_vec(),
+            "BF16" => bytemuck::cast_slice::<u8, u16>(raw)
+                .iter()
+                .map(|&u| half::bf16::from_bits(u).to_f32())
+                .collect(),
+            "F16" => bytemuck::cast_slice::<u8, u16>(raw)
+                .iter()
+                .map(|&u| half::f16::from_bits(u).to_f32())
+                .collect(),
+            other => bail!("unsupported loop tensor dtype {other} for {name}"),
+        };
+        gpu0.upload(&vals)
+    };
+    let read_bf16_u16 = |name: &str| -> Result<(Vec<usize>, Vec<u16>)> {
+        let (meta_t, raw) = st.tensor_bytes(name)?;
+        let vals: Vec<u16> = match meta_t.dtype.as_str() {
+            "BF16" => bytemuck::cast_slice::<u8, u16>(raw).to_vec(),
+            "F32" => bytemuck::cast_slice::<u8, f32>(raw)
+                .iter()
+                .map(|&f| half::bf16::from_f32(f).to_bits())
+                .collect(),
+            other => bail!("unsupported loop bf16 tensor dtype {other} for {name}"),
+        };
+        Ok((meta_t.shape.clone(), vals))
+    };
+    let transpose_bf16 = |src: &[u16], rows: usize, cols: usize| -> Vec<u16> {
+        let mut dst = vec![0u16; rows * cols];
+        for r in 0..rows {
+            let row = &src[r * cols..(r + 1) * cols];
+            for c in 0..cols {
+                dst[c * rows + r] = row[c];
+            }
+        }
+        dst
+    };
+
+    let (ea_shape, ea_raw) = read_bf16_u16("workspace_entry.entry_a_t")?;
+    if ea_shape.len() != 2 || ea_shape[0] != 16384 {
+        bail!("expected workspace_entry.entry_a_t [16384, rank], got {:?}", ea_shape);
+    }
+    let rank = ea_shape[1];
+    // Split [16384, rank] into ns half [8192, rank] and na half [8192, rank], then transpose each to [rank, 8192]
+    let ea_s = transpose_bf16(&ea_raw[..8192 * rank], 8192, rank);
+    let ea_a = transpose_bf16(&ea_raw[8192 * rank..], 8192, rank);
+    let entry_a_s_bf16 = gpu0.upload(&ea_s)?;
+    let entry_a_a_bf16 = gpu0.upload(&ea_a)?;
+
+    let (eb_shape, eb_raw) = read_bf16_u16("workspace_entry.entry_b_t")?;
+    if eb_shape != [rank, 8192] {
+        bail!("expected workspace_entry.entry_b_t [{rank}, 8192], got {:?}", eb_shape);
+    }
+    let entry_b_bf16 = gpu0.upload(&transpose_bf16(&eb_raw, rank, 8192))?;
+
+    let norm_a_w = read_f32_buf("workspace_entry.norm_a.weight")?;
+    let norm_s_w = read_f32_buf("workspace_entry.norm_s.weight")?;
+
+    let mut pass_gs = Vec::with_capacity(num_passes - 1);
+    let mut pass_gm = Vec::with_capacity(num_passes - 1);
+    for p in 1..num_passes {
+        pass_gs.push(read_f32_buf(&format!("pass.{p}.workspace_entry.gs_tanh"))?);
+        let gm_tanh = format!("pass.{p}.workspace_entry.gm_tanh");
+        let gm_raw = format!("pass.{p}.workspace_entry.gm");
+        if delta_rms_match && st.contains(&gm_tanh) {
+            pass_gm.push(read_f32_buf(&gm_tanh)?);
+        } else {
+            pass_gm.push(read_f32_buf(&gm_raw)?);
+        }
+    }
+
+    let mut mixers: Vec<Option<LoopMixerLayerWeights>> = (0..n_layers).map(|_| None).collect();
+    for &lid in &mixer_layers {
+        if lid >= n_layers {
+            bail!("loop mixer layer {lid} >= n_layers {n_layers}");
+        }
+        let norm_w = read_f32_buf(&format!("mixer.{lid}.norm.weight"))?;
+        let (ma_shape, ma_raw) = read_bf16_u16(&format!("mixer.{lid}.mix_a_t"))?;
+        if ma_shape != [8192, rank] {
+            bail!("expected mixer.{lid}.mix_a_t [8192, {rank}], got {:?}", ma_shape);
+        }
+        let mix_a_bf16 = gpu0.upload(&transpose_bf16(&ma_raw, 8192, rank))?;
+        let (mb_shape, mb_raw) = read_bf16_u16(&format!("mixer.{lid}.mix_b_t"))?;
+        if mb_shape != [rank, 8192] {
+            bail!("expected mixer.{lid}.mix_b_t [{rank}, 8192], got {:?}", mb_shape);
+        }
+        let mix_b_bf16 = gpu0.upload(&transpose_bf16(&mb_raw, rank, 8192))?;
+
+        let mut pass_gamma = Vec::with_capacity(num_passes - 1);
+        let mut pass_one_plus_dk = Vec::with_capacity(num_passes - 1);
+        for p in 1..num_passes {
+            let g_tanh = format!("pass.{p}.mixer.{lid}.gamma_tanh");
+            let g_raw = format!("pass.{p}.mixer.{lid}.gamma");
+            if delta_rms_match && st.contains(&g_tanh) {
+                pass_gamma.push(read_f32_buf(&g_tanh)?);
+            } else {
+                pass_gamma.push(read_f32_buf(&g_raw)?);
+            }
+            let dk_tanh = format!("pass.{p}.mixer.{lid}.one_plus_dkappa_tanh");
+            let dk_raw = format!("pass.{p}.mixer.{lid}.one_plus_dkappa");
+            if delta_rms_match && st.contains(&dk_tanh) {
+                pass_one_plus_dk.push(read_f32_buf(&dk_tanh)?);
+            } else {
+                pass_one_plus_dk.push(read_f32_buf(&dk_raw)?);
+            }
+        }
+        mixers[lid] = Some(LoopMixerLayerWeights {
+            norm_w,
+            mix_a_bf16,
+            mix_b_bf16,
+            pass_gamma,
+            pass_one_plus_dk,
+        });
+    }
+
+    eprintln!(
+        "[q4x] loaded Looped-Qwen4 sidecar {} (T={num_passes}/{ckpt_passes}, core=L{core_start}..{core_end}, rank={rank}, mixers={:?}, delta_rms_match={delta_rms_match}, cd_omega={loop_cd_omega:.2})",
+        st_path.display(),
+        mixer_layers
+    );
+
+    Ok(Some(LoopAdapterWeights {
+        num_passes,
+        core_start,
+        core_end,
+        rank,
+        delta_rms_match,
+        s_hat_mul_ref,
+        loop_cd_omega,
+        loop_cd_ref_first,
+        norm_a_w,
+        norm_s_w,
+        entry_a_s_bf16,
+        entry_a_a_bf16,
+        entry_b_bf16,
+        pass_gs,
+        pass_gm,
+        mixers,
+    }))
 }
 
 fn upload_codebook_int4_g128(

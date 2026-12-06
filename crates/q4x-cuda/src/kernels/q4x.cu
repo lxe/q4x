@@ -9,3 +9,4 @@
 #include "moe.cuh"
 #include "sampler.cuh"
 #include "dflash2.cuh"
+#include "loop.cuh"
