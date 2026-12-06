@@ -70,35 +70,13 @@ Every `.q4x` file uses a 64-byte-aligned zero-copy `mmap` container:
 
 ---
 
-## 5. Trellis-RCO (`arXiv:2605.00649`) & Single-GPU / Multi-Replica Pareto
+## 5. Archived Experiment: Trellis-RCO (`exp/gsq-rco-quant`)
 
-Using `quant/rco_trellis.py`, we measured exact end-to-end BF16 teacher KL Jacobians across 8 depth bands × `{gate_up, down}` on `teacher_eval.bin` and solved the Riemannian budget manifold (`k2 ∈ {4, 6, 8, 10, 12}` = `2–6 bpw`, all 100% SM86 Tensor Core MMA).
+We also experimented with Riemannian Coordinate Optimization (`arXiv:2605.00649`) to reallocate bits toward early layers (`L00–L14`) and build lower-bit checkpoints (`qwen4-rco-iso52.q4x`, `optA`, `optB`) using `exl3-fast-quant` tiles.
 
-### Key Architectural Discovery: 17× Front-Heavy Sensitivity on Qwen4-35B-A3B
+While the fixed `floor=5.0` RCO plan achieved slightly lower offline teacher-forced KL (`0.1236` vs `0.1298` on `qwen4-best.q4x`), **controlled live agentic coding A/B testing (`T=0.7`) showed clear regressions** (broken wireframe geometry, coding mistakes, and `79.7s` vs `37.4s` completion time compared to `qwen4-best.q4x` on the identical `v0.2.1` engine).
 
-Unlike pure-attention models (where late layers dominate), `Qwen4-35B-A3B`'s 30 GDN recurrent DeltaNet layers + 4-branch Hyper-Connections create a **17× front-heavy sensitivity gradient** — quantization noise in `L00–L14` compounds across every downstream recurrent state update:
-
-| Depth Band | `gate_up` ΔKL (3.0 bpw) | `down` ΔKL (3.0 bpw) | `gate_up` Jacobian | `down` Jacobian |
-|---|---:|---:|---:|---:|
-| **`L00–L04`** | **0.2338** | **0.2551** | **26.95** | **7.25** |
-| **`L05–L09`** | **0.2171** | **0.2195** | **20.24** | **5.14** |
-| **`L10–L14`** | **0.1819** | **0.2004** | **14.14** | **4.16** |
-| `L15–L19` | 0.1323 | 0.1233 | 9.71 | 2.41 |
-| `L20–L24` | 0.0798 | 0.0705 | 5.81 | 1.34 |
-| `L25–L29` | 0.0365 | 0.0308 | 2.74 | 0.60 |
-| `L30–L34` | 0.0270 | 0.0166 | 2.06 | 0.32 |
-| **`L35–L39`** | **0.0154** | **0.0133** | **1.67** | **0.59** |
-
-### Live Server Quality, Speed & Multi-Replica Benchmarks (`192.168.0.102`, `W4-Sel4` DFlash-2, SuffixDrafter v5, `M<=64` Verify)
-
-| Checkpoint / Config | File / VRAM (GPU0 / GPU1) | Expert bpw | All-6 KL (`int8` KV) ↓ | PPL ↓ | Top-1 ↑ | 12-Task Eval | `fresh_prose` | `fresh_code` | `agentic_code_edit` | `numeric_progression` | Concurrent Agg |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| `qwen4-best.q4x` (old back-half, 2× 3090) | 24.51 GB (`15.7 / 11.2 GiB`) | 5.20 | 0.1298 | 10.44 | 90.82% | **11/12 (91.7%)** | 194.2 tok/s | **305.3 tok/s** | 1,006.3 tok/s | **1,142.0 tok/s** | 271.5 tok/s (N=4) |
-| **`qwen4-rco-iso52.q4x`** (`floor=5.0` RCO, 2× 3090) ★ | 24.51 GB (`22.5 / 11.0 GiB` @ 1M) | 5.20 | **0.1236** | 10.44 | **91.25%** | **12/12** | **203.0 tok/s** | **354.0 tok/s** | **1,037.9 tok/s** | 1,076.1 tok/s | 260.2 tok/s (N=4) |
-| **`qwen4-rco-optA.q4x`** (RCO Option A, 2× 3090) | **21.49 GB (`14.3 / 9.7 GiB`)** | 4.45 | 0.1402 | 10.21 | 89.40% | 10/12 (83.3%) | 192.3 tok/s | 295.6 tok/s | 1,035.1 tok/s | 1,079.7 tok/s | **272.9 tok/s (N=4)** |
-| `qwen4-rco-optA.q4x` + Runtime `cvec` (`L1..39`, `project`) | 21.49 GB (`14.3 / 9.7 GiB`, **+0 MiB**) | 4.45 | — | — | — | — | 200.5 tok/s | 294.9 tok/s | 1,021.2 tok/s | 1,069.2 tok/s | — (`diverged=True`) |
-| **`qwen4-rco-optB.q4x`** (RCO Option B, **1× 3090**, 256K `int8` KV) | **16.65 GB (`19.97 / 0.0 GiB`)** | 3.25 | 0.2372 | 10.22 | 86.32% | 10/12 (83.3%) | 142.7 tok/s | 248.9 tok/s | 817.8 tok/s | 869.0 tok/s | 214.9 tok/s (N=4) |
-| **`qwen4-rco-optB.q4x`** (`--replicas 2 --gpus 0,1`, 256K `int8` KV) | **16.65 GB (`19.97 / 19.97 GiB`)** | 3.25 | 0.2372 | 10.22 | 86.32% | 10/12 (83.3%) | — | — | — | — | **345.3 tok/s (N=8, +1.61×)** |
-
-- **Iso-size winner (`qwen4-rco-iso52.q4x`):** Beats `qwen4-best.q4x` at identical `24.51 GB` across KL (`0.1284` vs `0.1298`, `-13.3%` on `agentic_tools`), PPL (`10.16` vs `10.44`), Top-1 (`90.95%` vs `90.82%`, `+1.7%` on `math_proof`), and warm prose/edit/write_file throughput.
-- **Single-card & multi-replica winner (`qwen4-rco-optB.q4x`):** Runs 100% resident on **one RTX 3090** with `4.6 GiB` free VRAM headroom alongside `256K int8 KV` + `W4-Sel4` DFlash-2, passing 10/12 coding/math/tool/JSON tasks (4/4 math, 2/2 tool+JSON) and scaling to **`345.3 tok/s` aggregate concurrent throughput** with `--replicas 2 --gpus 0,1`.
+Accordingly:
+- **`qwen4-best.q4x` (`trellis_backhalf_int5.2`, `5.20 bpw`, `24.51 GB`) remains the primary recommended checkpoint** on `main` (`v0.2.2`), paired with `W4-Sel4` DFlash-2 (`qwen4-dflash2-w4-sel4.q4x`, `0.22 GB`) and `SuffixDrafter v5` (`323–352 tok/s` live code, `855 tok/s` live edit peak, `1,006–1,142 tok/s` synthetic edits/progressions).
+- The RCO optimizer (`quant/rco_trellis.py`) and bit-allocation plans are preserved on branch [`exp/gsq-rco-quant`](https://github.com/lxe/q4x/tree/exp/gsq-rco-quant).
+- See **[docs/RCO_POSTMORTEM.md](RCO_POSTMORTEM.md)** for the complete failure write-up, A/B run log, root-cause hypotheses, and lessons learned.
