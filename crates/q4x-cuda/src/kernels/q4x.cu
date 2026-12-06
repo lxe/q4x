@@ -8,5 +8,6 @@
 #include "trellis.cuh"
 #include "moe.cuh"
 #include "sampler.cuh"
+#include "q80p.cuh"
 #include "dflash2.cuh"
 #include "loop.cuh"

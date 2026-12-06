@@ -15,6 +15,8 @@ pub const GDN_NV: usize = 32;
 pub const GDN_HD: usize = 128;
 pub const GDN_CONV_CH: usize = 8192;
 pub const GDN_CONV_HIST: usize = 3;
+/// Compact ReplaySSM per-token buffer stride in floats: K[2048] + V[4096] + g[32] + beta[32].
+pub const GDN_REPLAY_STRIDE: usize = 6208;
 pub const PLE_HCD: usize = 8192;
 pub const PLE_HIST: usize = 9;
 pub const QSA_NH: usize = 16;
@@ -88,8 +90,8 @@ pub struct GdnLayerState {
     pub s_f16: Buf,
     /// `[3, 8192]` FP32 (98,304 B)
     pub conv_hist: Buf,
-    /// Speculative snapshots: `[MAXT, 32, 128, 128]` FP16
-    pub snap_s: Buf,
+    /// Compact ReplaySSM buffer: `[MAXT, 6208]` FP32 (397 KB/layer vs 16 MB `snap_s` -> saves 468 MiB GPU0 VRAM!)
+    pub replay_kvgb: Buf,
     /// Speculative snapshots: `[MAXT, 3, 8192]` FP32
     pub snap_conv: Buf,
 }
@@ -122,7 +124,7 @@ pub struct DFlash2State {
 pub struct RollbackTable {
     pub n_gdn: usize,
     pub gdn_s_dst: Buf,
-    pub gdn_s_snap: Buf,
+    pub gdn_replay: Buf,
     pub gdn_c_dst: Buf,
     pub gdn_c_snap: Buf,
 }
@@ -180,6 +182,7 @@ impl ModelState {
         let mut kv_vram_bytes = ple_hist.bytes;
 
         let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
+        let replay_bytes = MAX_EXCHANGE_TOKENS * GDN_REPLAY_STRIDE * 4;
         let conv_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
         let kv_bytes = kv_mode.kv_bytes_for(max_ctx);
         let sc_bytes = kv_mode.scale_bytes_for(max_ctx).max(16);
@@ -215,14 +218,14 @@ impl ModelState {
             } else {
                 let s_f16 = g.alloc_zeroed(s_bytes)?;
                 let conv_hist = g.alloc_zeroed(conv_bytes)?;
-                let snap_s = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * s_bytes)?;
+                let replay_kvgb = g.alloc_zeroed(replay_bytes)?;
                 let snap_conv = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * conv_bytes)?;
                 kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
                 gdn.push(Some(GdnLayerState {
                     gpu_idx: gidx,
                     s_f16,
                     conv_hist,
-                    snap_s,
+                    replay_kvgb,
                     snap_conv,
                 }));
                 qsa.push(None);
@@ -265,14 +268,14 @@ impl ModelState {
                     } else {
                         let s_f16 = g.alloc_zeroed(s_bytes)?;
                         let conv_hist = g.alloc_zeroed(conv_bytes)?;
-                        let snap_s = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * s_bytes)?;
+                        let replay_kvgb = g.alloc_zeroed(replay_bytes)?;
                         let snap_conv = g.alloc_zeroed(MAX_EXCHANGE_TOKENS * conv_bytes)?;
                         kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
                         pgdn[l] = Some(GdnLayerState {
                             gpu_idx: gidx,
                             s_f16,
                             conv_hist,
-                            snap_s,
+                            replay_kvgb,
                             snap_conv,
                         });
                     }
@@ -329,7 +332,7 @@ impl ModelState {
             {
                 if st.gpu_idx == target_gidx {
                     s_dst.push(st.s_f16.ptr);
-                    s_snap.push(st.snap_s.ptr);
+                    s_snap.push(st.replay_kvgb.ptr);
                     c_dst.push(st.conv_hist.ptr);
                     c_snap.push(st.snap_conv.ptr);
                 }
@@ -341,7 +344,7 @@ impl ModelState {
             Ok(Some(RollbackTable {
                 n_gdn,
                 gdn_s_dst: g.upload(&s_dst)?,
-                gdn_s_snap: g.upload(&s_snap)?,
+                gdn_replay: g.upload(&s_snap)?,
                 gdn_c_dst: g.upload(&c_dst)?,
                 gdn_c_snap: g.upload(&c_snap)?,
             }))
@@ -414,72 +417,75 @@ impl ModelState {
         Ok(())
     }
 
-    /// Single-launch vectorized O(1) rollback after speculative verification of `n_verify` tokens
-    /// where only the first `n_keep` (`1..=n_verify`) tokens were accepted!
-    /// Replaces 61 separate `cuMemcpyDtoDAsync` calls with ONE batched `uint4` kernel per GPU!
+    /// Single-launch ReplaySSM commit + conv/PLE rollback after speculative verification of `n_verify`
+    /// tokens where the first `n_keep` (`1..=n_verify`) tokens were accepted!
+    /// Advances GDN `S` in-place by exact `0..n_keep` replay steps (verify kept `S` read-only, avoiding
+    /// 240 MB/step of snapshot writes!) and restores `conv_hist`/`ple_hist` when `n_keep < n_verify`.
     pub fn rollback_spec_batched(
         &mut self,
         gpu0: &Gpu,
-        k0_rb: crate::gpu::Kernel,
+        k0_commit: crate::gpu::Kernel,
         gpu1: Option<&Gpu>,
-        k1_rb: Option<crate::gpu::Kernel>,
+        k1_commit: Option<crate::gpu::Kernel>,
         pos_before: usize,
         n_keep: usize,
         n_verify: usize,
+        use_side_g0: bool,
     ) -> Result<()> {
         debug_assert!(n_keep >= 1 && n_keep <= n_verify);
         self.pos = pos_before + n_keep;
         self.token_history.truncate(self.pos);
-        if n_keep < n_verify {
-            let snap_idx = (n_keep - 1) as i32;
-            let ple_vec16 = ((PLE_HCD * PLE_HIST * 4) / 16) as i32;
-            if let Some(rb) = &self.rb_g0 {
-                let grid_x = (rb.n_gdn * 9 + 1) as u32;
-                gpu0.launch(
-                    k0_rb,
-                    (grid_x, 1, 1),
-                    256,
-                    0,
-                    &[
-                        crate::gpu::Arg::P(rb.gdn_s_dst.ptr),
-                        crate::gpu::Arg::P(rb.gdn_s_snap.ptr),
-                        crate::gpu::Arg::P(rb.gdn_c_dst.ptr),
-                        crate::gpu::Arg::P(rb.gdn_c_snap.ptr),
-                        crate::gpu::Arg::P(self.ple_hist.ptr),
-                        crate::gpu::Arg::P(self.ple_hsnap.ptr),
-                        crate::gpu::Arg::I(ple_vec16),
-                        crate::gpu::Arg::I(snap_idx),
-                        crate::gpu::Arg::I(rb.n_gdn as i32),
-                    ],
-                )?;
+        let do_conv_rb = n_keep < n_verify;
+        let ple_vec16 = ((PLE_HCD * PLE_HIST * 4) / 16) as i32;
+        if let Some(rb) = &self.rb_g0 {
+            let tail = if do_conv_rb { rb.n_gdn + 1 } else { 0 };
+            let grid_x = (rb.n_gdn * (GDN_NV * 8) + tail) as u32;
+            let args = [
+                crate::gpu::Arg::P(rb.gdn_s_dst.ptr),
+                crate::gpu::Arg::P(rb.gdn_replay.ptr),
+                crate::gpu::Arg::P(rb.gdn_c_dst.ptr),
+                crate::gpu::Arg::P(rb.gdn_c_snap.ptr),
+                crate::gpu::Arg::P(self.ple_hist.ptr),
+                crate::gpu::Arg::P(self.ple_hsnap.ptr),
+                crate::gpu::Arg::I(ple_vec16),
+                crate::gpu::Arg::I(n_keep as i32),
+                crate::gpu::Arg::I(if do_conv_rb { 1 } else { 0 }),
+                crate::gpu::Arg::I(rb.n_gdn as i32),
+            ];
+            if use_side_g0 {
+                gpu0.launch_side(k0_commit, (grid_x, 1, 1), 128, 0, &args)?;
             } else {
-                let ple_bytes = PLE_HCD * PLE_HIST * 4;
-                gpu0.dtod(
-                    self.ple_hist.ptr,
-                    self.ple_hsnap.ptr + ((n_keep - 1) * ple_bytes) as u64,
-                    ple_bytes,
-                )?;
+                gpu0.launch(k0_commit, (grid_x, 1, 1), 128, 0, &args)?;
             }
-            if let (Some(g1), Some(k1), Some(rb1)) = (gpu1, k1_rb, &self.rb_g1) {
-                let grid_x = (rb1.n_gdn * 9) as u32;
-                g1.launch(
-                    k1,
-                    (grid_x, 1, 1),
-                    256,
-                    0,
-                    &[
-                        crate::gpu::Arg::P(rb1.gdn_s_dst.ptr),
-                        crate::gpu::Arg::P(rb1.gdn_s_snap.ptr),
-                        crate::gpu::Arg::P(rb1.gdn_c_dst.ptr),
-                        crate::gpu::Arg::P(rb1.gdn_c_snap.ptr),
-                        crate::gpu::Arg::P(0),
-                        crate::gpu::Arg::P(0),
-                        crate::gpu::Arg::I(0),
-                        crate::gpu::Arg::I(snap_idx),
-                        crate::gpu::Arg::I(rb1.n_gdn as i32),
-                    ],
-                )?;
-            }
+        } else if do_conv_rb {
+            let ple_bytes = PLE_HCD * PLE_HIST * 4;
+            gpu0.dtod(
+                self.ple_hist.ptr,
+                self.ple_hsnap.ptr + ((n_keep - 1) * ple_bytes) as u64,
+                ple_bytes,
+            )?;
+        }
+        if let (Some(g1), Some(k1), Some(rb1)) = (gpu1, k1_commit, &self.rb_g1) {
+            let tail = if do_conv_rb { rb1.n_gdn } else { 0 };
+            let grid_x = (rb1.n_gdn * (GDN_NV * 8) + tail) as u32;
+            g1.launch(
+                k1,
+                (grid_x, 1, 1),
+                128,
+                0,
+                &[
+                    crate::gpu::Arg::P(rb1.gdn_s_dst.ptr),
+                    crate::gpu::Arg::P(rb1.gdn_replay.ptr),
+                    crate::gpu::Arg::P(rb1.gdn_c_dst.ptr),
+                    crate::gpu::Arg::P(rb1.gdn_c_snap.ptr),
+                    crate::gpu::Arg::P(0),
+                    crate::gpu::Arg::P(0),
+                    crate::gpu::Arg::I(0),
+                    crate::gpu::Arg::I(n_keep as i32),
+                    crate::gpu::Arg::I(if do_conv_rb { 1 } else { 0 }),
+                    crate::gpu::Arg::I(rb1.n_gdn as i32),
+                ],
+            )?;
         }
         if let Some(df) = &mut self.dflash2 {
             df.ctx_pos = df.ctx_pos.min(self.pos);
@@ -494,48 +500,14 @@ impl ModelState {
     #[allow(dead_code)]
     pub fn rollback_spec(
         &mut self,
-        gpu0: &Gpu,
-        gpu1: Option<&Gpu>,
+        _gpu0: &Gpu,
+        _gpu1: Option<&Gpu>,
         pos_before: usize,
         n_keep: usize,
-        n_verify: usize,
+        _n_verify: usize,
     ) -> Result<()> {
-        debug_assert!(n_keep >= 1 && n_keep <= n_verify);
         self.pos = pos_before + n_keep;
         self.token_history.truncate(self.pos);
-        if n_keep < n_verify {
-            let snap_idx = n_keep - 1;
-            let ple_bytes = PLE_HCD * PLE_HIST * 4;
-            gpu0.dtod(
-                self.ple_hist.ptr,
-                self.ple_hsnap.ptr + (snap_idx * ple_bytes) as u64,
-                ple_bytes,
-            )?;
-            let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
-            let c_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
-            for st in self
-                .gdn
-                .iter()
-                .flatten()
-                .chain(self.loop_gdn.iter().flat_map(|v| v.iter().flatten()))
-            {
-                let g = if st.gpu_idx == 1 { gpu1.unwrap() } else { gpu0 };
-                g.dtod(
-                    st.s_f16.ptr,
-                    st.snap_s.ptr + (snap_idx * s_bytes) as u64,
-                    s_bytes,
-                )?;
-                g.dtod(
-                    st.conv_hist.ptr,
-                    st.snap_conv.ptr + (snap_idx * c_bytes) as u64,
-                    c_bytes,
-                )?;
-            }
-        }
-        if let Some(df) = &mut self.dflash2 {
-            df.ctx_pos = df.ctx_pos.min(self.pos);
-            df.ctx_start_valid = df.ctx_start_valid.min(df.ctx_pos);
-        }
         Ok(())
     }
 

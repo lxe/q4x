@@ -43,11 +43,17 @@ pub const OFF_Y_GPU1: usize = OFF_X_BF16 + MAX_PP_TOKENS * HIDDEN_DIM * 2; // [2
 pub const OFF_PP_STREAMS: usize = OFF_Y_GPU1 + MAX_PP_TOKENS * HIDDEN_DIM * 4; // [256][8192] f32 (8 MB)
 /// DFlash2 target-layer taps forwarded GPU1 -> GPU0 in PP2 mode (`[256][5][2048]` f32 = 10 MB).
 pub const OFF_PP_DF2_TAPS: usize = OFF_PP_STREAMS + MAX_PP_TOKENS * HC_DIM * 4;
-/// Static per-layer flags for CUDA Graph capture (up to 128 graph layer slots for looped T=1..3 + pp flags).
+/// Static per-layer flags for CUDA Graph capture (up to 128 graph layer slots for looped T=1..3 + pp/lm flags).
 pub const MAX_GRAPH_LAYERS: usize = 128;
-pub const NUM_GRAPH_FLAGS: usize = 2 * MAX_GRAPH_LAYERS + 4;
+pub const NUM_GRAPH_FLAGS: usize = 2 * MAX_GRAPH_LAYERS + 8;
 pub const OFF_G_FLAGS: usize = OFF_PP_DF2_TAPS + MAX_PP_TOKENS * 5 * HIDDEN_DIM * 4;
-pub const EXCHANGE_TOTAL_BYTES: usize = OFF_G_FLAGS + NUM_GRAPH_FLAGS * 4 + 4096;
+/// 2-GPU Q80P LM head exchange buffers (18 KB input + 8 KB top-64 output = 26 KB total!).
+pub const OFF_LM_XQ: usize = OFF_G_FLAGS + ((NUM_GRAPH_FLAGS * 4 + 255) & !255); // [16, 2048] i8 (32 KB)
+pub const OFF_LM_XD: usize = OFF_LM_XQ + MAX_EXCHANGE_TOKENS * HIDDEN_DIM;        // [16, 64] f32 (4 KB)
+pub const OFF_LM_OUT_VAL: usize = OFF_LM_XD + MAX_EXCHANGE_TOKENS * (HIDDEN_DIM / 32) * 4; // [16, 64] f32 (4 KB)
+pub const OFF_LM_OUT_ID: usize = OFF_LM_OUT_VAL + MAX_EXCHANGE_TOKENS * 64 * 4;   // [16, 64] i32 (4 KB)
+pub const OFF_LM_THR: usize = OFF_LM_OUT_ID + MAX_EXCHANGE_TOKENS * 64 * 4;       // [16] f32 (64 B)
+pub const EXCHANGE_TOTAL_BYTES: usize = OFF_LM_THR + 4096;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -172,6 +178,38 @@ impl ExchangeBuf {
     #[inline]
     pub fn g_pp_back_dev(&self) -> u64 {
         self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS + 1) * 4)
+    }
+    #[inline]
+    pub fn g_lm_in_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS + 2) * 4)
+    }
+    #[inline]
+    pub fn g_lm_out_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS + 3) * 4)
+    }
+    #[inline]
+    pub fn g_lm_thr_dev(&self) -> u64 {
+        self.dev_ptr(OFF_G_FLAGS + (2 * MAX_GRAPH_LAYERS + 4) * 4)
+    }
+    #[inline]
+    pub fn lm_thr_dev(&self) -> u64 {
+        self.dev_ptr(OFF_LM_THR)
+    }
+    #[inline]
+    pub fn lm_xq_dev(&self) -> u64 {
+        self.dev_ptr(OFF_LM_XQ)
+    }
+    #[inline]
+    pub fn lm_xd_dev(&self) -> u64 {
+        self.dev_ptr(OFF_LM_XD)
+    }
+    #[inline]
+    pub fn lm_out_val_dev(&self) -> u64 {
+        self.dev_ptr(OFF_LM_OUT_VAL)
+    }
+    #[inline]
+    pub fn lm_out_id_dev(&self) -> u64 {
+        self.dev_ptr(OFF_LM_OUT_ID)
     }
     pub fn zero_graph_flags(&self) {
         unsafe {

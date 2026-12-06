@@ -36,6 +36,12 @@ constexpr int GDN_HD = 128;
 constexpr int GDN_CONV_CH = (2 * GDN_NK + GDN_NV) * GDN_HD; // 8192
 constexpr int GDN_CONV_K = 4;
 constexpr int GDN_CONV_HIST = GDN_CONV_K - 1; // 3
+// ReplaySSM per-token compact capture stride (floats): K[16*128=2048] + V[32*128=4096] + g[32] + beta[32] = 6208
+constexpr int GDN_REPLAY_OFF_K    = 0;
+constexpr int GDN_REPLAY_OFF_V    = 2048;
+constexpr int GDN_REPLAY_OFF_G    = 6144;
+constexpr int GDN_REPLAY_OFF_BETA = 6176;
+constexpr int GDN_REPLAY_STRIDE   = 6208;
 
 // Step 1: Causal depthwise conv1d (k=4) + silu on qkv [T, 8192], updating conv_hist [3, 8192]
 // (and optional per-token conv_hsnap [T, 3, 8192] for speculative rollback).
@@ -348,6 +354,219 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16(
 
     *reinterpret_cast<uint2*>(S + off0) = pack_f16x4(s0);
     *reinterpret_cast<uint2*>(S + off1) = pack_f16x4(s1);
+}
+
+// ReplaySSM Verify Recurrence (`save_spec_snap == true`, 4-dv/warp + SMEM-hoisted g/beta!):
+//   - Reads `S` READ-ONLY (ZERO 240 MB/step snapshot writes!).
+//   - Hoists `g[0..T]` and `beta[0..T]` computation to `T` threads ONCE per CTA (eliminates 16x redundant
+//     `log1pf`/`__expf`/`sigmoidf` transcendentals!).
+//   - 4 `dv` rows per warp (`grid = (32, 8, 1)`): halves `q/k` loads & CTAs and doubles FMA ILP (`s0..s3`)!
+// grid (GDN_NV = 32, 8, 1), block 128 (4 warps)
+extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16_replay_verify(
+    const float* __restrict__ qkv_conv,   // [T, 8192] f32
+    const float* __restrict__ a_proj,     // [T, 32] f32
+    const float* __restrict__ b_proj,     // [T, 32] f32
+    const uint16_t* __restrict__ A_log,   // [32] bf16
+    const uint16_t* __restrict__ dt_bias, // [32] bf16
+    const __half* __restrict__ S,         // [32, 128, 128] f16 (READ-ONLY!)
+    float* __restrict__ o_out,            // [T, 4096] f32
+    float* __restrict__ replay_kvgb,      // [T, 6208] f32
+    const int* __restrict__ active_t_dev, // optional [1] device active token count (VL1 cutoff, <= T)
+    int T
+) {
+    __shared__ float sh_g[16];
+    __shared__ float sh_beta[16];
+    const int eff_t = (active_t_dev != nullptr) ? max(1, min(T, __ldg(active_t_dev))) : T;
+    const int hv = blockIdx.x;               // 0..31
+    const int kh = hv >> 1;                  // 0..15
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;               // 0..3
+    const int lane = tid & 31;               // 0..31
+    const int dv0 = blockIdx.y * 16 + warp * 4;
+    const int dk0 = lane * 4;                // 0, 4, ..., 124
+    const bool is_rec_warp = (blockIdx.y == 0 && warp == 0);
+
+    if (tid < eff_t) {
+        const float neg_exp_a = -expf(bf16_to_f32(A_log[hv]));
+        const float dtb = bf16_to_f32(dt_bias[hv]);
+        const float ax = __ldg(&a_proj[(size_t)tid * GDN_NV + hv]) + dtb;
+        const float sp = (ax > 20.0f) ? ax : log1pf(__expf(ax));
+        sh_g[tid] = __expf(neg_exp_a * sp);
+        sh_beta[tid] = sigmoidf(__ldg(&b_proj[(size_t)tid * GDN_NV + hv]));
+    }
+    __syncthreads();
+
+    const size_t head_stride = (size_t)GDN_HD * GDN_HD;
+    const size_t off0 = (size_t)hv * head_stride + (size_t)dv0 * GDN_HD + dk0;
+
+    auto load_f16x4 = [](const __half* p) -> float4 {
+        const uint2 u = *reinterpret_cast<const uint2*>(p);
+        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+        return make_float4(p0.x, p0.y, p1.x, p1.y);
+    };
+
+    float4 s0 = load_f16x4(S + off0);
+    float4 s1 = load_f16x4(S + off0 + GDN_HD);
+    float4 s2 = load_f16x4(S + off0 + 2 * GDN_HD);
+    float4 s3 = load_f16x4(S + off0 + 3 * GDN_HD);
+
+    for (int t = 0; t < eff_t; ++t) {
+        const float* qkv_t = qkv_conv + (size_t)t * GDN_CONV_CH;
+        const float4 qv = __ldg(reinterpret_cast<const float4*>(qkv_t + kh * GDN_HD + dk0));
+        const float4 kv = __ldg(reinterpret_cast<const float4*>(qkv_t + (GDN_NK + kh) * GDN_HD + dk0));
+        const float g = sh_g[t];
+        const float beta = sh_beta[t];
+
+        if (is_rec_warp) {
+            float* rb = replay_kvgb + (size_t)t * GDN_REPLAY_STRIDE;
+            if ((hv & 1) == 0) {
+                *reinterpret_cast<float4*>(rb + GDN_REPLAY_OFF_K + kh * GDN_HD + dk0) = kv;
+            }
+            const float4 vv_all = __ldg(reinterpret_cast<const float4*>(qkv_t + (2 * GDN_NK + hv) * GDN_HD + dk0));
+            *reinterpret_cast<float4*>(rb + GDN_REPLAY_OFF_V + hv * GDN_HD + dk0) = vv_all;
+            if (lane == 0) {
+                rb[GDN_REPLAY_OFF_G + hv] = g;
+                rb[GDN_REPLAY_OFF_BETA + hv] = beta;
+            }
+        }
+
+        s0.x *= g; s0.y *= g; s0.z *= g; s0.w *= g;
+        s1.x *= g; s1.y *= g; s1.z *= g; s1.w *= g;
+        s2.x *= g; s2.y *= g; s2.z *= g; s2.w *= g;
+        s3.x *= g; s3.y *= g; s3.z *= g; s3.w *= g;
+
+        const float m0 = warp_sum(fmaf(s0.w, kv.w, fmaf(s0.z, kv.z, fmaf(s0.y, kv.y, s0.x * kv.x))));
+        const float m1 = warp_sum(fmaf(s1.w, kv.w, fmaf(s1.z, kv.z, fmaf(s1.y, kv.y, s1.x * kv.x))));
+        const float m2 = warp_sum(fmaf(s2.w, kv.w, fmaf(s2.z, kv.z, fmaf(s2.y, kv.y, s2.x * kv.x))));
+        const float m3 = warp_sum(fmaf(s3.w, kv.w, fmaf(s3.z, kv.z, fmaf(s3.y, kv.y, s3.x * kv.x))));
+
+        const float4 vv = __ldg(reinterpret_cast<const float4*>(qkv_t + (2 * GDN_NK + hv) * GDN_HD + dv0));
+        const float d0 = (vv.x - m0) * beta;
+        const float d1 = (vv.y - m1) * beta;
+        const float d2 = (vv.z - m2) * beta;
+        const float d3 = (vv.w - m3) * beta;
+
+        s0.x = fmaf(kv.x, d0, s0.x); s0.y = fmaf(kv.y, d0, s0.y); s0.z = fmaf(kv.z, d0, s0.z); s0.w = fmaf(kv.w, d0, s0.w);
+        s1.x = fmaf(kv.x, d1, s1.x); s1.y = fmaf(kv.y, d1, s1.y); s1.z = fmaf(kv.z, d1, s1.z); s1.w = fmaf(kv.w, d1, s1.w);
+        s2.x = fmaf(kv.x, d2, s2.x); s2.y = fmaf(kv.y, d2, s2.y); s2.z = fmaf(kv.z, d2, s2.z); s2.w = fmaf(kv.w, d2, s2.w);
+        s3.x = fmaf(kv.x, d3, s3.x); s3.y = fmaf(kv.y, d3, s3.y); s3.z = fmaf(kv.z, d3, s3.z); s3.w = fmaf(kv.w, d3, s3.w);
+
+        const float o0 = warp_sum(fmaf(s0.w, qv.w, fmaf(s0.z, qv.z, fmaf(s0.y, qv.y, s0.x * qv.x))));
+        const float o1 = warp_sum(fmaf(s1.w, qv.w, fmaf(s1.z, qv.z, fmaf(s1.y, qv.y, s1.x * qv.x))));
+        const float o2 = warp_sum(fmaf(s2.w, qv.w, fmaf(s2.z, qv.z, fmaf(s2.y, qv.y, s2.x * qv.x))));
+        const float o3 = warp_sum(fmaf(s3.w, qv.w, fmaf(s3.z, qv.z, fmaf(s3.y, qv.y, s3.x * qv.x))));
+        if (lane == 0) {
+            *reinterpret_cast<float4*>(o_out + (size_t)t * (GDN_NV * GDN_HD) + hv * GDN_HD + dv0) =
+                make_float4(o0, o1, o2, o3);
+        }
+    }
+}
+
+// Single-Launch Batched ReplaySSM Commit + Conv/PLE Rollback across all `n_gdn` layers!
+//   - First `n_gdn * 256` CTAs (`8` CTAs/head x `32` heads x `n_gdn` layers): each warp owns 4 `dv` rows,
+//     loads `S` ONCE, replays `0..n_keep` exact FP32 delta-rule updates from `replay_kvgb`, writes `S` ONCE!
+//   - Trailing `n_gdn + (ple_dst ? 1 : 0)` CTAs (launched only when `do_conv_rb == 1`, i.e. `n_keep < n_verify`):
+//     restores `conv_hist` and `ple_hist` from `snap[n_keep - 1]`!
+// grid (n_gdn * 256 + (do_conv_rb ? (n_gdn + (ple_dst ? 1 : 0)) : 0)), block 128
+extern "C" __global__ void __launch_bounds__(128, 6) commit_gdn_ple_replay_batched(
+    const uint64_t* __restrict__ gdn_s_dst,
+    const uint64_t* __restrict__ gdn_replay,
+    const uint64_t* __restrict__ gdn_c_dst,
+    const uint64_t* __restrict__ gdn_c_snap,
+    uint64_t ple_dst,
+    uint64_t ple_snap,
+    int ple_vec16,
+    int n_keep,
+    int do_conv_rb,
+    int n_gdn
+) {
+    const int bx = (int)blockIdx.x;
+    const int tid = (int)threadIdx.x;
+    const int s_blocks = n_gdn * (GDN_NV * 8);
+
+    if (bx < s_blocks) {
+        const int idx = bx >> 8;               // layer 0..n_gdn-1
+        const int rem = bx & 255;
+        const int hv = rem >> 3;               // 0..31
+        const int kh = hv >> 1;                // 0..15
+        const int blk_dv = rem & 7;            // 0..7 (each CTA owns 16 dv rows -> 4 warps x 4 dv!)
+        const int warp = tid >> 5;             // 0..3
+        const int lane = tid & 31;             // 0..31
+        const int dv0 = blk_dv * 16 + warp * 4;
+        const int dk0 = lane * 4;
+
+        __half* S = reinterpret_cast<__half*>(gdn_s_dst[idx]);
+        const float* replay = reinterpret_cast<const float*>(gdn_replay[idx]);
+        const size_t head_stride = (size_t)GDN_HD * GDN_HD;
+        const size_t off0 = (size_t)hv * head_stride + (size_t)dv0 * GDN_HD + dk0;
+
+        auto load_f16x4 = [](const __half* p) -> float4 {
+            const uint2 u = *reinterpret_cast<const uint2*>(p);
+            const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
+            const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
+            return make_float4(p0.x, p0.y, p1.x, p1.y);
+        };
+        auto pack_f16x4 = [](float4 v) -> uint2 {
+            const __half2 h0 = __floats2half2_rn(v.x, v.y);
+            const __half2 h1 = __floats2half2_rn(v.z, v.w);
+            return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
+                              *reinterpret_cast<const uint32_t*>(&h1));
+        };
+
+        float4 s0 = load_f16x4(S + off0);
+        float4 s1 = load_f16x4(S + off0 + GDN_HD);
+        float4 s2 = load_f16x4(S + off0 + 2 * GDN_HD);
+        float4 s3 = load_f16x4(S + off0 + 3 * GDN_HD);
+
+        for (int t = 0; t < n_keep; ++t) {
+            const float* rb = replay + (size_t)t * GDN_REPLAY_STRIDE;
+            const float4 kv = __ldg(reinterpret_cast<const float4*>(rb + GDN_REPLAY_OFF_K + kh * GDN_HD + dk0));
+            const float g = __ldg(&rb[GDN_REPLAY_OFF_G + hv]);
+            const float beta = __ldg(&rb[GDN_REPLAY_OFF_BETA + hv]);
+            const float4 vv = __ldg(reinterpret_cast<const float4*>(rb + GDN_REPLAY_OFF_V + hv * GDN_HD + dv0));
+
+            s0.x *= g; s0.y *= g; s0.z *= g; s0.w *= g;
+            s1.x *= g; s1.y *= g; s1.z *= g; s1.w *= g;
+            s2.x *= g; s2.y *= g; s2.z *= g; s2.w *= g;
+            s3.x *= g; s3.y *= g; s3.z *= g; s3.w *= g;
+
+            const float m0 = warp_sum(fmaf(s0.w, kv.w, fmaf(s0.z, kv.z, fmaf(s0.y, kv.y, s0.x * kv.x))));
+            const float m1 = warp_sum(fmaf(s1.w, kv.w, fmaf(s1.z, kv.z, fmaf(s1.y, kv.y, s1.x * kv.x))));
+            const float m2 = warp_sum(fmaf(s2.w, kv.w, fmaf(s2.z, kv.z, fmaf(s2.y, kv.y, s2.x * kv.x))));
+            const float m3 = warp_sum(fmaf(s3.w, kv.w, fmaf(s3.z, kv.z, fmaf(s3.y, kv.y, s3.x * kv.x))));
+
+            const float d0 = (vv.x - m0) * beta;
+            const float d1 = (vv.y - m1) * beta;
+            const float d2 = (vv.z - m2) * beta;
+            const float d3 = (vv.w - m3) * beta;
+
+            s0.x = fmaf(kv.x, d0, s0.x); s0.y = fmaf(kv.y, d0, s0.y); s0.z = fmaf(kv.z, d0, s0.z); s0.w = fmaf(kv.w, d0, s0.w);
+            s1.x = fmaf(kv.x, d1, s1.x); s1.y = fmaf(kv.y, d1, s1.y); s1.z = fmaf(kv.z, d1, s1.z); s1.w = fmaf(kv.w, d1, s1.w);
+            s2.x = fmaf(kv.x, d2, s2.x); s2.y = fmaf(kv.y, d2, s2.y); s2.z = fmaf(kv.z, d2, s2.z); s2.w = fmaf(kv.w, d2, s2.w);
+            s3.x = fmaf(kv.x, d3, s3.x); s3.y = fmaf(kv.y, d3, s3.y); s3.z = fmaf(kv.z, d3, s3.z); s3.w = fmaf(kv.w, d3, s3.w);
+        }
+
+        *reinterpret_cast<uint2*>(S + off0)              = pack_f16x4(s0);
+        *reinterpret_cast<uint2*>(S + off0 + GDN_HD)     = pack_f16x4(s1);
+        *reinterpret_cast<uint2*>(S + off0 + 2 * GDN_HD) = pack_f16x4(s2);
+        *reinterpret_cast<uint2*>(S + off0 + 3 * GDN_HD) = pack_f16x4(s3);
+        return;
+    }
+
+    if (!do_conv_rb) return;
+    const int snap_idx = n_keep - 1;
+    constexpr int C_VEC16 = (GDN_CONV_HIST * GDN_CONV_CH * 4) / 16; // 6,144
+    const int tail = bx - s_blocks;
+    if (tail < n_gdn) {
+        uint4* dst = reinterpret_cast<uint4*>(gdn_c_dst[tail]);
+        const uint4* src = reinterpret_cast<const uint4*>(gdn_c_snap[tail]) + (size_t)snap_idx * C_VEC16;
+        for (int i = tid; i < C_VEC16; i += 128) dst[i] = src[i];
+    } else if (ple_dst) {
+        uint4* dst = reinterpret_cast<uint4*>(ple_dst);
+        const uint4* src = reinterpret_cast<const uint4*>(ple_snap) + (size_t)snap_idx * ple_vec16;
+        for (int i = tid; i < ple_vec16; i += 128) dst[i] = src[i];
+    }
 }
 
 // ============================================================================

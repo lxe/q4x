@@ -489,6 +489,29 @@ impl HostEmbedPle {
         Ok(ids)
     }
 
+    /// Zero-dequant raw Q8_0 PLE gather directly into a pinned staging byte slice!
+    /// Each row is `(head_dim / 32) * 34` bytes (2,176 B for D=2048); GPU `ple_q8_to_f32` unpacks directly to FP32.
+    pub fn gather_ple_q8_raw(
+        &self,
+        history_before: &[u32],
+        tokens: &[u32],
+        out_bytes: &mut [u8],
+    ) -> Result<usize> {
+        debug_assert!(self.ple_is_q8);
+        let ids = self.compute_ple_ids(history_before, tokens);
+        let row_bytes = (self.head_dim / 32) * 34;
+        let total = ids.len() * row_bytes;
+        debug_assert!(out_bytes.len() >= total);
+        for (i, &row) in ids.iter().enumerate() {
+            let shard = (row as usize) / self.shard_rows;
+            let local = (row as usize) % self.shard_rows;
+            let raw = self.store.tensor_bytes(&self.shard_names[shard])?;
+            let src = &raw[local * row_bytes..(local + 1) * row_bytes];
+            out_bytes[i * row_bytes..(i + 1) * row_bytes].copy_from_slice(src);
+        }
+        Ok(total)
+    }
+
     pub fn gather_ple_from_ids(&self, ids: &[u64], out_u16: &mut Vec<u16>) -> Result<()> {
         out_u16.clear();
         out_u16.reserve(ids.len() * self.head_dim);
@@ -674,6 +697,44 @@ pub struct LoopAdapterWeights {
     pub mixers: Vec<Option<LoopMixerLayerWeights>>,
 }
 
+/// One GPU shard of bit-split planar Q8_0 (`Q80P`: hi4 + mid2 + lo2 + d) for `lm_head`.
+pub struct Q80pShard {
+    pub hi4: Buf,          // [rows, cols/2] u8 (uint4 per 32-elem block)
+    pub mid2: Buf,         // [rows, cols/4] u8 (uint2 per 32-elem block)
+    pub lo2: Buf,          // [rows, cols/4] u8 (uint2 per 32-elem block)
+    pub d: Buf,            // [rows, cols/32] f16
+    pub rows: usize,
+    pub row_offset: usize,
+}
+
+/// Bit-split `Q80P` LM head, optionally split 50/50 across GPU0 + GPU1 in `ExpertSplit` mode!
+pub struct LmHeadQ80p {
+    pub g0: Q80pShard,
+    pub g1: Option<Q80pShard>,
+    pub total_rows: usize,
+    pub cols: usize,
+}
+
+/// LM head weight representation: either fast bit-split `Q80p` (default for Q8_0 K=2048) or dense `WeightMat`.
+pub enum LmHeadMat {
+    Q80p(LmHeadQ80p),
+    Dense(WeightMat),
+}
+
+impl LmHeadMat {
+    #[inline]
+    pub fn rows(&self) -> usize {
+        match self {
+            Self::Q80p(q) => q.total_rows,
+            Self::Dense(w) => w.rows(),
+        }
+    }
+    #[inline]
+    pub fn is_q8_like(&self) -> bool {
+        matches!(self, Self::Q80p(_) | Self::Dense(WeightMat::Q8R { .. }))
+    }
+}
+
 /// Complete loaded GPU + host-RAM weights for `Qwen/Qwen4-35B-A3B`.
 pub struct ModelWeights {
     pub cfg: Qwen4Config,
@@ -681,7 +742,9 @@ pub struct ModelWeights {
     pub pp_split_layer: usize,
     pub layers: Vec<LayerWeights>,
     pub final_hc: HcWeights,
-    pub lm_head: WeightMat,
+    pub lm_head: LmHeadMat,
+    /// Optional contiguous 40K draft LM head (`WeightMat::Q8R` on GPU0, 85 MiB) for fast coalesced DFlash2/MTP!
+    pub draft_lm_head: Option<WeightMat>,
     /// Optional calibrated 40K draft vocabulary token IDs uploaded to GPU0 (`[n_draft] i32`)
     pub draft_vocab_ids: Option<Vec<u32>>,
     pub draft_vocab_dev: Option<Buf>,
@@ -1117,8 +1180,8 @@ fn upload_expert_pool(
     let slots_dev = gpu.upload(&slots)?;
     let only_mul1_10_12 = has_trellis
         && slots.iter().filter(|s| s.gu_ptr != 0).all(|s| {
-            (s.gu_fmt != 1 || (s.cb == 2 && (s.gu_k2 == 10 || s.gu_k2 == 12)))
-                && (s.dn_fmt != 1 || (s.cb == 2 && (s.dn_k2 == 10 || s.dn_k2 == 12)))
+            (s.gu_fmt != 1 || (s.cb == 2 && (s.gu_k2 == 8 || s.gu_k2 == 10 || s.gu_k2 == 12)))
+                && (s.dn_fmt != 1 || (s.cb == 2 && (s.dn_k2 == 8 || s.dn_k2 == 10 || s.dn_k2 == 12)))
         });
     Ok(LayerExpertPool {
         slots_dev,
@@ -1543,8 +1606,6 @@ impl ModelWeights {
             "model.language_model.hyper_connection_mixer",
             false,
         )?;
-        let lm_head = src.upload_mat(gpu0, repack0, "lm_head.weight")?;
-
         // Optional calibrated 40K draft vocabulary (external file or embedded in amalgam header)
         let (draft_vocab_ids, draft_vocab_dev) = match &opts.draft_vocab_path {
             Some(p) if p.exists() => {
@@ -1571,6 +1632,87 @@ impl ModelWeights {
                     (None, None)
                 }
             }
+        };
+
+        // Load LM head as bit-split `Q80P` (optionally split 50/50 across GPU0 + GPU1 in ExpertSplit!)
+        // + contiguous 40K `draft_lm_head` on GPU0 for zero-gather coalesced DFlash2/MTP drafting.
+        let disable_q80p = std::env::var("Q4X_DISABLE_Q80P")
+            .ok()
+            .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+        let (lm_head, draft_lm_head) = match &src {
+            WeightSource::Q4x(f) if !disable_q80p => {
+                let (tm, bytes) = f.tensor_bytes("lm_head.weight")?;
+                let rows = tm.shape[0];
+                let cols = tm.shape[1];
+                if tm.dtype == DType::Q8_0 && cols == 2048 {
+                    let row_bytes_q8 = (cols / 32) * 34;
+                    // Build contiguous 40K draft head on GPU0 if draft_vocab_ids is present
+                    let draft_head = if let Some(ids) = &draft_vocab_ids {
+                        let nv = ids.len();
+                        let mut sub_raw = vec![0u8; nv * row_bytes_q8];
+                        for (i, &tok) in ids.iter().enumerate() {
+                            let r = tok as usize;
+                            sub_raw[i * row_bytes_q8..(i + 1) * row_bytes_q8]
+                                .copy_from_slice(&bytes[r * row_bytes_q8..(r + 1) * row_bytes_q8]);
+                        }
+                        Some(upload_mat_bytes(gpu0, repack0, tm, &sub_raw, nv, cols)?)
+                    } else {
+                        None
+                    };
+
+                    let upload_q80p_shard = |g: &Gpu, row_off: usize, n_rows: usize| -> Result<Q80pShard> {
+                        let rk = g.kernel("repack_q8_0_to_q80p")?;
+                        let slice = &bytes[row_off * row_bytes_q8..(row_off + n_rows) * row_bytes_q8];
+                        let tmp = g.upload(slice)?;
+                        let hi4 = g.alloc(n_rows * (cols / 2))?;
+                        let mid2 = g.alloc(n_rows * (cols / 4))?;
+                        let lo2 = g.alloc(n_rows * (cols / 4))?;
+                        let d = g.alloc(n_rows * (cols / 32) * 2)?;
+                        let nblocks = n_rows * (cols / 32);
+                        g.launch(
+                            rk,
+                            ((nblocks as u32).div_ceil(256), 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(tmp.ptr),
+                                Arg::P(hi4.ptr),
+                                Arg::P(mid2.ptr),
+                                Arg::P(lo2.ptr),
+                                Arg::P(d.ptr),
+                                Arg::I(n_rows as i32),
+                                Arg::I(cols as i32),
+                            ],
+                        )?;
+                        g.sync()?;
+                        Ok(Q80pShard { hi4, mid2, lo2, d, rows: n_rows, row_offset: row_off })
+                    };
+
+                    let (g0_shard, g1_shard) =
+                        if let (Some(g1), Topology::ExpertSplit) = (gpu1, opts.topology) {
+                            // 42/58 split balances GPU0's slightly lower thermal boost + higher
+                            // common-token survivor count against GPU1's higher clock & rare tokens!
+                            let v0 = (((rows * 42) / 100) + 15) & !15;
+                            let v1 = rows - v0;
+                            (upload_q80p_shard(gpu0, 0, v0)?, Some(upload_q80p_shard(g1, v0, v1)?))
+                        } else {
+                            (upload_q80p_shard(gpu0, 0, rows)?, None)
+                        };
+                    (
+                        LmHeadMat::Q80p(LmHeadQ80p {
+                            g0: g0_shard,
+                            g1: g1_shard,
+                            total_rows: rows,
+                            cols,
+                        }),
+                        draft_head,
+                    )
+                } else {
+                    (LmHeadMat::Dense(src.upload_mat(gpu0, repack0, "lm_head.weight")?), None)
+                }
+            }
+            _ => (LmHeadMat::Dense(src.upload_mat(gpu0, repack0, "lm_head.weight")?), None),
         };
 
         // Optional native Qwen4 MTP layer
@@ -1677,6 +1819,7 @@ impl ModelWeights {
             layers,
             final_hc,
             lm_head,
+            draft_lm_head,
             draft_vocab_ids,
             draft_vocab_dev,
             mtp,

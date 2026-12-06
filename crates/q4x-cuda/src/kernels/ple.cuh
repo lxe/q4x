@@ -159,3 +159,21 @@ extern "C" __global__ void ple_history_advance(
         dst[r] = (p >= 0) ? conv_in[(size_t)p * HCD + ch] : h0[PLE_HIST + p];
     }
 }
+
+// Unpack raw Q8_0 PLE rows ([T, D/32] x 34B: 2B f16 scale + 32B i8 qs) directly to FP32!
+// Eliminates the ~500 us scalar CPU Q8_0 -> f32 -> bf16 dequant loop on every decode step.
+// grid (T * (D / 32)), block 32
+extern "C" __global__ void ple_q8_to_f32(
+    const uint8_t* __restrict__ in_q8,
+    float* __restrict__ out_f32,
+    int n_blocks
+) {
+    const int blk = blockIdx.x;
+    if (blk >= n_blocks) return;
+    const int lane = threadIdx.x;
+    const uint8_t* bp = in_q8 + (size_t)blk * 34u;
+    const uint16_t d_bits = (uint16_t)bp[0] | ((uint16_t)bp[1] << 8);
+    const float d = f16_to_f32(d_bits);
+    const int8_t q = (int8_t)bp[2 + lane];
+    out_f32[(size_t)blk * 32u + lane] = (float)q * d;
+}

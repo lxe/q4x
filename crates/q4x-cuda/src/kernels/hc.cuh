@@ -1104,8 +1104,8 @@ __device__ __forceinline__ void hc_up_mix_q8w_impl(
     const __half* __restrict__ w_d, float* __restrict__ mixed, int8_t* __restrict__ mixed_xq,
     float* __restrict__ mixed_xd, float* __restrict__ post, int T, int D, int HC
 ) {
-    __shared__ __align__(16) int8_t s_w[8][16][272]; // 34 KB (reused as `sh_mix` after the MMAs)
-    __shared__ __align__(16) __half s_x[16][272];    // 8.5 KB (544 B stride -> conflict-free B loads)
+    __shared__ __align__(16) int8_t s_w[8][16][272];    // 34 KB (reused as `sh_mix` after the MMAs)
+    __shared__ __align__(16) __half s_x[NT * 8][272];   // 4.25-8.5 KB (544 B stride -> conflict-free B loads)
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
     const int lane = tid & 31;

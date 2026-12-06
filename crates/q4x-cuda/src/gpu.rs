@@ -382,6 +382,20 @@ impl Gpu {
         }
     }
 
+    pub fn htod_async_side<T: Copy>(&self, dst: u64, src: &[T]) -> Result<()> {
+        let bytes = std::mem::size_of_val(src);
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind();
+        unsafe {
+            check(
+                cu::cuMemcpyHtoDAsync_v2(dst, src.as_ptr() as *const c_void, bytes, self.side),
+                "cuMemcpyHtoDAsync_v2(side)",
+            )
+        }
+    }
+
     pub fn htod_ptr(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
         if bytes == 0 {
             return Ok(());
@@ -520,6 +534,17 @@ impl Gpu {
             check(
                 cu::cuStreamWriteValue32_v2(self.stream, dev_addr, value, 0),
                 "cuStreamWriteValue32_v2",
+            )
+        }
+    }
+
+    /// CUDA 13.5-safe side-stream write of u32 to mapped host memory once prior side-stream ops finish.
+    pub fn write_value_side(&self, dev_addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamWriteValue32_v2(self.side, dev_addr, value, 0),
+                "cuStreamWriteValue32_v2(side)",
             )
         }
     }

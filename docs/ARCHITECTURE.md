@@ -92,6 +92,7 @@ Measured live on `.102` (GPU0 RTX 3090 PCIe 4.0 x16 + GPU1 RTX 3090 PCIe 3.0 x4 
 
 | Workload / Config | Topology | VRAM (GPU0 / GPU1 + 1M KV) | Prefill | Decode Throughput |
 |---|---|---:|---:|---:|
+| **Wave 5 `v0.1.4` Live Server (`live_bench.py`, `M=8`, `VL1=0.12`, `Q80P` + `ReplaySSM`)** | `expert-split` (`0.50`) | **22.8 / 10.6 GiB** (`nvidia-smi`, 1M NVFP4) | **3,316–3,646 tok/s** (`1.7K–11.5K`) | **308–344 tok/s** live code (`T=0.0`/`T=1.0`), **243–299 tok/s** live prose (`10.1–11.4 ms/step`) |
 | **Raw `M=1` Decode** (`--spec none`) | `pp2` | 11.74 / 11.40 GB (+9.63 GB split) | 1,483 / 1,736 tok/s (`pp512`/`pp2048`) | **136.7 tok/s** (`7.31 ms/tok`) |
 | **Raw `M=1` Decode** (`--spec none`) | `expert-split` (`0.48`) | 12.67 / 10.46 GB (+9.63 GB) | **1,968 / 3,203 / 3,244 / 3,242 / 3,203 tok/s** (`pp512`/`2K`/`4K`/`8K`/`16K`) | **127.7 tok/s** (`7.83 ms/tok`) |
 | **DFlash2-Q8 (`q4x bench`, `pp2K–16K`, `M=8`)** | `expert-split` (`0.48`) | 23.82 / 10.90 GiB total (`nvidia-smi`, 1M KV) | **3,243.6 tok/s** (`4,096` tok in `1.26 s`; **`3,203 tok/s`** @ `16K` in `5.12 s`) | **208–262 tok/s** (`17.2 ms/step`) |

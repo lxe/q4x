@@ -674,11 +674,16 @@ extern "C" __global__ void __launch_bounds__(512) df2_selector_walk_i4(
     int rank,
     int vocab_size,
     float post_softcap,
-    int* __restrict__ out_tokens               // [slots]
+    float vl1_tau,                             // <= 0 disables adaptive VL1 cutoff (always verify all slots+1)
+    int vl1_min_draft,                         // minimum draft tokens to verify when vl1_tau > 0 (e.g. 2)
+    int* __restrict__ out_tokens               // [slots + 1]: tokens[0..slots-1], verify_len at [slots]
 ) {
     __shared__ __align__(16) float sm_ph[1024];
     __shared__ float sm_scores[32];
     __shared__ int sm_pred_tok;
+    __shared__ float sm_cum_prob;
+    __shared__ int sm_verify_len;
+    __shared__ int sm_vl_active;
 
     const int tid = threadIdx.x;
     const int warp = tid >> 5;
@@ -686,6 +691,9 @@ extern "C" __global__ void __launch_bounds__(512) df2_selector_walk_i4(
 
     if (tid == 0) {
         sm_pred_tok = (df2_params != nullptr) ? df2_params[3] : anchor_scalar;
+        sm_cum_prob = 1.0f;
+        sm_verify_len = 1;
+        sm_vl_active = 1;
     }
 
     for (int slot = 0; slot < slots; ++slot) {
@@ -763,11 +771,26 @@ extern "C" __global__ void __launch_bounds__(512) df2_selector_walk_i4(
                     best_idx = oi;
                 }
             }
+            const float ex = (lane < top_k) ? __expf(sm_scores[lane] - best_val) : 0.0f;
+            const float sum_ex = warp_sum(ex);
             if (lane == 0) {
                 const int chosen = cand_ids[c_base + best_idx];
                 out_tokens[slot] = chosen;
                 sm_pred_tok = chosen;
+                if (vl1_tau > 0.0f) {
+                    const float p_chosen = __fdividef(1.0f, fmaxf(sum_ex, 1.0f));
+                    const float next_cum = sm_cum_prob * p_chosen;
+                    sm_cum_prob = next_cum;
+                    if (sm_vl_active && (slot < vl1_min_draft || next_cum >= vl1_tau)) {
+                        sm_verify_len = slot + 2;
+                    } else {
+                        sm_vl_active = 0;
+                    }
+                }
             }
         }
+    }
+    if (tid == 0) {
+        out_tokens[slots] = (vl1_tau > 0.0f) ? sm_verify_len : (slots + 1);
     }
 }

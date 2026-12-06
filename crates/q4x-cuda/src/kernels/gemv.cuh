@@ -681,6 +681,166 @@ extern "C" __global__ void __launch_bounds__(128, 4) gemv_q8r_mma_t8(
     gemv_q8r_mma_tile16_t8(qs, d, xq, xd, y, s_w, blockIdx.x * 16, rows, K, T, ldx, ldy);
 }
 
+// Fused SM86 INT8 Tensor Core Q8_0 Draft-Head GEMM + Per-CTA Exact Top-16 for `T in 1..=8`!
+// Eliminates `df2_draft_logits` [7, 40000] HBM write+read (2.24 MB) AND `sampler_topk_p1` (~38 us)!
+// Each CTA strides across `rows` in 16-row tiles, maintains exact descending top-16 per token in SMEM
+// using a fast-skip 32-lane warp bitonic merge, and writes `part_vals/part_ids [T, gridDim.x, 16]`
+// directly for `df2_topk_merge(n_blocks = gridDim.x, K = 16)`.
+// grid (128), block 128
+extern "C" __global__ void __launch_bounds__(128, 4) gemv_q8r_mma_topk16_t8(
+    const int8_t* __restrict__ qs, const __half* __restrict__ d,
+    const int8_t* __restrict__ xq, const float* __restrict__ xd,
+    float* __restrict__ part_vals, int* __restrict__ part_ids,
+    int rows, int K, int T, int ldx
+) {
+    __shared__ __align__(16) int8_t s_w[4][2][16][80]; // 10 KB (reused as sh[4][16][8] after each tile)
+    __shared__ float top_v[8][16];
+    __shared__ int   top_i[8][16];
+
+    const int tid  = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int gid  = lane >> 2;
+    const int tig  = lane & 3;
+    const int nb_k = K >> 5;
+    const int nb_x = ldx >> 5;
+    const int n_pairs = (nb_k + 1) >> 1;
+    const int t0 = tig * 2;
+    const int t1 = t0 + 1;
+    const int8_t* xqt = (gid < T) ? (xq + (size_t)gid * ldx) : nullptr;
+    const int ld_row0 = lane >> 2;
+    const int ld_col  = (lane & 3) * 16;
+
+    if (tid < 128) {
+        top_v[tid >> 4][tid & 15] = -INFINITY;
+        top_i[tid >> 4][tid & 15] = 0x7fffffff;
+    }
+    __syncthreads();
+
+    for (int r0 = (int)blockIdx.x * 16; r0 < rows; r0 += (int)gridDim.x * 16) {
+        const int r_lo = r0 + gid;
+        const int r_hi = r_lo + 8;
+        const bool valid_lo = (r_lo < rows);
+        const bool valid_hi = (r_hi < rows);
+        const __half* dr0 = valid_lo ? (d + (size_t)r_lo * nb_k) : nullptr;
+        const __half* dr1 = valid_hi ? (d + (size_t)r_hi * nb_k) : nullptr;
+        const bool v_ld0 = (r0 + ld_row0) < rows;
+        const bool v_ld1 = (r0 + ld_row0 + 8) < rows;
+        const int8_t* g_ld0 = v_ld0 ? (qs + (size_t)(r0 + ld_row0) * K) : qs;
+        const int8_t* g_ld1 = v_ld1 ? (qs + (size_t)(r0 + ld_row0 + 8) * K) : qs;
+
+        auto issue_pair = [&](int p, int stage) {
+            const int col0 = p << 6;
+            const bool in_k = (col0 + ld_col) < K;
+            cp_async16_cg_z(&s_w[warp][stage][ld_row0][ld_col], g_ld0 + (in_k ? (col0 + ld_col) : 0),
+                            (v_ld0 && in_k) ? 16 : 0);
+            cp_async16_cg_z(&s_w[warp][stage][ld_row0 + 8][ld_col], g_ld1 + (in_k ? (col0 + ld_col) : 0),
+                            (v_ld1 && in_k) ? 16 : 0);
+            cp_async_commit();
+        };
+
+        float f0 = 0.0f, f1 = 0.0f, f2 = 0.0f, f3 = 0.0f;
+        if (warp < n_pairs) {
+            issue_pair(warp, 0);
+            int step = 0;
+            for (int p = warp; p < n_pairs; p += 4, ++step) {
+                const int cur = step & 1;
+                const int nxt = cur ^ 1;
+                const int p_next = p + 4;
+                if (p_next < n_pairs) {
+                    issue_pair(p_next, nxt);
+                    cp_async_wait<1>();
+                } else {
+                    cp_async_wait<0>();
+                }
+                __syncwarp();
+#pragma unroll
+                for (int sub = 0; sub < 2; ++sub) {
+                    const int b = p * 2 + sub;
+                    if (b >= nb_k) break;
+                    const int col0 = b << 5;
+                    const int scol = sub << 5;
+                    const uint32_t a0 = *reinterpret_cast<const uint32_t*>(&s_w[warp][cur][gid][scol + tig * 4]);
+                    const uint32_t a2 = *reinterpret_cast<const uint32_t*>(&s_w[warp][cur][gid][scol + 16 + tig * 4]);
+                    const uint32_t a1 = *reinterpret_cast<const uint32_t*>(&s_w[warp][cur][gid + 8][scol + tig * 4]);
+                    const uint32_t a3 = *reinterpret_cast<const uint32_t*>(&s_w[warp][cur][gid + 8][scol + 16 + tig * 4]);
+                    const uint32_t b0 = xqt ? __ldg(reinterpret_cast<const uint32_t*>(xqt + col0 + tig * 4)) : 0u;
+                    const uint32_t b1 = xqt ? __ldg(reinterpret_cast<const uint32_t*>(xqt + col0 + 16 + tig * 4)) : 0u;
+
+                    int32_t c0, c1, c2, c3;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                        : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                        : "r"(a0), "r"(a1), "r"(a2), "r"(a3), "r"(b0), "r"(b1),
+                          "r"(0), "r"(0), "r"(0), "r"(0)
+                    );
+
+                    const float ws0 = valid_lo ? __half2float(__ldg(dr0 + b)) : 0.0f;
+                    const float ws1 = valid_hi ? __half2float(__ldg(dr1 + b)) : 0.0f;
+                    const float xs0 = (t0 < T) ? __ldg(xd + (size_t)t0 * nb_x + b) : 0.0f;
+                    const float xs1 = (t1 < T) ? __ldg(xd + (size_t)t1 * nb_x + b) : 0.0f;
+                    f0 = fmaf(ws0 * xs0, (float)c0, f0);
+                    f1 = fmaf(ws0 * xs1, (float)c1, f1);
+                    f2 = fmaf(ws1 * xs0, (float)c2, f2);
+                    f3 = fmaf(ws1 * xs1, (float)c3, f3);
+                }
+            }
+        }
+        __syncthreads();
+
+        float (*sh)[16][8] = reinterpret_cast<float (*)[16][8]>(&s_w[0][0][0][0]);
+        sh[warp][gid][t0]     = f0;
+        sh[warp][gid][t1]     = f1;
+        sh[warp][gid + 8][t0] = f2;
+        sh[warp][gid + 8][t1] = f3;
+        __syncthreads();
+
+        for (int t = warp; t < T; t += 4) {
+            const float min_top = top_v[t][15];
+            float mv;
+            int mi;
+            if (lane < 16) {
+                const int r = r0 + lane;
+                mv = (r < rows) ? ((sh[0][lane][t] + sh[1][lane][t]) + (sh[2][lane][t] + sh[3][lane][t])) : -INFINITY;
+                mi = (r < rows) ? r : 0x7fffffff;
+            } else {
+                mv = top_v[t][lane - 16];
+                mi = top_i[t][lane - 16];
+            }
+            if (__any_sync(0xffffffffu, (lane < 16) && (mv > min_top || (mv == min_top && mi < top_i[t][15])))) {
+#pragma unroll
+                for (int size = 2; size <= 32; size <<= 1) {
+                    const bool dir = ((lane & size) == 0);
+#pragma unroll
+                    for (int stride = size >> 1; stride > 0; stride >>= 1) {
+                        const float ov = __shfl_xor_sync(0xffffffffu, mv, stride);
+                        const int   oi = __shfl_xor_sync(0xffffffffu, mi, stride);
+                        const bool is_lo = (lane & stride) == 0;
+                        const bool o_better = (ov > mv) || (ov == mv && oi < mi);
+                        const bool take_o = (dir == is_lo) ? o_better : (!o_better && (ov != mv || oi != mi));
+                        if (take_o) { mv = ov; mi = oi; }
+                    }
+                }
+                if (lane < 16) {
+                    top_v[t][lane] = mv;
+                    top_i[t][lane] = mi;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    const int n_blocks = (int)gridDim.x;
+    for (int t = warp; t < T; t += 4) {
+        if (lane < 16) {
+            const size_t out_idx = ((size_t)t * n_blocks + blockIdx.x) * 16 + lane;
+            part_vals[out_idx] = top_v[t][lane];
+            part_ids[out_idx]  = top_i[t][lane];
+        }
+    }
+}
+
 // Split-K SM86 INT8 Tensor Core Q8_0 GEMM for `T in 2..=8` (`K % 256 == 0`, pre-zeroed `y`)!
 // Eliminates wave quantization on `[2048, 4096]` (`GDN out_proj`, `QSA o_proj`): with `grid = (128, 4)`,
 // each warp issues ONE 16x256B `cp.async.cg` burst (2 full cache lines/row), overlaps activation

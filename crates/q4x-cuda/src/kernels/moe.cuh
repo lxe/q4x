@@ -303,6 +303,189 @@ extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_q8(
     }
 }
 
+// Parallel T-CTA Decode (`T <= 8`) Top-8 Router + Zero-Copy WC Publish (BF16 or Q8) + INLINE ROUTE FLAG!
+// Launches `T` CTAs in parallel (1 CTA/token: warp 0 = Top-8 router, warps 1..7 = coalesced WC blast),
+// then last CTA issues `__threadfence_system(); *route_flag = flag_val;` — full 8-SM PCIe blast (~5.7 us)
+// AND zero `cuStreamWriteValue32` CUDA Graph bubble (`route_gap = 3.8 us` instead of `149 us`)!
+// grid (T), block 256
+extern "C" __global__ void __launch_bounds__(256) router_topk8_publish_t8_inline(
+    const float* __restrict__ router_logits, // [k_splits, T, 256]
+    const float* __restrict__ x_f32,         // [T, 2048]
+    int* __restrict__ sel_dev,               // [T, 8]
+    float* __restrict__ wts_dev,             // [T, 8]
+    int* __restrict__ xch_ntok,              // mapped host
+    int* __restrict__ xch_sel,               // mapped host [T, 8]
+    float* __restrict__ xch_wts,             // mapped host [T, 8]
+    uint16_t* __restrict__ xch_x_bf16,       // mapped host [T, 2048] bf16 (if use_q8 == 0)
+    int8_t* __restrict__ xch_x_q8,           // mapped host [T, 2048] i8 (if use_q8 == 1)
+    __half* __restrict__ xch_x_d,            // mapped host [T, 64] f16 (if use_q8 == 1)
+    float* __restrict__ sh_scalar,           // [k_splits, T] reduced in-place if k_splits > 1
+    int* __restrict__ done_cnt,              // [1] device counter (zero-init)
+    volatile uint32_t* __restrict__ route_flag,
+    const int* __restrict__ active_t_dev,    // optional [1] device active token count (VL1 cutoff, <= T)
+    uint32_t flag_val,
+    int T,
+    int D,
+    int k_splits,
+    int use_q8
+) {
+    const int t = blockIdx.x;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;
+    const int lane = tid & 31;
+    const int active_t = (active_t_dev != nullptr) ? max(1, min(T, __ldg(active_t_dev))) : T;
+
+    if (t >= active_t) {
+        if (warp == 0 && lane < MOE_K) {
+            sel_dev[(size_t)t * MOE_K + lane] = -1;
+            wts_dev[(size_t)t * MOE_K + lane] = 0.0f;
+            if (xch_sel && xch_wts) {
+                xch_sel[(size_t)t * MOE_K + lane] = -1;
+                xch_wts[(size_t)t * MOE_K + lane] = 0.0f;
+            }
+        }
+        __syncthreads();
+        if (tid == 0 && route_flag && done_cnt) {
+            __threadfence_system();
+            if (atomicAdd(done_cnt, 1) == (int)gridDim.x - 1) {
+                atomicExch(done_cnt, 0);
+                *route_flag = flag_val;
+                __threadfence_system();
+            }
+        }
+        return;
+    }
+
+    if (warp == 0) {
+        if (k_splits == 4 && sh_scalar && lane == 0) {
+            sh_scalar[t] = (__ldg(&sh_scalar[t]) + __ldg(&sh_scalar[(size_t)T + t]))
+                         + (__ldg(&sh_scalar[(size_t)(2 * T) + t]) + __ldg(&sh_scalar[(size_t)(3 * T) + t]));
+        } else if (k_splits > 1 && sh_scalar && lane == 0) {
+            float ss = sh_scalar[t];
+            for (int sp = 1; sp < k_splits; ++sp) ss += sh_scalar[(size_t)sp * T + t];
+            sh_scalar[t] = ss;
+        }
+        float vals[8];
+        if (k_splits == 4) {
+            const float* r0 = router_logits + (size_t)t * MOE_E;
+            const float* r1 = router_logits + (size_t)(T + t) * MOE_E;
+            const float* r2 = router_logits + (size_t)(2 * T + t) * MOE_E;
+            const float* r3 = router_logits + (size_t)(3 * T + t) * MOE_E;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                const float v = (__ldg(&r0[col]) + __ldg(&r1[col])) + (__ldg(&r2[col]) + __ldg(&r3[col]));
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
+        } else {
+            const float* row = router_logits + (size_t)t * MOE_E;
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const int col = lane + i * 32;
+                float v = __ldg(&row[col]);
+                for (int sp = 1; sp < k_splits; ++sp) {
+                    v += __ldg(&router_logits[(size_t)(sp * T + t) * MOE_E + col]);
+                }
+                vals[i] = __isnanf(v) ? -3.402823466e+38f : v;
+            }
+        }
+        float sel_logit = -3.402823466e+38f;
+        float top0_logit = -3.402823466e+38f;
+        int sel_eid = 0;
+#pragma unroll
+        for (int rank = 0; rank < MOE_K; ++rank) {
+            float best = vals[0];
+            int expert = lane;
+#pragma unroll
+            for (int i = 1; i < 8; ++i) {
+                if (vals[i] > best) {
+                    best = vals[i];
+                    expert = lane + i * 32;
+                }
+            }
+#pragma unroll
+            for (int mask = 16; mask > 0; mask >>= 1) {
+                const float ov = __shfl_xor_sync(0xffffffffu, best, mask);
+                const int oi = __shfl_xor_sync(0xffffffffu, expert, mask);
+                if (ov > best || (ov == best && oi < expert)) {
+                    best = ov;
+                    expert = oi;
+                }
+            }
+            if (rank == 0) top0_logit = best;
+            if ((expert & 31) == lane) {
+#pragma unroll
+                for (int i = 0; i < 8; ++i) {
+                    if (lane + i * 32 == expert) vals[i] = -INFINITY;
+                }
+            }
+            if (rank == lane) {
+                sel_logit = best;
+                sel_eid = expert;
+            }
+        }
+        const float w_raw = (lane < MOE_K) ? __expf(sel_logit - top0_logit) : 0.0f;
+        const float w_sum = fmaxf(warp_sum(w_raw), 1e-30f);
+        if (lane < MOE_K) {
+            const float w_norm = __fdividef(w_raw, w_sum);
+            sel_dev[(size_t)t * MOE_K + lane] = sel_eid;
+            wts_dev[(size_t)t * MOE_K + lane] = w_norm;
+            if (xch_sel && xch_wts) {
+                xch_sel[(size_t)t * MOE_K + lane] = sel_eid;
+                xch_wts[(size_t)t * MOE_K + lane] = w_norm;
+            }
+        }
+        if (t == 0 && lane == 0 && xch_ntok) *xch_ntok = active_t;
+    } else if (use_q8 && xch_x_q8 && xch_x_d) {
+        const int n_chunks128 = D >> 7;
+        const float4* xt4 = reinterpret_cast<const float4*>(x_f32 + (size_t)t * D);
+        uint32_t* dst_q = reinterpret_cast<uint32_t*>(xch_x_q8 + (size_t)t * D);
+        __half* dst_d = xch_x_d + (size_t)t * (D >> 5);
+        for (int ch = warp - 1; ch < n_chunks128; ch += 7) {
+            const int idx4 = ch * 32 + lane;
+            const float4 v = xt4[idx4];
+            float amax = fmaxf(fmaxf(fabsf(v.x), fabsf(v.y)), fmaxf(fabsf(v.z), fabsf(v.w)));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 1));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 2));
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, 4));
+            const float sc = amax * (1.0f / 127.0f);
+            const float inv = (amax > 0.0f) ? __fdividef(127.0f, amax) : 0.0f;
+            const int q0 = max(-127, min(127, __float2int_rn(v.x * inv)));
+            const int q1 = max(-127, min(127, __float2int_rn(v.y * inv)));
+            const int q2 = max(-127, min(127, __float2int_rn(v.z * inv)));
+            const int q3 = max(-127, min(127, __float2int_rn(v.w * inv)));
+            dst_q[idx4] = ((uint32_t)(uint8_t)(int8_t)q0)
+                        | ((uint32_t)(uint8_t)(int8_t)q1 << 8)
+                        | ((uint32_t)(uint8_t)(int8_t)q2 << 16)
+                        | ((uint32_t)(uint8_t)(int8_t)q3 << 24);
+            if ((lane & 7) == 0) {
+                dst_d[ch * 4 + (lane >> 3)] = __float2half_rn(sc);
+            }
+        }
+    } else if (xch_x_bf16) {
+        const int copy_tid = tid - 32;
+        const float4* xt4 = reinterpret_cast<const float4*>(x_f32 + (size_t)t * D);
+        uint2* dst2 = reinterpret_cast<uint2*>(xch_x_bf16 + (size_t)t * D);
+        const int n4 = D >> 2;
+        for (int i = copy_tid; i < n4; i += 224) {
+            const float4 v = xt4[i];
+            const uint32_t b0 = (uint32_t)f32_to_bf16(v.x) | ((uint32_t)f32_to_bf16(v.y) << 16);
+            const uint32_t b1 = (uint32_t)f32_to_bf16(v.z) | ((uint32_t)f32_to_bf16(v.w) << 16);
+            dst2[i] = make_uint2(b0, b1);
+        }
+    }
+
+    __syncthreads();
+    if (tid == 0 && route_flag && done_cnt) {
+        __threadfence_system();
+        if (atomicAdd(done_cnt, 1) == (int)gridDim.x - 1) {
+            *done_cnt = 0;
+            *route_flag = flag_val;
+            __threadfence_system();
+        }
+    }
+}
+
 // GPU1 Coalesced Block-32 Q8 Unpack from mapped host memory -> GPU1 local `x_f32[T, D]` + local sel/wts!
 // Cuts GPU1 PCIe 3.0 x4 read traffic in HALF (`8.0 MB` -> `4.25 MB`, saving ~100 ms/4K prefill!).
 // grid (ceil((T * D / 4) / 256)), block 256
@@ -317,6 +500,7 @@ extern "C" __global__ void __launch_bounds__(256) moe_unpack_x_q8(
     const float* __restrict__ xch_wts,
     int* __restrict__ sel_local,
     float* __restrict__ wts_local,
+    const int* __restrict__ xch_ntok,
     int T,
     int D
 ) {
@@ -328,10 +512,11 @@ extern "C" __global__ void __launch_bounds__(256) moe_unpack_x_q8(
             wts_local[i] = xch_wts[i];
         }
     }
+    const int eff_t = (xch_ntok != nullptr) ? max(1, min(T, __ldg(xch_ntok))) : T;
     // Each thread reads 16 consecutive int8 = 1 uint4 (half of a 32-elem Q8_0 block!) -> 512B/warp coalesced!
     // Even lanes (lane & 1 == 0) read `xch_x_d[blk]` ONCE and broadcast to odd lane via `__shfl_xor_sync(..., 1)`!
     const int idx16 = blockIdx.x * 256 + tid;
-    const int n16 = (T * D) >> 4;
+    const int n16 = (eff_t * D) >> 4;
     const int lane = tid & 31;
     const int blk = idx16 >> 1;
     float sc = 0.0f;
@@ -730,6 +915,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_prep_x(
     const int t = blockIdx.z;
     const int j = blockIdx.y;
     const int e = sel[(size_t)t * MOE_K + j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     if (s.gu_ptr == 0 || s.gu_fmt != 1) return;
 
@@ -1107,7 +1293,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1(
     __shared__ __align__(16) uint32_t s_tile[4][2][48];
     __shared__ float sh_red[4][16][16];
 
-    if (k2 == 10)      trellis_splitk_mma_grouped_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+    if (k2 == 8)       trellis_splitk_mma_grouped_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+    else if (k2 == 10) trellis_splitk_mma_grouped_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
     else if (k2 == 12) trellis_splitk_mma_grouped_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
 }
 
@@ -1140,7 +1327,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) moe_trellis_inner_mma_mul1_
             const int cnt = uniq_cnt[u];
             const int* slots_u = uniq_slots + u * Q4X_MAXT;
             const uint32_t* packed = reinterpret_cast<const uint32_t*>(wptr);
-            if (k2 == 10)      trellis_splitk_mma_n32_t8_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            if (k2 == 8)       trellis_splitk_mma_n32_t8_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
+            else if (k2 == 10) trellis_splitk_mma_n32_t8_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
             else if (k2 == 12) trellis_splitk_mma_n32_t8_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, sh_red, N, K);
         }
         if (u + (int)gridDim.y < nu) __syncthreads();
@@ -1179,7 +1367,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) moe_trellis_inner_mma_prefi
     __shared__ __align__(16) __half s_x[2][64][16];
     __shared__ int s_slots[64];
 
-    if (k2 == 10)      trellis_n64_mma_prefill64_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    if (k2 == 8)       trellis_n64_mma_prefill64_impl<8, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
+    else if (k2 == 10) trellis_n64_mma_prefill64_impl<10, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
     else if (k2 == 12) trellis_n64_mma_prefill64_impl<12, 2>(packed, in_had_f16, out_inner, slots_u, cnt, s_tile, s_x, s_slots, N, K);
 }
 
@@ -1206,7 +1395,8 @@ extern "C" __global__ void __launch_bounds__(128, 8) moe_trellis_inner_m1_mul1(
     __shared__ __align__(16) uint32_t s_tile[4][2][48];
     __shared__ float sh_red[4][16];
 
-    if (k2 == 10)      trellis_splitk_grouped_impl<10, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+    if (k2 == 8)       trellis_splitk_grouped_impl<8, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
+    else if (k2 == 10) trellis_splitk_grouped_impl<10, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
     else if (k2 == 12) trellis_splitk_grouped_impl<12, 2, 1>(packed, in_had, out_inner, nullptr, j, 1, s_tile, sh_red, N, K);
 }
 
@@ -1285,6 +1475,7 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_swiglu_prep_dn(
     const int t = blockIdx.y;
     const int j = blockIdx.x;
     const int e = sel[(size_t)t * MOE_K + j];
+    if (e < 0) return;
     const ExpertSlot s = tab[e];
     if (s.gu_ptr == 0 || s.gu_fmt != 1) return;
 
@@ -1362,6 +1553,9 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
     uint16_t* __restrict__ y_out_bf16,  // [T, D] bf16 (mapped xch_y_gpu1) or nullptr
     int8_t* __restrict__ y_out_q8,      // [T, D] i8 (mapped xch_y_gpu1 Q8 prefill) or nullptr
     __half* __restrict__ y_out_q8_d,    // [T, D/32] f16 scales or nullptr
+    int* __restrict__ done_cnt,         // [1] device counter (zero-init) if flag_out != nullptr
+    volatile uint32_t* __restrict__ flag_out, // optional inline GPU1->GPU0 completion flag!
+    uint32_t flag_val,
     int D,
     int add_mode
 ) {
@@ -1374,9 +1568,27 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
     const int col0 = b * 128 + lane * 4;
     const float inv_s = rsqrtf(128.0f);
 
+    const int e0 = __ldg(sel + (size_t)t * MOE_K);
+    if (e0 < 0) {
+        if (flag_out && done_cnt) {
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                __threadfence_system();
+                const int total_ctas = (int)gridDim.x * (int)gridDim.y;
+                if (atomicAdd(done_cnt, 1) == total_ctas - 1) {
+                    atomicExch(done_cnt, 0);
+                    *flag_out = flag_val;
+                    __threadfence_system();
+                }
+            }
+        }
+        return;
+    }
+
     float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f;
     for (int j = 0; j < MOE_K; ++j) {
         const int e = __ldg(sel + (size_t)t * MOE_K + j);
+        if (e < 0) continue;
         const ExpertSlot s = tab[e];
         if (s.dn_ptr == 0 || s.dn_fmt != 1) continue;
         float4 v = __ldg(reinterpret_cast<const float4*>(dn_inner + ((size_t)t * MOE_K + j) * D + col0));
@@ -1435,6 +1647,18 @@ extern "C" __global__ void __launch_bounds__(128) moe_trellis_down_reduce(
             *reinterpret_cast<float4*>(dst) = make_float4(cur.x + s0, cur.y + s1, cur.z + s2, cur.w + s3);
         } else {
             *reinterpret_cast<float4*>(dst) = make_float4(s0, s1, s2, s3);
+        }
+    }
+    if (flag_out && done_cnt) {
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            __threadfence_system();
+            const int total_ctas = (int)gridDim.x * (int)gridDim.y;
+            if (atomicAdd(done_cnt, 1) == total_ctas - 1) {
+                *done_cnt = 0;
+                *flag_out = flag_val;
+                __threadfence_system();
+            }
         }
     }
 }
