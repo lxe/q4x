@@ -41,7 +41,36 @@ hf download lxe/Qwen4-35B-A3B-q4x qwen4-35b-a3b-amalgam.q4x --local-dir ./qwen4-
 ./target/release/q4x serve --model ./qwen4-q4x/qwen4-35b-a3b-amalgam.q4x --ctx 131072 --port 8090
 ```
 
-Prefer modular files? Pair `qwen4-best.q4x` (`24.5 GB`) + `qwen4-dflash2-q8.q4x` (`0.55 GB`) with either `--ple /path/to/Qwen4-35B-A3B` (lossless BF16) or standalone `--ple ./qwen4-q4x/qwen4-ple-q8.q4x` (`22.8 GB` Q8_0 PLE). `q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
+Prefer modular files? Pair any Trellis-RCO checkpoint (`qwen4-rco-iso52.q4x`, `qwen4-rco-optA.q4x`, or `qwen4-rco-optB.q4x`) + `qwen4-dflash2-w4-sel4.q4x` (`0.22 GB`, INT4 Tensor Core DFlash-2) with either `--ple /path/to/Qwen4-35B-A3B` (lossless BF16) or standalone `--ple ./qwen4-q4x/qwen4-ple-q8.q4x` (`22.8 GB` Q8_0 PLE). `q4x` also includes `q4x eval` (exact KL / top-1 vs BF16 teacher) and `q4x bench` (prefill, decode, speculation, and GPU0/GPU1 wait telemetry).
+
+---
+
+## Choosing a Checkpoint & Serving Mode
+
+All three **Trellis-RCO** checkpoints use empirical front-heavy bit allocation (`L00–L14` prioritized because Qwen4's 30 recurrent GDN layers amplify early-layer error 17× more than `L30–L39`) and pair with `SuffixDrafter v5` (`M<=64` wide verify, ~950–1,140 tok/s on edits & progressions) + `W4-Sel4` DFlash-2 (`0.22 GB`).
+
+| Pick this when you want… | Checkpoint & Flags | GPUs / VRAM | Quality & Speed (2× / 1× RTX 3090) |
+|---|---|---|---|
+| **Highest quality + fastest solo speed + 1M ctx** *(recommended default)* | **`qwen4-rco-iso52.q4x`** (`5.20 bpw`, 24.5 GB) `--topology expert-split --kv-mode nvfp4 --ctx 1048576` | 2× 3090 (`23.0 / 11.2 GiB`) | Best KL (`0.1284`), PPL (`10.16`), 11/12 live tasks · **203** prose / **298** code / **1,038 tok/s** edits |
+| **Lower VRAM on 2× GPUs** (extra ~3 GB headroom for huge `int8` KV) | **`qwen4-rco-optA.q4x`** (`4.45 bpw`, 21.5 GB) `--topology expert-split --kv-mode nvfp4` | 2× 3090 (`14.3 / 9.7 GiB` @ 256K) | `0.1402` KL, `10.21` PPL, 10/12 tasks · **192** prose / **296** code / **1,035 tok/s** edits |
+| **Single-GPU serving (1× 24 GB card, 0% offload)** | **`qwen4-rco-optB.q4x`** (`3.25 bpw`, 16.7 GB) `--topology single --device 0 --kv-mode int8 --ctx 262144` | **1× 3090** (`20.0 GiB`, 4.6 GiB free) | `0.2372` KL, `10.22` PPL, 10/12 tasks · **143** prose / **249** code / **818 tok/s** edits |
+| **Max concurrent / multi-agent throughput** | **`qwen4-rco-optB.q4x`** `--replicas 2 --gpus 0,1 --kv-mode int8 --ctx 262144` | 2× 3090 (`20.0 / 20.0 GiB`) | 2 independent 256K replicas · **345 tok/s aggregate** (+27% over single 2×3090 instance) |
+
+### Runtime Steering / Control Vectors (`--control-vector`)
+
+`q4x` can apply a GGUF v2/v3 per-layer control vector (`direction.1..direction.39`) to the 4 Hyper-Connection residual streams at runtime — **without modifying model weights**, at **0 MiB extra VRAM** and **~0% speed overhead**:
+
+- **`--cvec-mode project` (default):** Orthogonally projects out the target direction (`h ← h - s·(h·v̂)·v̂`), e.g. to reduce unwanted refusals on benign coding/security/creative prompts while preserving general intelligence.
+- **`--cvec-mode add`:** Additive steering (`h ← h + s·v`) for tone/style control vectors.
+- **Per-request toggle (CUDA-graph safe):** Pass `"control_vector": false` (or `"cvec_scale": 0.5`) in any `/v1/chat/completions`, `/v1/responses`, or `/v1/messages` JSON body to disable or rescale steering on individual requests with zero graph re-capture.
+
+```bash
+./target/release/q4x serve \
+  --model /path/to/qwen4-rco-iso52.q4x \
+  --dflash2 /path/to/qwen4-dflash2-w4-sel4.q4x \
+  --control-vector /path/to/qwen4-35b-a3b-cvec-nht.gguf:1.0 \
+  --cvec-mode project --kv-mode nvfp4 --ctx 1048576
+```
 
 ---
 
