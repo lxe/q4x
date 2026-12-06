@@ -1,0 +1,68 @@
+{
+  "label": "T1_stock",
+  "effort": "xhigh",
+  "max_tokens": 65536,
+  "passed": 3,
+  "total": 5,
+  "total_tokens": 141237,
+  "total_wall_s": 535.16,
+  "results": [
+    {
+      "id": "P1_digit_dp",
+      "pass": false,
+      "detail": "runtime error: 'int' object does not support item assignment",
+      "finish_reason": "stop",
+      "gen_tokens": 33316,
+      "tok_per_sec": 241.8,
+      "wall_s": 138.0,
+      "reasoning_chars": 0,
+      "content_chars": 0
+    },
+    {
+      "id": "P2_coupon_dijkstra",
+      "pass": true,
+      "detail": "11/11 passed (0.00s)",
+      "finish_reason": "stop",
+      "gen_tokens": 2707,
+      "tok_per_sec": 317.3,
+      "wall_s": 8.8,
+      "reasoning_chars": 0,
+      "content_chars": 0
+    },
+    {
+      "id": "P3_comb_derangement",
+      "pass": false,
+      "detail": "empty content (hit max_tokens in thinking)",
+      "finish_reason": "length",
+      "gen_tokens": 65536,
+      "tok_per_sec": 308.0,
+      "wall_s": 212.8,
+      "reasoning_chars": 0,
+      "content_chars": 0
+    },
+    {
+      "id": "P4_nt_recurrence",
+      "pass": true,
+      "detail": "got=401 want=401",
+      "finish_reason": "stop",
+      "gen_tokens": 36232,
+      "tok_per_sec": 221.6,
+      "wall_s": 163.94,
+      "reasoning_chars": 46010,
+      "content_chars": 1864,
+      "content_preview": "## Setting Up a Closed Form\n\nThe recurrence $a_n = 5a_{n-1} - 6a_{n-2} + 4n+1$ has characteristic roots $2,3$, and a particular solution $2n + \\tfrac{15}{2}$. Solving with $a_0=2, a_1=3$:\n\n$$a_n = \\tfrac12\\left(-20\\cdot 2^n + 9\\cdot 3^n + 4n + 15\\right)$$\n\n**Check:** $n=0:\\tfrac12(4)=2$, $n=1:\\tfrac12(6)=3$, $n=2:\\tfrac12(24)=12$ \u2713 (matches $5\\cdot3-6\\cdot2+9=12$).\n\n## Expanding the Square\n\nWith $u=-20\\cdot2^k,\\ v=9\\cdot3^k,\\ w=4k+15$:\n\n$$4a_k^2 = 400\\cdot4^k + 81\\cdot9^k - 360\\cdot 6^k + 72k\\cdot3^k + 270\\cdot3^k - 160k\\cdot2^k - 600\\cdot2^k + (4k+15)^2$$\n\nSumming $k=0..2026$ (verified this formula on $N=2$ giving $157$, and $N=3$ giving $3182$):\n\n$$4S = 400A + 81B - 360C + 72D + 270E - 160F - 600G + H$$\n\n## Powers mod 10007\n\n$$2^{2027}\\equiv 7266,\\quad 3^{2027}\\equiv 7548,\\quad 6^{2027}\\"
+    },
+    {
+      "id": "P5_interval_budget",
+      "pass": true,
+      "detail": "8/8 passed (0.00s)",
+      "finish_reason": "stop",
+      "gen_tokens": 3446,
+      "tok_per_sec": 304.1,
+      "wall_s": 11.62,
+      "reasoning_chars": 8208,
+      "content_chars": 2030,
+      "content_preview": "```python\nfrom bisect import bisect_right\n\n\ndef max_value(jobs: list[tuple[int, int, int, int]], budget: int, cooldown: int) -> int:\n    \"\"\"\n    Maximum total value of a set of non-overlapping jobs where consecutive\n    jobs satisfy  start_next >= end_prev + cooldown, and the total cost of the\n    chosen jobs does not exceed `budget`.\n\n    DP over jobs sorted by end time with an extra budget dimension.\n\n    dp[i][b] = best value using only the first i jobs (sorted by end time),\n               with total cost <= b.\n\n    Transition for job i (0-indexed job i-1):\n        dp[i][b] = max(dp[i-1][b],                       # skip job i\n                       value_i + dp[p][b - cost_i])      # take job i\n    where p = number of jobs whose end time <= start_i - cooldown\n    (those are exactly the "
+    }
+  ]
+}

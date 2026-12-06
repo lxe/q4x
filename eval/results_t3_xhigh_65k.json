@@ -1,0 +1,71 @@
+{
+  "label": "T3_loop",
+  "effort": "xhigh",
+  "max_tokens": 65536,
+  "passed": 3,
+  "total": 5,
+  "total_tokens": 151047,
+  "total_wall_s": 1145.16,
+  "results": [
+    {
+      "id": "P1_digit_dp",
+      "pass": true,
+      "detail": "12/12 passed (0.15s)",
+      "finish_reason": "stop",
+      "gen_tokens": 47549,
+      "tok_per_sec": 131.5,
+      "wall_s": 361.95,
+      "reasoning_chars": 133889,
+      "content_chars": 4325,
+      "content_preview": "## Approach\n\nThe key insight is that the \"at least one peak\" condition can be handled by a tiny state machine that only needs to remember the *direction* of the last step:\n\n* **phase 0** \u2013 digits so far are strictly increasing (last step was an ascent)\n* **phase 1** \u2013 last step was a descent, no peak seen yet\n* **phase 2** \u2013 a peak has already been seen\n\nPlacing digit `d` at position `i` (previous digit `last`) closes a peak at index `i-1` **iff** the previous step was an ascent and `d < last`. Index `i-1` is a legal peak index exactly when `i >= 2` (the upper bound `i-1 <= m-2` holds automatically since `i < m`). A number is valid iff it ends with balance `0` and `phase == 2`.\n\nThen a standard digit DP (`[1, x]` counting, subtracted for `L-1`) gives the answer. Counts of *all* `m`-digit n"
+    },
+    {
+      "id": "P2_coupon_dijkstra",
+      "pass": false,
+      "detail": "case 1 (n=3,k=2): got=-1 want=15",
+      "finish_reason": "stop",
+      "gen_tokens": 6818,
+      "tok_per_sec": 158.9,
+      "wall_s": 43.55,
+      "reasoning_chars": 18570,
+      "content_chars": 2291,
+      "content_preview": "```python\nimport heapq\n\n\ndef min_time(n: int, edges: list[tuple[int, int, int]], k: int) -> int:\n    \"\"\"\n    Minimum total cost of a walk from vertex 0 to vertex n-1 whose number of\n    traversed edges is even, using at most k coupons.  A coupon halves an edge's\n    cost (w // 2), and no coupon may be spent on two consecutive edges.\n\n    Returns -1 if no such walk exists.\n\n    Approach: Dijkstra over an expanded state graph\n        (vertex, edge-count parity, coupons used, last edge used a coupon)\n    \"\"\"\n    # adjacency list: (neighbour, full cost, half cost)\n    adj: list[list[tuple[int, int, int]]] = [[] for _ in range(n)]\n    for u, v, w in edges:\n        adj[u].append((v, w, w // 2))\n\n    target = n - 1\n    U = k + 1          # number of possible \"coupons used\" values: 0..k\n    M = 4 "
+    },
+    {
+      "id": "P3_comb_derangement",
+      "pass": false,
+      "detail": "empty content (hit max_tokens in thinking)",
+      "finish_reason": "length",
+      "gen_tokens": 65536,
+      "tok_per_sec": 127.6,
+      "wall_s": 513.86,
+      "reasoning_chars": 162270,
+      "content_chars": 0,
+      "content_preview": ""
+    },
+    {
+      "id": "P4_nt_recurrence",
+      "pass": true,
+      "detail": "got=401 want=401",
+      "finish_reason": "stop",
+      "gen_tokens": 29112,
+      "tok_per_sec": 135.8,
+      "wall_s": 214.61,
+      "reasoning_chars": 36696,
+      "content_chars": 1678,
+      "content_preview": "## Setting Up a Closed Form\n\nThe recurrence $a_n = 5a_{n-1} - 6a_{n-2} + 4n+1$ has characteristic roots $2, 3$. Trying $a_n^{(p)} = An+B$ gives $A=2$, $B = 15/2$, so\n\n$$a_n = C\\cdot 2^n + D\\cdot 3^n + 2n + \\tfrac{15}{2}.$$\n\nFrom $a_0=2, a_1=3$: $C=-10,\\ D=9/2$, hence\n\n$$\\boxed{}\\quad a_n = \\frac{3^{\\,n+2} - 20\\cdot 2^n + 4n + 15}{2}.$$\n\n*Check:* $a_2=12,\\ a_3=55,\\ a_4=220$ \u2713 (matches the recurrence).\n\n## Expanding the Square\n\n$$4a_n^2 = 81\\cdot 9^n + 400\\cdot 4^n + (16n^2+120n+225) - 360\\cdot 6^n + (72n+270)3^n - (160n+600)2^n$$\n\nWith $N = 2026$, $T = \\sum_{k=0}^{N} 4a_k^2$, using $\\sum n3^n=\\frac{(2N-1)3^{N+1}+3}{4}$, $\\sum n2^n=(N-1)2^{N+1}+2$.\n\n## Modular Computation (mod 10007)\n\n**Powers:** $3^{2027}\\equiv 7548$, $2^{2027}\\equiv 7266$, $9^{2027}\\equiv 7548^2\\equiv 2453$, $4^{2027}\\equi"
+    },
+    {
+      "id": "P5_interval_budget",
+      "pass": true,
+      "detail": "8/8 passed (0.00s)",
+      "finish_reason": "stop",
+      "gen_tokens": 2032,
+      "tok_per_sec": 194.8,
+      "wall_s": 11.19,
+      "reasoning_chars": 4704,
+      "content_chars": 2167,
+      "content_preview": "```python\nimport bisect\nfrom typing import List\n\n\ndef max_value(jobs: list[tuple[int, int, int, int]], budget: int, cooldown: int) -> int:\n    \"\"\"\n    Maximum total value of a selectable subset of jobs.\n\n    Rules\n    -----\n    * Jobs are ordered by start time; any two consecutively selected jobs\n      (s1, e1) and (s2, e2) must satisfy s2 >= e1 + cooldown.\n    * Total cost of selected jobs must not exceed `budget`.\n\n    Approach\n    --------\n    Weighted interval scheduling combined with a knapsack (budget) dimension.\n\n    Jobs are sorted by end time.  For job i, let p(i) be the number of jobs\n    whose end time is <= start_i - cooldown; all such jobs necessarily end\n    before job i, so p(i) is a prefix of the sorted list.  Then\n\n        dp[i][b] = max(dp[i-1][b], value_i + dp[p(i)][b - "
+    }
+  ]
+}
