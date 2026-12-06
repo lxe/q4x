@@ -128,7 +128,7 @@ pub async fn messages(
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 8,
+        max_draft: 63,
     };
 
     let msg_id = request_id("msg_");

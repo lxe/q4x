@@ -242,24 +242,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) df2_block_attn(
     const int k_start = sp * chunk;
     const int k_end = min(total, k_start + chunk);
 
-    if (k_start >= k_end) {
-        if (tid < q_cnt) {
-            const int bi = b0 + (tid >> 3);
-            const int g = tid & 7;
-            const size_t meta_idx = ((size_t)bi * DF2_NH + (h0 + g)) * n_splits + sp;
-            part_m[meta_idx] = -INFINITY;
-            part_l[meta_idx] = 0.0f;
-        }
-        for (int idx = tid; idx < q_cnt * DF2_HD; idx += 128) {
-            const int qi = idx >> 7;
-            const int d = idx & 127;
-            const int bi = b0 + (qi >> 3);
-            const int g = qi & 7;
-            const size_t meta_idx = ((size_t)bi * DF2_NH + (h0 + g)) * n_splits + sp;
-            part_o[meta_idx * DF2_HD + d] = 0.0f;
-        }
-        return;
-    }
+    // 0-ULP empty split skip: df2_block_attn_reduce only visits splits with k_start < total!
+    if (k_start >= k_end) return;
 
     const float scale = rsqrtf((float)DF2_HD);
     for (int idx = tid; idx < 16 * DF2_HD; idx += 128) {
@@ -443,7 +427,8 @@ extern "C" __global__ void __launch_bounds__(128, 4) df2_block_attn(
     }
 }
 
-// DFlash2 Split-KV Reduce Pass 2: merges `n_splits` partials into `out[B, 16, 128]` (+ optional inline Q8 emit!).
+// DFlash2 Split-KV Reduce Pass 2: merges only active splits (`sp * chunk < ctx_len + B`, 0-ULP skip!)
+// into `out[B, 16, 128]` (+ optional inline Q8 emit!).
 // grid (B, DF2_NH = 16), block 128
 extern "C" __global__ void __launch_bounds__(128) df2_block_attn_reduce(
     const float* __restrict__ part_o, // [B, 16, n_splits, 128]
@@ -452,20 +437,30 @@ extern "C" __global__ void __launch_bounds__(128) df2_block_attn_reduce(
     float* __restrict__ out,          // [B, 16, 128] (may be nullptr if out_xq != nullptr)
     int8_t* __restrict__ out_xq,      // [B, 2048] i8 or nullptr
     float* __restrict__ out_xd,       // [B, 64] f32 or nullptr
-    int n_splits
+    int ctx_len,
+    int B,
+    int n_splits,
+    const int* __restrict__ df2_params
 ) {
+    if (df2_params != nullptr) {
+        ctx_len = df2_params[2];
+    }
+    const int total = ctx_len + B;
+    const int chunk = (total + n_splits - 1) / n_splits;
+    const int active_splits = (chunk > 0) ? min(n_splits, (total + chunk - 1) / chunk) : 0;
+
     const int b = blockIdx.x;
     const int h = blockIdx.y;
     const int d = threadIdx.x; // 0..127
     const size_t base_meta = ((size_t)b * DF2_NH + h) * n_splits;
 
     float m_max = -INFINITY;
-    for (int sp = 0; sp < n_splits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         m_max = fmaxf(m_max, part_m[base_meta + sp]);
     }
     float l_sum = 0.0f;
     float o_sum = 0.0f;
-    for (int sp = 0; sp < n_splits; ++sp) {
+    for (int sp = 0; sp < active_splits; ++sp) {
         const float ls = part_l[base_meta + sp];
         if (ls <= 0.0f) continue;
         const float w = expf(part_m[base_meta + sp] - m_max);

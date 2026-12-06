@@ -252,7 +252,7 @@ impl Default for GenParams {
             sampling: SamplingParams::qwen4_thinking(),
             stop_token_ids: Vec::new(),
             images: Arc::new(Vec::new()),
-            max_draft: 8,
+            max_draft: 63,
         }
     }
 }

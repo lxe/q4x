@@ -13,8 +13,11 @@ pub mod state;
 #[cfg(feature = "cuda")]
 pub mod weights;
 
-pub use handoff::Topology;
-pub use spec::{lossless_verify, prompt_lookup_draft, SamplerParams, SpecMode, SpecStepOut};
+pub use handoff::{Topology, MAX_EXCHANGE_TOKENS, MAX_VERIFY_TOKENS};
+pub use spec::{
+    lossless_verify, numeric_progression_draft, prompt_lookup_draft, SamplerParams, SpecMode,
+    SpecStepOut, SuffixDrafter,
+};
 
 #[cfg(feature = "cuda")]
 pub use model::{

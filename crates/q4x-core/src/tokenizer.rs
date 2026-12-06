@@ -613,6 +613,15 @@ pub struct Qwen4Tokenizer {
     special_re: Regex,
 }
 
+impl std::fmt::Debug for Qwen4Tokenizer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Qwen4Tokenizer")
+            .field("vocab_size", &self.vocab_size)
+            .field("num_base_tokens", &self.num_base_tokens)
+            .finish()
+    }
+}
+
 impl Qwen4Tokenizer {
     /// Load from a directory containing `tiktoken.model` and `tokenizer_config.json`.
     pub fn from_dir(dir: &Path) -> Result<Self> {

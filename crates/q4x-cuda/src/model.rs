@@ -12,11 +12,11 @@
 
 use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
-    ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_EXCHANGE_TOKENS, MAX_TOPK, NUM_GRAPH_FLAGS,
+    ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_EXCHANGE_TOKENS, MAX_TOPK, MAX_VERIFY_TOKENS,
+    NUM_GRAPH_FLAGS,
 };
 use crate::spec::{
-    lossless_verify, lossless_verify_topk, prompt_lookup_draft, SamplerParams, SpecMode,
-    SpecStepOut,
+    lossless_verify, lossless_verify_topk, SamplerParams, SpecMode, SpecStepOut, SuffixDrafter,
 };
 use crate::state::{
     EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
@@ -31,6 +31,7 @@ use half::bf16;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Max tokens per prefill chunk (`2048` -> aliased Scratch arena keeps GPU0 VRAM < 22.8 GB at 1M NVFP4 ctx
@@ -86,6 +87,8 @@ pub struct Q4xEngineConfig {
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
     pub loop_cd_omega: Option<f32>,
+    /// Optional tokenizer for SuffixDrafter v5 JSON-escaped & unified-diff shadow views.
+    pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
 
 impl Default for Q4xEngineConfig {
@@ -106,6 +109,7 @@ impl Default for Q4xEngineConfig {
             loop_dir: None,
             loop_depth: None,
             loop_cd_omega: None,
+            tokenizer: None,
         }
     }
 }
@@ -199,6 +203,10 @@ struct Kernels {
     shared_gu_swiglu_q8_t1: Kernel,
     shared_gu_swiglu_q8_t8: Kernel,
     shared_gu_swiglu_q8_mma_t8: Kernel,
+    gemv_i4g128_mma_t8: Kernel,
+    gemv_i4g128_triple_mma_t8: Kernel,
+    shared_gu_swiglu_i4g128_mma_t8: Kernel,
+    gemv_i4g128_mma_splitk_t8: Kernel,
     shared_down_q8_t1: Kernel,
     shared_down_q8_mma_t8: Kernel,
     gemv_bf16_dual_k2048: Kernel,
@@ -353,6 +361,10 @@ impl Kernels {
             shared_gu_swiglu_q8_t1: g.kernel("shared_gu_swiglu_q8_t1")?,
             shared_gu_swiglu_q8_t8: g.kernel("shared_gu_swiglu_q8_t8")?,
             shared_gu_swiglu_q8_mma_t8: g.kernel("shared_gu_swiglu_q8_mma_t8")?,
+            gemv_i4g128_mma_t8: g.kernel("gemv_i4g128_mma_t8")?,
+            gemv_i4g128_triple_mma_t8: g.kernel("gemv_i4g128_triple_mma_t8")?,
+            shared_gu_swiglu_i4g128_mma_t8: g.kernel("shared_gu_swiglu_i4g128_mma_t8")?,
+            gemv_i4g128_mma_splitk_t8: g.kernel("gemv_i4g128_mma_splitk_t8")?,
             shared_down_q8_t1: g.kernel("shared_down_q8_t1")?,
             shared_down_q8_mma_t8: g.kernel("shared_down_q8_mma_t8")?,
             gemv_bf16_dual_k2048: g.kernel("gemv_bf16_dual_k2048")?,
@@ -772,13 +784,13 @@ impl Scratch {
             sh_out: view(off_sh_out, sz_sh_out),
             sh_scalar: view(off_sh_scalar, sz_sh_scalar),
             logits: g.alloc(logit_elems * 4)?,
-            samp_bv: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
-            samp_bi: g.alloc(MAX_EXCHANGE_TOKENS * 128 * 4)?,
-            samp_tok: g.alloc(MAX_EXCHANGE_TOKENS * 4)?,
-            samp_part_v: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 64 * 4 } else { 16 })?,
-            samp_part_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 64 * 4 } else { 16 })?,
-            samp_top_p: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
-            samp_top_i: g.alloc(if is_gpu0 { MAX_EXCHANGE_TOKENS * 64 * 4 } else { 16 })?,
+            samp_bv: g.alloc(MAX_VERIFY_TOKENS * 128 * 4)?,
+            samp_bi: g.alloc(MAX_VERIFY_TOKENS * 128 * 4)?,
+            samp_tok: g.alloc(MAX_VERIFY_TOKENS * 4)?,
+            samp_part_v: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 64 * 4 } else { 16 })?,
+            samp_part_i: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 64 * 4 } else { 16 })?,
+            samp_top_p: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 4 } else { 16 })?,
+            samp_top_i: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 4 } else { 16 })?,
             df2_taps: g.alloc(df2_tap_bytes)?,
             df2_ctx: view(off_df2_ctx, sz_df2_ctx),
             df2_h: g.alloc(8 * HIDDEN_DIM * 4)?,
@@ -973,6 +985,7 @@ pub struct Q4xEngine {
     use_graphs: bool,
     graphs: HashMap<(usize, bool, u8), DualGraph>,
     df2_graphs: HashMap<(usize, usize), GraphExec>,
+    suffix_drafter: SuffixDrafter,
     pub stats: EngineStats,
 }
 
@@ -1382,6 +1395,8 @@ impl Q4xEngine {
         let profile = std::env::var_os("Q4X_PROFILE").is_some();
         let use_graphs = !profile && std::env::var_os("Q4X_NO_GRAPH").is_none();
 
+        let suffix_drafter = SuffixDrafter::new(cfg.tokenizer.clone());
+
         Ok(Self {
             cfg: Q4xEngineConfig { topology, ..cfg },
             gpu0,
@@ -1413,6 +1428,7 @@ impl Q4xEngine {
             use_graphs,
             graphs: HashMap::new(),
             df2_graphs: HashMap::new(),
+            suffix_drafter,
             stats,
         })
     }
@@ -1432,6 +1448,7 @@ impl Q4xEngine {
     pub fn reset(&mut self) -> Result<()> {
         self.sync_pending_rollback()?;
         self.state.reset(&self.gpu0, self.gpu1.as_ref())?;
+        self.suffix_drafter.reset();
         self.last_logits = None;
         self.stats.kv_pos = 0;
         Ok(())
@@ -1463,6 +1480,7 @@ impl Q4xEngine {
         self.sync_pending_rollback()?;
         self.state
             .restore_from_host(&self.gpu0, self.gpu1.as_ref(), snap)?;
+        self.suffix_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = snap.logits.clone();
         self.stats.kv_pos = self.state.pos;
         Ok(self.last_logits.clone())
@@ -1494,6 +1512,7 @@ impl Q4xEngine {
         }
         let vocab = self.vocab_size();
         let last_logits: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, vocab)?;
+        self.suffix_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = Some(last_logits.clone());
         self.stats.kv_pos = self.state.pos;
         self.stats.total_prefill_tokens += tokens.len() as u64;
@@ -1626,12 +1645,17 @@ impl Q4xEngine {
         rng_state: &mut u64,
     ) -> Result<SpecStepOut> {
         let t0 = Instant::now();
-        let max_k = max_draft.min(MAX_EXCHANGE_TOKENS - 1);
+        let is_greedy = params.temperature <= 1e-6;
+        let is_fast_topk = !is_greedy && (params.top_k == 0 || params.top_k <= 64);
+        let max_verify_cap = if is_greedy || is_fast_topk {
+            MAX_VERIFY_TOKENS
+        } else {
+            MAX_EXCHANGE_TOKENS
+        };
+        let max_k = max_draft.min(max_verify_cap - 1);
 
         // Determine target graph `lm_mode` upfront so `draft_dflash2` can pre-launch GPU1's target
         // CUDA graph during the ~865 us DFlash2 draft window (hiding ~245 us of GPU1 launch latency!).
-        let is_greedy = params.temperature <= 1e-6;
-        let is_fast_topk = !is_greedy && (params.top_k == 0 || params.top_k <= 64);
         let has_q80p = matches!(self.weights.lm_head, LmHeadMat::Q80p(_));
         let graph_lm_mode: u8 = if is_greedy {
             0
@@ -1641,20 +1665,37 @@ impl Q4xEngine {
             2
         };
 
-        // 1. Draft up to max_k candidate tokens
+        // 1. Draft up to max_k candidate tokens via SuffixDrafter v5 (Raw SAM + JSON/Diff Shadow
+        //    SAM + Polynomial Numeric Progression) -> wide verify M<=64 or DFlash2 M=8 CUDA graph!
         let mut draft = Vec::new();
         let mut verify_len_opt: Option<usize> = None;
+        let mut used_suffix_drafter = false;
         if max_k > 0 {
             match self.cfg.spec_mode {
                 SpecMode::Lookup => {
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 3, 6);
+                    draft = self
+                        .suffix_drafter
+                        .draft(&self.state.token_history, last_token, max_k, 3);
+                    used_suffix_drafter = !draft.is_empty();
+                    // Break-even: 8..=10 eager loses to graphed M=8; >=11 wins via wide verify!
+                    if (8..=10).contains(&draft.len()) && self.use_graphs {
+                        draft.truncate(7);
+                    }
                 }
                 SpecMode::Dflash2 => {
-                    // Only short-circuit DFlash2 on long verbatim n-gram spans (>= 5 tokens)
-                    // so short 2-4 token coincidences never throw away a 7-token DFlash2 block!
-                    // Cap at 7 so M = draft + 1 <= 8 stays inside the CUDA graph (avoiding 19ms eager fallback).
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 4, 8);
-                    if draft.len() < 5 && self.weights.dflash2.is_some() {
+                    // Try SuffixDrafter v5 first (raw prompt SAM + JSON/diff shadow SAM + numeric
+                    // progressions). Short coincidences (<5) fall through to DFlash2; medium
+                    // matches (5..=10) cap at 7 to hit the 10ms M=8 CUDA graph; long verbatim/shadow
+                    // matches (>=11, up to 63!) run ONE wide batched verify pass (1,000+ tok/s!).
+                    draft = self
+                        .suffix_drafter
+                        .draft(&self.state.token_history, last_token, max_k, 4);
+                    if draft.len() >= 11 {
+                        used_suffix_drafter = true;
+                    } else if draft.len() >= 5 {
+                        draft.truncate(7);
+                        used_suffix_drafter = true;
+                    } else if self.weights.dflash2.is_some() {
                         let k_df = max_k.min(7);
                         let bs = self.weights.dflash2.as_ref().unwrap().cfg.dflash_config.block_size.min(8);
                         let exp_m = k_df.min(bs - 1) + 1;
@@ -1673,8 +1714,15 @@ impl Q4xEngine {
                     }
                 }
                 SpecMode::Mtp => {
-                    draft = prompt_lookup_draft(&self.state.token_history, last_token, max_k.min(7), 4, 8);
-                    if draft.len() < 2 {
+                    draft = self
+                        .suffix_drafter
+                        .draft(&self.state.token_history, last_token, max_k, 4);
+                    if draft.len() >= 11 {
+                        used_suffix_drafter = true;
+                    } else if draft.len() >= 2 {
+                        draft.truncate(7);
+                        used_suffix_drafter = true;
+                    } else {
                         draft = self.draft_mtp(last_token, max_k.min(4))?;
                     }
                 }
@@ -1712,43 +1760,19 @@ impl Q4xEngine {
         } else {
             false
         };
-        if !ran_graph {
-            self.forward_chunk(&verify_toks, true, false, None)?;
-            self.run_final_head_all(m)?;
-        }
         let eff_draft = if ran_graph { &draft[..active_draft] } else { &draft[..] };
         let eff_m = eff_draft.len() + 1;
         let vocab = self.vocab_size();
+
+        if !ran_graph {
+            self.forward_chunk(&verify_toks, true, false, None)?;
+        }
 
         // 3. Exact lossless rejection sampling!
         // Fast path for greedy (`temperature <= 1e-6`): GPU argmax already produced `samp_tok[0..eff_m]`!
         let (emitted, n_acc) = if is_greedy {
             if !ran_graph {
-                self.gpu0.launch(
-                    self.k0.sampler_argmax_p1,
-                    (128, m as u32, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.logits.ptr),
-                        Arg::P(self.s0.samp_bv.ptr),
-                        Arg::P(self.s0.samp_bi.ptr),
-                        Arg::I(vocab as i32),
-                    ],
-                )?;
-                self.gpu0.launch(
-                    self.k0.sampler_argmax_p2,
-                    (m as u32, 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(self.s0.samp_bv.ptr),
-                        Arg::P(self.s0.samp_bi.ptr),
-                        Arg::P(self.s0.samp_tok.ptr),
-                        Arg::P(0),
-                        Arg::I(128),
-                    ],
-                )?;
+                self.run_final_head_greedy_wide(m)?;
             }
             let argmax_toks: Vec<i32> = self.gpu0.download(self.s0.samp_tok.ptr, eff_m)?;
             let mut em = Vec::with_capacity(eff_m);
@@ -1793,6 +1817,8 @@ impl Q4xEngine {
                         Arg::F(params.top_p),
                     ],
                 )?;
+            } else if !ran_graph {
+                self.run_final_head_topk_wide(m, k_val, params)?;
             } else {
                 self.gpu0.launch(
                     self.k0.sampler_topk_p1,
@@ -1831,12 +1857,21 @@ impl Q4xEngine {
             self.last_logits = None;
             (em, acc)
         } else {
+            if !ran_graph {
+                self.run_final_head_all(m)?;
+            }
             let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, m * vocab)?;
             let views: Vec<&[f32]> = (0..m).map(|i| &flat[i * vocab..(i + 1) * vocab]).collect();
             let (em, acc) = lossless_verify(&draft, None, &views, params, rng_state);
             self.last_logits = Some(views[acc].to_vec());
             (em, acc)
         };
+
+        if used_suffix_drafter {
+            if let Some(&bonus_tok) = emitted.last() {
+                self.suffix_drafter.on_accept(n_acc, bonus_tok);
+            }
+        }
 
         let verify_ms = t_ver.elapsed().as_secs_f64() * 1e3;
         let t_rb = Instant::now();
@@ -3173,6 +3208,585 @@ impl Q4xEngine {
         self.run_lm_head_full_logits(self.s0.mixed.ptr, self.s0.logits.ptr, t_len, final_preq8)
     }
 
+    /// Eager chunked greedy LM head for wide speculative verify (`m = 1..=64`).
+    /// Processes `8`-token chunks using fast bit-split Q80P (`hi4` Tensor Core screen across
+    /// GPU0+GPU1 when available, ~0.35 ms per 8 tokens!) or Dense fallback, writing exact argmax
+    /// token IDs directly into `self.s0.samp_tok[0..m]` without growing `self.s0.logits`!
+    fn run_final_head_greedy_wide(&self, m: usize) -> Result<()> {
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
+        let vocab = self.vocab_size() as i32;
+        Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, m, eps)?;
+
+        if let LmHeadMat::Q80p(q) = &self.weights.lm_head {
+            let use_g1 = q.g1.is_some()
+                && self.gpu1.is_some()
+                && self.k1.is_some()
+                && self.s1_aux.is_some()
+                && self.q80p_g1.is_some()
+                && self.xch.is_some();
+            let mut off = 0usize;
+            while off < m {
+                let sub = (m - off).min(8);
+                let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+                let nb = sub * (HIDDEN_DIM / 32);
+                self.gpu0.launch(
+                    self.k0.quantize_f32_to_q8,
+                    ((nb as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+
+                if use_g1 {
+                    let g1 = self.gpu1.as_ref().unwrap();
+                    let k1 = self.k1.as_ref().unwrap();
+                    let sh1 = q.g1.as_ref().unwrap();
+                    let s1a = self.s1_aux.as_ref().unwrap();
+                    let q1sc = self.q80p_g1.as_ref().unwrap();
+                    let xch = self.xch.as_ref().unwrap();
+                    let xq_host: Vec<i8> = self.gpu0.download(self.s0.act_q8.ptr, sub * HIDDEN_DIM)?;
+                    let xd_host: Vec<f32> =
+                        self.gpu0.download(self.s0.act_d8.ptr, sub * (HIDDEN_DIM / 32))?;
+                    g1.htod_async(s1a.xq.ptr, &xq_host)?;
+                    g1.htod_async(s1a.xd.ptr, &xd_host)?;
+                    g1.sync()?;
+                    if sub == 1 {
+                        g1.launch(
+                            k1.q80p_hi4_screen_t1,
+                            (246, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(sh1.hi4.ptr),
+                                Arg::P(sh1.d.ptr),
+                                Arg::P(s1a.xq.ptr),
+                                Arg::P(s1a.xd.ptr),
+                                Arg::P(q1sc.upper.as_ref().unwrap().ptr),
+                                Arg::P(q1sc.seed_key.ptr),
+                                Arg::P(q1sc.max_lb_ord.ptr),
+                                Arg::I(sh1.rows as i32),
+                                Arg::I(sub as i32),
+                            ],
+                        )?;
+                    } else {
+                        g1.launch(
+                            k1.q80p_prep_xmeta,
+                            (1, 1, 1),
+                            256,
+                            0,
+                            &[
+                                Arg::P(s1a.xq.ptr),
+                                Arg::P(s1a.xd.ptr),
+                                Arg::P(q1sc.xmeta.ptr),
+                                Arg::I(sub as i32),
+                                Arg::I(0),
+                            ],
+                        )?;
+                        g1.launch(
+                            k1.q80p_hi4_screen_mma_t8,
+                            (328, 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(sh1.hi4.ptr),
+                                Arg::P(sh1.d.ptr),
+                                Arg::P(s1a.xq.ptr),
+                                Arg::P(q1sc.xmeta.ptr),
+                                Arg::P(q1sc.upper.as_ref().unwrap().ptr),
+                                Arg::P(q1sc.seed_key.ptr),
+                                Arg::P(q1sc.max_lb_ord.ptr),
+                                Arg::I(sh1.rows as i32),
+                                Arg::I(sub as i32),
+                            ],
+                        )?;
+                    }
+                    g1.launch(
+                        k1.q80p_hi4_seed_exact,
+                        (1, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sh1.hi4.ptr),
+                            Arg::P(sh1.mid2.ptr),
+                            Arg::P(sh1.lo2.ptr),
+                            Arg::P(sh1.d.ptr),
+                            Arg::P(s1a.xq.ptr),
+                            Arg::P(s1a.xd.ptr),
+                            Arg::P(q1sc.seed_key.ptr),
+                            Arg::P(q1sc.max_lb_ord.ptr),
+                            Arg::P(q1sc.thr.ptr),
+                            Arg::P(q1sc.best_exact.ptr),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::I(sh1.row_offset as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                    g1.launch(
+                        k1.q80p_survivors_argmax,
+                        (82, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sh1.hi4.ptr),
+                            Arg::P(sh1.mid2.ptr),
+                            Arg::P(sh1.lo2.ptr),
+                            Arg::P(sh1.d.ptr),
+                            Arg::P(s1a.xq.ptr),
+                            Arg::P(s1a.xd.ptr),
+                            Arg::P(q1sc.upper.as_ref().unwrap().ptr),
+                            Arg::P(q1sc.thr.ptr),
+                            Arg::P(q1sc.best_exact.ptr),
+                            Arg::P(0),
+                            Arg::I(sh1.rows as i32),
+                            Arg::I(sh1.row_offset as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                    g1.launch(
+                        k1.q80p_publish_argmax,
+                        (1, 1, 1),
+                        32,
+                        0,
+                        &[
+                            Arg::P(q1sc.best_exact.ptr),
+                            Arg::P(xch.lm_out_val_dev()),
+                            Arg::P(xch.lm_out_id_dev()),
+                            Arg::P(0),
+                            Arg::I(0),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                }
+
+                // GPU0 shard concurrently
+                if sub == 1 {
+                    self.gpu0.launch(
+                        self.k0.q80p_hi4_screen_t1,
+                        (246, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(q.g0.hi4.ptr),
+                            Arg::P(q.g0.d.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.s0.logits.ptr),
+                            Arg::P(self.q80p_g0.seed_key.ptr),
+                            Arg::P(self.q80p_g0.max_lb_ord.ptr),
+                            Arg::I(q.g0.rows as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                } else {
+                    self.gpu0.launch(
+                        self.k0.q80p_prep_xmeta,
+                        (1, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.q80p_g0.xmeta.ptr),
+                            Arg::I(sub as i32),
+                            Arg::I(0),
+                        ],
+                    )?;
+                    self.gpu0.launch(
+                        self.k0.q80p_hi4_screen_mma_t8,
+                        (328, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(q.g0.hi4.ptr),
+                            Arg::P(q.g0.d.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.q80p_g0.xmeta.ptr),
+                            Arg::P(self.s0.logits.ptr),
+                            Arg::P(self.q80p_g0.seed_key.ptr),
+                            Arg::P(self.q80p_g0.max_lb_ord.ptr),
+                            Arg::I(q.g0.rows as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                }
+                self.gpu0.launch(
+                    self.k0.q80p_hi4_seed_exact,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(q.g0.hi4.ptr),
+                        Arg::P(q.g0.mid2.ptr),
+                        Arg::P(q.g0.lo2.ptr),
+                        Arg::P(q.g0.d.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.q80p_g0.seed_key.ptr),
+                        Arg::P(self.q80p_g0.max_lb_ord.ptr),
+                        Arg::P(self.q80p_g0.thr.ptr),
+                        Arg::P(self.q80p_g0.best_exact.ptr),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::I(q.g0.row_offset as i32),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.q80p_survivors_argmax,
+                    (82, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(q.g0.hi4.ptr),
+                        Arg::P(q.g0.mid2.ptr),
+                        Arg::P(q.g0.lo2.ptr),
+                        Arg::P(q.g0.d.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.s0.logits.ptr),
+                        Arg::P(self.q80p_g0.thr.ptr),
+                        Arg::P(self.q80p_g0.best_exact.ptr),
+                        Arg::P(0),
+                        Arg::I(q.g0.rows as i32),
+                        Arg::I(q.g0.row_offset as i32),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+
+                let (g1_v, g1_i) = if use_g1 {
+                    self.gpu1.as_ref().unwrap().sync()?;
+                    let xch = self.xch.as_ref().unwrap();
+                    (xch.lm_out_val_dev(), xch.lm_out_id_dev())
+                } else {
+                    (0u64, 0u64)
+                };
+                self.gpu0.launch(
+                    self.k0.q80p_merge_argmax,
+                    (1, 1, 1),
+                    32,
+                    0,
+                    &[
+                        Arg::P(self.q80p_g0.best_exact.ptr),
+                        Arg::P(g1_v),
+                        Arg::P(g1_i),
+                        Arg::P(self.s0.samp_tok.ptr + (off * 4) as u64),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+                off += sub;
+            }
+            return Ok(());
+        }
+
+        // Dense LM head chunked fallback (<= MAX_EXCHANGE_TOKENS per chunk)
+        let mut off = 0usize;
+        while off < m {
+            let sub = (m - off).min(MAX_EXCHANGE_TOKENS);
+            let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+            self.run_lm_head_full_logits(x_ptr, self.s0.logits.ptr, sub, false)?;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p1,
+                (128, sub as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.logits.ptr),
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::I(vocab),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_p2,
+                (sub as u32, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(self.s0.samp_tok.ptr + (off * 4) as u64),
+                    Arg::P(0),
+                    Arg::I(128),
+                ],
+            )?;
+            off += sub;
+        }
+        Ok(())
+    }
+
+    /// Eager chunked top-K (`k_val <= 64`) LM head for wide speculative verify (`m = 1..=64`).
+    /// Writes exact temperature+top-p normalized probabilities & token IDs into
+    /// `self.s0.samp_top_p[0..m*k_val]` and `self.s0.samp_top_i[0..m*k_val]`.
+    fn run_final_head_topk_wide(&self, m: usize, k_val: usize, params: &SamplerParams) -> Result<()> {
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
+        let vocab = self.vocab_size() as i32;
+        Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, m, eps)?;
+
+        if let LmHeadMat::Q80p(q) = &self.weights.lm_head {
+            let use_g1 = q.g1.is_some()
+                && self.gpu1.is_some()
+                && self.k1.is_some()
+                && self.s1_aux.is_some()
+                && self.q80p_g1.is_some()
+                && self.xch.is_some();
+            let mut off = 0usize;
+            while off < m {
+                let sub = (m - off).min(8);
+                let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+                let nb = sub * (HIDDEN_DIM / 32);
+                self.gpu0.launch(
+                    self.k0.quantize_f32_to_q8,
+                    ((nb as u32).div_ceil(4), 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(x_ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                    ],
+                )?;
+
+                if use_g1 {
+                    let g1 = self.gpu1.as_ref().unwrap();
+                    let k1 = self.k1.as_ref().unwrap();
+                    let sh1 = q.g1.as_ref().unwrap();
+                    let s1a = self.s1_aux.as_ref().unwrap();
+                    let q1sc = self.q80p_g1.as_ref().unwrap();
+                    let xch = self.xch.as_ref().unwrap();
+                    let xq_host: Vec<i8> = self.gpu0.download(self.s0.act_q8.ptr, sub * HIDDEN_DIM)?;
+                    let xd_host: Vec<f32> =
+                        self.gpu0.download(self.s0.act_d8.ptr, sub * (HIDDEN_DIM / 32))?;
+                    g1.htod_async(s1a.xq.ptr, &xq_host)?;
+                    g1.htod_async(s1a.xd.ptr, &xd_host)?;
+                    g1.sync()?;
+                    let scr_k = if sub == 1 { k1.q80p_hi6_screen_t1 } else { k1.q80p_hi6_screen_t8 };
+                    g1.launch(
+                        scr_k,
+                        (246, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sh1.hi4.ptr),
+                            Arg::P(sh1.mid2.ptr),
+                            Arg::P(sh1.d.ptr),
+                            Arg::P(s1a.xq.ptr),
+                            Arg::P(s1a.xd.ptr),
+                            Arg::P(q1sc.upper.as_ref().unwrap().ptr),
+                            Arg::P(q1sc.cta_max_lb.ptr),
+                            Arg::I(sh1.rows as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                    g1.launch(
+                        k1.q80p_hi6_topk_thr,
+                        (sub as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(q1sc.cta_max_lb.ptr),
+                            Arg::P(q1sc.thr.ptr),
+                            Arg::I(64),
+                        ],
+                    )?;
+                    g1.launch(
+                        k1.q80p_survivors_topk_p1,
+                        (64, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sh1.hi4.ptr),
+                            Arg::P(sh1.mid2.ptr),
+                            Arg::P(sh1.lo2.ptr),
+                            Arg::P(sh1.d.ptr),
+                            Arg::P(s1a.xq.ptr),
+                            Arg::P(s1a.xd.ptr),
+                            Arg::P(q1sc.upper.as_ref().unwrap().ptr),
+                            Arg::P(q1sc.thr.ptr),
+                            Arg::P(q1sc.part_v.as_ref().unwrap().ptr),
+                            Arg::P(q1sc.part_i.as_ref().unwrap().ptr),
+                            Arg::I(sh1.rows as i32),
+                            Arg::I(sh1.row_offset as i32),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                    g1.launch(
+                        k1.q80p_topk_reduce_local,
+                        (1, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(q1sc.part_v.as_ref().unwrap().ptr),
+                            Arg::P(q1sc.part_i.as_ref().unwrap().ptr),
+                            Arg::P(xch.lm_out_val_dev()),
+                            Arg::P(xch.lm_out_id_dev()),
+                            Arg::P(0),
+                            Arg::I(0),
+                            Arg::I(sub as i32),
+                        ],
+                    )?;
+                }
+
+                // GPU0 shard concurrently
+                let scr_k0 = if sub == 1 { self.k0.q80p_hi6_screen_t1 } else { self.k0.q80p_hi6_screen_t8 };
+                self.gpu0.launch(
+                    scr_k0,
+                    (246, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(q.g0.hi4.ptr),
+                        Arg::P(q.g0.mid2.ptr),
+                        Arg::P(q.g0.d.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.s0.logits.ptr),
+                        Arg::P(self.q80p_g0.cta_max_lb.ptr),
+                        Arg::I(q.g0.rows as i32),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.q80p_hi6_topk_thr,
+                    (sub as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.q80p_g0.cta_max_lb.ptr),
+                        Arg::P(self.q80p_g0.thr.ptr),
+                        Arg::I(64),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.q80p_survivors_topk_p1,
+                    (64, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(q.g0.hi4.ptr),
+                        Arg::P(q.g0.mid2.ptr),
+                        Arg::P(q.g0.lo2.ptr),
+                        Arg::P(q.g0.d.ptr),
+                        Arg::P(self.s0.act_q8.ptr),
+                        Arg::P(self.s0.act_d8.ptr),
+                        Arg::P(self.s0.logits.ptr),
+                        Arg::P(self.q80p_g0.thr.ptr),
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::I(q.g0.rows as i32),
+                        Arg::I(q.g0.row_offset as i32),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.q80p_topk_reduce_local,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(self.q80p_g0.local_v.ptr),
+                        Arg::P(self.q80p_g0.local_i.ptr),
+                        Arg::P(0),
+                        Arg::I(0),
+                        Arg::I(sub as i32),
+                    ],
+                )?;
+                let (g1_v, g1_i) = if use_g1 {
+                    self.gpu1.as_ref().unwrap().sync()?;
+                    let xch = self.xch.as_ref().unwrap();
+                    (xch.lm_out_val_dev(), xch.lm_out_id_dev())
+                } else {
+                    (0u64, 0u64)
+                };
+                self.gpu0.launch(
+                    self.k0.q80p_topk_merge_2gpu,
+                    (sub as u32, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.q80p_g0.local_v.ptr),
+                        Arg::P(self.q80p_g0.local_i.ptr),
+                        Arg::P(g1_v),
+                        Arg::P(g1_i),
+                        Arg::P(self.q80p_g0.merged_v.ptr),
+                        Arg::P(self.q80p_g0.merged_i.ptr),
+                    ],
+                )?;
+                let out_off = (off * k_val * 4) as u64;
+                self.gpu0.launch(
+                    self.k0.sampler_topk_from_top64,
+                    (sub as u32, 1, 1),
+                    64,
+                    0,
+                    &[
+                        Arg::P(self.q80p_g0.merged_v.ptr),
+                        Arg::P(self.q80p_g0.merged_i.ptr),
+                        Arg::P(self.s0.samp_top_p.ptr + out_off),
+                        Arg::P(self.s0.samp_top_i.ptr + out_off),
+                        Arg::I(k_val as i32),
+                        Arg::F(1.0 / params.temperature),
+                        Arg::F(params.top_p),
+                    ],
+                )?;
+                off += sub;
+            }
+            return Ok(());
+        }
+
+        // Dense LM head chunked fallback
+        let mut off = 0usize;
+        while off < m {
+            let sub = (m - off).min(MAX_EXCHANGE_TOKENS);
+            let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+            let out_off = (off * k_val * 4) as u64;
+            self.run_lm_head_full_logits(x_ptr, self.s0.logits.ptr, sub, false)?;
+            self.gpu0.launch(
+                self.k0.sampler_topk_p1,
+                (64, sub as u32, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.logits.ptr),
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::I(vocab),
+                    Arg::I(k_val as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_topk_p2,
+                (sub as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(self.s0.samp_top_p.ptr + out_off),
+                    Arg::P(self.s0.samp_top_i.ptr + out_off),
+                    Arg::I(k_val as i32),
+                    Arg::F(1.0 / params.temperature),
+                    Arg::F(params.top_p),
+                ],
+            )?;
+            off += sub;
+        }
+        Ok(())
+    }
+
     /// Compute full exact FP32 logits `[t_len, total_rows]` into `y_ptr` on GPU0 (used by `eval_logits`,
     /// `decode`, `prefill` last-token logits, and `presence_penalty > 0`).
     fn run_lm_head_full_logits(
@@ -3386,24 +4000,63 @@ impl Q4xEngine {
                     scales,
                     zeros,
                     ..
-                } => gpu.launch(
-                    k.gemv_int4_g128,
-                    ((rows as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(qweight.ptr),
-                        Arg::P(scales.ptr),
-                        Arg::P(zeros.as_ref().map_or(0, |z| z.ptr)),
-                        Arg::P(x_ptr),
-                        Arg::P(y_ptr),
-                        Arg::I(rows as i32),
-                        Arg::I(cols as i32),
-                        Arg::I(t_len as i32),
-                        Arg::I(cols as i32),
-                        Arg::I(rows as i32),
-                    ],
-                ),
+                } => {
+                    if zeros.is_none() && (2..=8).contains(&t_len) && cols % 128 == 0 {
+                        if !preq8 {
+                            let nb = t_len * (cols / 32);
+                            gpu.launch(
+                                k.quantize_f32_to_q8,
+                                ((nb as u32).div_ceil(4), 1, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(x_ptr),
+                                    Arg::P(sc.act_q8.ptr),
+                                    Arg::P(sc.act_d8.ptr),
+                                    Arg::I(t_len as i32),
+                                    Arg::I(cols as i32),
+                                ],
+                            )?;
+                        }
+                        gpu.launch(
+                            k.gemv_i4g128_mma_t8,
+                            ((rows as u32).div_ceil(16), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(qweight.ptr),
+                                Arg::P(scales.ptr),
+                                Arg::P(sc.act_q8.ptr),
+                                Arg::P(sc.act_d8.ptr),
+                                Arg::P(y_ptr),
+                                Arg::I(rows as i32),
+                                Arg::I(cols as i32),
+                                Arg::I(t_len as i32),
+                                Arg::I(cols as i32),
+                                Arg::I(rows as i32),
+                            ],
+                        )
+                    } else {
+                        gpu.launch(
+                            k.gemv_int4_g128,
+                            ((rows as u32).div_ceil(4), 1, 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(qweight.ptr),
+                                Arg::P(scales.ptr),
+                                Arg::P(zeros.as_ref().map_or(0, |z| z.ptr)),
+                                Arg::P(x_ptr),
+                                Arg::P(y_ptr),
+                                Arg::I(rows as i32),
+                                Arg::I(cols as i32),
+                                Arg::I(t_len as i32),
+                                Arg::I(cols as i32),
+                                Arg::I(rows as i32),
+                            ],
+                        )
+                    }
+                }
                 WeightMat::Trellis {
                     packed,
                     suh,
@@ -6354,7 +7007,17 @@ impl Q4xEngine {
                 .layers
                 .first()
                 .is_some_and(|lw| matches!((&lw.k_proj, &lw.v_proj), (WeightMat::Q8R { .. }, WeightMat::Q8R { .. })));
-        if df2_ctx_q8 {
+        let df2_ctx_i4 = (2..=8).contains(&t_len)
+            && df2.layers.first().is_some_and(|lw| {
+                matches!(
+                    (&lw.k_proj, &lw.v_proj),
+                    (
+                        WeightMat::Int4G128 { zeros: None, cols, .. },
+                        WeightMat::Int4G128 { zeros: None, .. }
+                    ) if *cols % 128 == 0
+                )
+            });
+        if df2_ctx_q8 || df2_ctx_i4 {
             let nb = t_len * (HIDDEN_DIM / 32);
             self.gpu0.launch(
                 self.k0.quantize_f32_to_q8,
@@ -6422,7 +7085,7 @@ impl Q4xEngine {
                     }
                 }
             } else {
-                Self::run_linear(
+                Self::run_linear_opt(
                     &self.gpu0,
                     &self.k0,
                     &self.s0,
@@ -6430,8 +7093,9 @@ impl Q4xEngine {
                     self.s0.df2_ctx.ptr,
                     self.s0.qsa_k.ptr,
                     t_len,
+                    df2_ctx_i4,
                 )?;
-                Self::run_linear(
+                Self::run_linear_opt(
                     &self.gpu0,
                     &self.k0,
                     &self.s0,
@@ -6439,6 +7103,7 @@ impl Q4xEngine {
                     self.s0.df2_ctx.ptr,
                     self.s0.qsa_v.ptr,
                     t_len,
+                    df2_ctx_i4,
                 )?;
             }
             self.gpu0.launch(
@@ -6576,6 +7241,16 @@ impl Q4xEngine {
                 (&lw.q_proj, &lw.k_proj, &lw.v_proj),
                 (WeightMat::Q8R { .. }, WeightMat::Q8R { .. }, WeightMat::Q8R { .. })
             );
+            let qkv_is_i4 = (2..=8).contains(&block_size)
+                && matches!(
+                    (&lw.q_proj, &lw.k_proj, &lw.v_proj),
+                    (
+                        WeightMat::Int4G128 { zeros: None, cols, .. },
+                        WeightMat::Int4G128 { zeros: None, .. },
+                        WeightMat::Int4G128 { zeros: None, .. }
+                    ) if *cols % 128 == 0
+                );
+            let qkv_inline_q8 = qkv_is_q8 || qkv_is_i4;
             self.gpu0.launch(
                 self.k0.df2_dyn_conv,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -6586,16 +7261,16 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.attn_conv_base.ptr),
                     Arg::P(0),
-                    Arg::P(if qkv_is_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
-                    Arg::P(if qkv_is_q8 { self.s0.act_q8.ptr } else { 0 }),
-                    Arg::P(if qkv_is_q8 { self.s0.act_d8.ptr } else { 0 }),
+                    Arg::P(if qkv_inline_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
+                    Arg::P(if qkv_inline_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if qkv_inline_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(block_size as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(512),
                     Arg::I(0),
                 ],
             )?;
-            // 2. Fused Q+K+V INT8 Tensor Core MMA + norm+RoPE + high-occupancy Split-KV block attention
+            // 2. Fused Q+K+V INT8 Tensor Core MMA (Q8R or W4 INT4_G128!) + norm+RoPE + Split-KV block attn
             if let (
                 WeightMat::Q8R { qs: qs_a, d: d_a, rows: rows_a, cols },
                 WeightMat::Q8R { qs: qs_b, d: d_b, rows: rows_b, .. },
@@ -6629,6 +7304,41 @@ impl Q4xEngine {
                         Arg::I(block_size as i32),
                     ],
                 )?;
+            } else if qkv_is_i4 {
+                if let (
+                    WeightMat::Int4G128 { qweight: qa, scales: sa, rows: rows_a, cols, .. },
+                    WeightMat::Int4G128 { qweight: qb, scales: sb, rows: rows_b, .. },
+                    WeightMat::Int4G128 { qweight: qc, scales: sc, rows: rows_c, .. },
+                ) = (&lw.q_proj, &lw.k_proj, &lw.v_proj)
+                {
+                    let gx = (*rows_a as u32).div_ceil(16)
+                        + (*rows_b as u32).div_ceil(16)
+                        + (*rows_c as u32).div_ceil(16);
+                    self.gpu0.launch(
+                        self.k0.gemv_i4g128_triple_mma_t8,
+                        (gx, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(qa.ptr),
+                            Arg::P(sa.ptr),
+                            Arg::P(self.s0.df2_q.ptr),
+                            Arg::I(*rows_a as i32),
+                            Arg::P(qb.ptr),
+                            Arg::P(sb.ptr),
+                            Arg::P(self.s0.df2_k.ptr),
+                            Arg::I(*rows_b as i32),
+                            Arg::P(qc.ptr),
+                            Arg::P(sc.ptr),
+                            Arg::P(self.s0.df2_v.ptr),
+                            Arg::I(*rows_c as i32),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::I(*cols as i32),
+                            Arg::I(block_size as i32),
+                        ],
+                    )?;
+                }
             } else {
                 Self::run_linear(
                     &self.gpu0,
@@ -6719,7 +7429,9 @@ impl Q4xEngine {
                     Arg::P(params_ptr),
                 ],
             )?;
-            let o_is_q8 = matches!(lw.o_proj, WeightMat::Q8R { .. });
+            let o_inline_q8 = matches!(lw.o_proj, WeightMat::Q8R { .. })
+                || ((2..=8).contains(&block_size)
+                    && matches!(lw.o_proj, WeightMat::Int4G128 { zeros: None, cols, .. } if cols % 128 == 0));
             self.gpu0.launch(
                 self.k0.df2_block_attn_reduce,
                 (block_size as u32, 16, 1),
@@ -6729,10 +7441,13 @@ impl Q4xEngine {
                     Arg::P(self.s0.qsa_part_o.ptr),
                     Arg::P(self.s0.qsa_part_m.ptr),
                     Arg::P(self.s0.qsa_part_l.ptr),
-                    Arg::P(if o_is_q8 { 0 } else { self.s0.df2_attn.ptr }),
-                    Arg::P(if o_is_q8 { self.s0.act_q8.ptr } else { 0 }),
-                    Arg::P(if o_is_q8 { self.s0.act_d8.ptr } else { 0 }),
+                    Arg::P(if o_inline_q8 { 0 } else { self.s0.df2_attn.ptr }),
+                    Arg::P(if o_inline_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if o_inline_q8 { self.s0.act_d8.ptr } else { 0 }),
+                    Arg::I(ctx_len as i32),
+                    Arg::I(block_size as i32),
                     Arg::I(df_splits as i32),
+                    Arg::P(params_ptr),
                 ],
             )?;
             Self::run_linear_opt(
@@ -6743,7 +7458,7 @@ impl Q4xEngine {
                 self.s0.df2_attn.ptr,
                 self.s0.df2_o.ptr,
                 block_size,
-                o_is_q8,
+                o_inline_q8,
             )?;
             // 3. Fused post-attn dynamic conv + residual into df2_h + post-attn RMSNorm -> df2_norm!
             self.gpu0.launch(
@@ -6782,6 +7497,15 @@ impl Q4xEngine {
                 (&lw.gate_proj, &lw.up_proj),
                 (WeightMat::Q8R { .. }, WeightMat::Q8R { .. })
             );
+            let gu_is_i4 = (2..=8).contains(&block_size)
+                && matches!(
+                    (&lw.gate_proj, &lw.up_proj),
+                    (
+                        WeightMat::Int4G128 { zeros: None, cols, .. },
+                        WeightMat::Int4G128 { zeros: None, .. }
+                    ) if *cols % 128 == 0
+                );
+            let gu_inline_q8 = gu_is_q8 || gu_is_i4;
             self.gpu0.launch(
                 self.k0.df2_dyn_conv,
                 (((block_size * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
@@ -6792,9 +7516,9 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_conv_dyn.ptr),
                     Arg::P(lw.mlp_conv_base.ptr),
                     Arg::P(0),
-                    Arg::P(if gu_is_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
-                    Arg::P(if gu_is_q8 { self.s0.act_q8.ptr } else { 0 }),
-                    Arg::P(if gu_is_q8 { self.s0.act_d8.ptr } else { 0 }),
+                    Arg::P(if gu_inline_q8 { 0 } else { self.s0.df2_conv_tmp.ptr }),
+                    Arg::P(if gu_inline_q8 { self.s0.act_q8.ptr } else { 0 }),
+                    Arg::P(if gu_inline_q8 { self.s0.act_d8.ptr } else { 0 }),
                     Arg::I(block_size as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(512),
@@ -6824,6 +7548,31 @@ impl Q4xEngine {
                         Arg::I(block_size as i32),
                     ],
                 )?;
+            } else if gu_is_i4 {
+                if let (
+                    WeightMat::Int4G128 { qweight: qg, scales: sg, rows: inter, cols, .. },
+                    WeightMat::Int4G128 { qweight: qu, scales: su, .. },
+                ) = (&lw.gate_proj, &lw.up_proj)
+                {
+                    self.gpu0.launch(
+                        self.k0.shared_gu_swiglu_i4g128_mma_t8,
+                        ((*inter as u32).div_ceil(16), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(qg.ptr),
+                            Arg::P(sg.ptr),
+                            Arg::P(qu.ptr),
+                            Arg::P(su.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.s0.df2_gate.ptr),
+                            Arg::I(*inter as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(block_size as i32),
+                        ],
+                    )?;
+                }
             } else {
                 Self::run_linear(
                     &self.gpu0,
@@ -6891,6 +7640,67 @@ impl Q4xEngine {
                         &[
                             Arg::P(qs.ptr),
                             Arg::P(d.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::P(self.s0.df2_mlp.ptr),
+                            Arg::I(*rows as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(block_size as i32),
+                            Arg::I(*cols as i32),
+                            Arg::I(*rows as i32),
+                        ],
+                    )?;
+                } else {
+                    Self::run_linear(
+                        &self.gpu0,
+                        &self.k0,
+                        &self.s0,
+                        &lw.down_proj,
+                        self.s0.df2_gate.ptr,
+                        self.s0.df2_mlp.ptr,
+                        block_size,
+                    )?;
+                }
+            } else if let WeightMat::Int4G128 {
+                qweight,
+                scales,
+                zeros: None,
+                rows,
+                cols,
+            } = &lw.down_proj
+            {
+                if (2..=8).contains(&block_size) && *cols % 256 == 0 {
+                    let nb = block_size * (*cols / 32);
+                    self.gpu0.launch(
+                        self.k0.quantize_f32_to_q8,
+                        ((nb as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(self.s0.df2_gate.ptr),
+                            Arg::P(self.s0.act_q8.ptr),
+                            Arg::P(self.s0.act_d8.ptr),
+                            Arg::I(block_size as i32),
+                            Arg::I(*cols as i32),
+                        ],
+                    )?;
+                    let n_out = (block_size * *rows) as u32;
+                    self.gpu0.launch(
+                        self.k0.zero_u32_buf,
+                        (n_out.div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[Arg::P(self.s0.df2_mlp.ptr), Arg::I(n_out as i32)],
+                    )?;
+                    let k_splits = if (*cols / 256) % 12 == 0 { 3u32 } else { 4u32 };
+                    self.gpu0.launch(
+                        self.k0.gemv_i4g128_mma_splitk_t8,
+                        ((*rows as u32).div_ceil(16), k_splits, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(qweight.ptr),
+                            Arg::P(scales.ptr),
                             Arg::P(self.s0.act_q8.ptr),
                             Arg::P(self.s0.act_d8.ptr),
                             Arg::P(self.s0.df2_mlp.ptr),

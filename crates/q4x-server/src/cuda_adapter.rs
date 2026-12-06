@@ -1,6 +1,7 @@
 //! `#[cfg(feature = "cuda")]` adapter bridging `q4x-cuda::Q4xEngine` to `q4x-server::InferenceEngine`.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use anyhow::Result;
 
@@ -29,6 +30,7 @@ pub struct CudaEngineOptions {
     pub loop_dir: Option<PathBuf>,
     pub loop_depth: Option<usize>,
     pub loop_cd_omega: Option<f32>,
+    pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
 
 /// Thin adapter implementing `InferenceEngine` over `q4x_cuda::Q4xEngine`.
@@ -75,6 +77,7 @@ impl CudaEngine {
             loop_dir: opts.loop_dir,
             loop_depth: opts.loop_depth,
             loop_cd_omega: opts.loop_cd_omega,
+            tokenizer: opts.tokenizer,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
         Ok(Self {

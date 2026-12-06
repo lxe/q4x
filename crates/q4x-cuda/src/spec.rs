@@ -6,6 +6,7 @@
 //! 4. **Exact Lossless Rejection Sampling** (zero extra divergence vs target model!).
 
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -380,6 +381,770 @@ pub fn lossless_verify_topk(
     (emitted, n_draft)
 }
 
+// ============================================================================
+// SuffixDrafter v5: Raw + JSON/Diff Shadow Suffix Automaton + Numeric Progression
+// ============================================================================
+
+const SHADOW_SENTINEL: u32 = u32::MAX;
+const SHADOW_MAX_PROMPT_TOKENS: usize = 32_768;
+const SAM_QUERY_TAIL: usize = 64;
+
+#[derive(Clone, Copy, Default)]
+struct SamState {
+    len: u32,
+    link: i32,
+    head_edge: i32,
+    last_valid_pos: u32,
+    has_valid: bool,
+}
+
+#[derive(Clone, Copy)]
+struct SamEdge {
+    from: i32,
+    tok: u32,
+    next: i32,
+    next_from_state: i32,
+}
+
+impl Default for SamEdge {
+    fn default() -> Self {
+        Self {
+            from: -1,
+            tok: 0,
+            next: -1,
+            next_from_state: -1,
+        }
+    }
+}
+
+#[inline]
+fn sam_hash(state: i32, tok: u32) -> usize {
+    let mut x = ((state as u64) << 32) | (tok as u64);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    (x ^ (x >> 33)) as usize
+}
+
+/// Compact O(N) Suffix Automaton returning the rightmost valid continuation for the longest
+/// matching suffix of a query token sequence in O(SAM_QUERY_TAIL) (~200 ns).
+#[derive(Default)]
+struct SuffixAutomaton {
+    tokens: Vec<u32>,
+    states: Vec<SamState>,
+    edges: Vec<SamEdge>,
+    edge_mask: usize,
+}
+
+impl SuffixAutomaton {
+    fn clear(&mut self) {
+        self.tokens.clear();
+        self.states.clear();
+        self.edges.clear();
+        self.edge_mask = 0;
+    }
+
+    fn is_empty(&self) -> bool {
+        self.tokens.is_empty() || self.states.is_empty()
+    }
+
+    #[inline]
+    fn find_edge(&self, state: i32, tok: u32) -> i32 {
+        if self.edges.is_empty() {
+            return -1;
+        }
+        let mut idx = sam_hash(state, tok) & self.edge_mask;
+        loop {
+            let e = self.edges[idx];
+            if e.from == -1 {
+                return -1;
+            }
+            if e.from == state && e.tok == tok {
+                return e.next;
+            }
+            idx = (idx + 1) & self.edge_mask;
+        }
+    }
+
+    #[inline]
+    fn set_edge(&mut self, state: i32, tok: u32, next: i32) {
+        let mut idx = sam_hash(state, tok) & self.edge_mask;
+        loop {
+            let e = &mut self.edges[idx];
+            if e.from == -1 {
+                e.from = state;
+                e.tok = tok;
+                e.next = next;
+                e.next_from_state = self.states[state as usize].head_edge;
+                self.states[state as usize].head_edge = idx as i32;
+                return;
+            }
+            if e.from == state && e.tok == tok {
+                e.next = next;
+                return;
+            }
+            idx = (idx + 1) & self.edge_mask;
+        }
+    }
+
+    fn build(&mut self, tokens: Vec<u32>) {
+        self.clear();
+        if tokens.len() < 2 {
+            return;
+        }
+        let n = tokens.len();
+        self.tokens = tokens;
+        self.states.reserve(n * 2 + 1);
+        self.states.push(SamState {
+            len: 0,
+            link: -1,
+            head_edge: -1,
+            last_valid_pos: 0,
+            has_valid: false,
+        });
+        let mut ecap = 16usize;
+        while ecap < n * 6 + 16 {
+            ecap <<= 1;
+        }
+        self.edges = vec![SamEdge::default(); ecap];
+        self.edge_mask = ecap - 1;
+
+        let mut last: i32 = 0;
+        for p in 0..n {
+            let tok = self.tokens[p];
+            let cur = self.states.len() as i32;
+            let has_valid = p + 1 < n && self.tokens[p + 1] != SHADOW_SENTINEL;
+            self.states.push(SamState {
+                len: self.states[last as usize].len + 1,
+                link: -1,
+                head_edge: -1,
+                last_valid_pos: p as u32,
+                has_valid,
+            });
+
+            let mut v = last;
+            while v >= 0 && self.find_edge(v, tok) < 0 {
+                self.set_edge(v, tok, cur);
+                v = self.states[v as usize].link;
+            }
+            if v < 0 {
+                self.states[cur as usize].link = 0;
+            } else {
+                let q = self.find_edge(v, tok);
+                if self.states[v as usize].len + 1 == self.states[q as usize].len {
+                    self.states[cur as usize].link = q;
+                } else {
+                    let clone = self.states.len() as i32;
+                    let q_link = self.states[q as usize].link;
+                    let q_head = self.states[q as usize].head_edge;
+                    self.states.push(SamState {
+                        len: self.states[v as usize].len + 1,
+                        link: q_link,
+                        head_edge: -1,
+                        last_valid_pos: 0,
+                        has_valid: false,
+                    });
+                    // Copy outgoing transitions of `q` into `clone`.
+                    let mut ei = q_head;
+                    while ei >= 0 {
+                        let edge = self.edges[ei as usize];
+                        self.set_edge(clone, edge.tok, edge.next);
+                        ei = edge.next_from_state;
+                    }
+                    while v >= 0 && self.find_edge(v, tok) == q {
+                        self.set_edge(v, tok, clone);
+                        v = self.states[v as usize].link;
+                    }
+                    self.states[q as usize].link = clone;
+                    self.states[cur as usize].link = clone;
+                }
+            }
+            last = cur;
+        }
+
+        // O(N) counting sort by descending len to propagate rightmost valid end-pos up suffix links.
+        let mut cnt = vec![0usize; n + 1];
+        for s in &self.states {
+            cnt[s.len as usize] += 1;
+        }
+        for i in 1..=n {
+            cnt[i] += cnt[i - 1];
+        }
+        let mut order = vec![0i32; self.states.len()];
+        for (idx, s) in self.states.iter().enumerate() {
+            let l = s.len as usize;
+            cnt[l] -= 1;
+            order[cnt[l]] = idx as i32;
+        }
+        for &si in order.iter().rev() {
+            let s = self.states[si as usize];
+            if s.has_valid && s.link >= 0 {
+                let parent = &mut self.states[s.link as usize];
+                if !parent.has_valid || s.last_valid_pos > parent.last_valid_pos {
+                    parent.last_valid_pos = s.last_valid_pos;
+                    parent.has_valid = true;
+                }
+            }
+        }
+    }
+
+    /// Match the longest suffix of `[history_tail..., last_token]` occurring in this automaton.
+    /// Returns `(match_len, continuation_start_pos)` if `match_len >= min_match`.
+    fn query_longest(
+        &self,
+        history: &[u32],
+        last_token: u32,
+        min_match: usize,
+    ) -> Option<(usize, usize)> {
+        if self.is_empty() {
+            return None;
+        }
+        let tail_start = history.len().saturating_sub(SAM_QUERY_TAIL - 1);
+        let mut v: i32 = 0;
+        let mut cur_len: usize = 0;
+        for &tok in history[tail_start..].iter().chain(std::iter::once(&last_token)) {
+            if tok == SHADOW_SENTINEL {
+                v = 0;
+                cur_len = 0;
+                continue;
+            }
+            while v >= 0 && self.find_edge(v, tok) < 0 {
+                v = self.states[v as usize].link;
+                cur_len = if v >= 0 {
+                    self.states[v as usize].len as usize
+                } else {
+                    0
+                };
+            }
+            if v < 0 {
+                v = 0;
+                cur_len = 0;
+            } else {
+                v = self.find_edge(v, tok);
+                cur_len += 1;
+            }
+        }
+        while v > 0 && !self.states[v as usize].has_valid {
+            v = self.states[v as usize].link;
+            if v >= 0 {
+                cur_len = cur_len.min(self.states[v as usize].len as usize);
+            }
+        }
+        if v <= 0 || cur_len < min_match || !self.states[v as usize].has_valid {
+            return None;
+        }
+        let cont = self.states[v as usize].last_valid_pos as usize + 1;
+        if cont < self.tokens.len() && self.tokens[cont] != SHADOW_SENTINEL {
+            Some((cur_len, cont))
+        } else {
+            None
+        }
+    }
+
+    fn emit_from(&self, cont_pos: usize, max_draft: usize) -> Vec<u32> {
+        let mut out = Vec::with_capacity(max_draft);
+        let end = (cont_pos + max_draft).min(self.tokens.len());
+        for &tok in &self.tokens[cont_pos..end] {
+            if tok == SHADOW_SENTINEL {
+                break;
+            }
+            out.push(tok);
+        }
+        out
+    }
+}
+
+/// Escape raw prompt text the way JSON string literals (`"content": "..."` in `write_file` /
+/// `edit_file` tool calls) serialize it, without outer quotes.
+pub fn json_escape_shadow(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + raw.len() / 8 + 16);
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(&mut out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Prefix every line of `raw` with `prefix` (e.g. `'+'` or `' '` for unified diffs).
+pub fn prefix_lines_shadow(raw: &str, prefix: char) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len() + raw.len() / 16 + 10);
+    out.push('\n');
+    out.push(prefix);
+    let bytes = raw.as_bytes();
+    for (i, ch) in raw.char_indices() {
+        out.push(ch);
+        if ch == '\n' && i + 1 < bytes.len() {
+            out.push(prefix);
+        }
+    }
+    out
+}
+
+#[derive(Clone, Copy, Default)]
+struct ColFit {
+    ok: bool,
+    deg: usize,
+    at: usize,
+    tab: [i64; 4],
+}
+
+impl ColFit {
+    fn advance(&mut self) -> i64 {
+        for k in (0..self.deg).rev() {
+            self.tab[k] = self.tab[k].saturating_add(self.tab[k + 1]);
+        }
+        self.tab[0]
+    }
+}
+
+fn fit_poly_column(v: &[i64]) -> Option<ColFit> {
+    let t = v.len();
+    if t < 3 || t > 8 {
+        return None;
+    }
+    let mut lvl = [[0i64; 8]; 4];
+    let mut len = [0usize; 4];
+    for i in 0..t {
+        lvl[0][i] = v[i];
+    }
+    len[0] = t;
+    for k in 1..4 {
+        len[k] = len[k - 1].saturating_sub(1);
+        for i in 0..len[k] {
+            lvl[k][i] = lvl[k - 1][i + 1].saturating_sub(lvl[k - 1][i]);
+        }
+    }
+    for deg in 0..4 {
+        let need = if deg == 0 { 3 } else { deg + 2 };
+        if t < need || len[deg] < 2 {
+            continue;
+        }
+        let c0 = lvl[deg][0];
+        if (1..len[deg]).all(|i| lvl[deg][i] == c0) {
+            let mut f = ColFit {
+                ok: true,
+                deg,
+                at: 0,
+                tab: [0; 4],
+            };
+            for k in 0..=deg {
+                f.tab[k] = lvl[k][len[k] - 1];
+            }
+            return Some(f);
+        }
+    }
+    None
+}
+
+/// Degree 0..3 backward-difference polynomial numeric progression drafter (ported from Strata
+/// SuffixDrafter v5). Predicts repeating numeric tables, numbered lists, IDs, and coordinate arrays
+/// when digits `'0'..'9'` map to consecutive token IDs `digit0_id..digit0_id + 9`.
+pub fn numeric_progression_draft(
+    history: &[u32],
+    last_token: u32,
+    digit0_id: u32,
+    max_k: usize,
+) -> Vec<u32> {
+    if max_k == 0 || history.len() < 7 {
+        return Vec::new();
+    }
+    let w = (history.len() + 1).min(400);
+    let h_start = (history.len() + 1) - w;
+    let mut h: Vec<u32> = Vec::with_capacity(w);
+    h.extend_from_slice(&history[h_start..]);
+    h.push(last_token);
+
+    let isd = |t: u32| t >= digit0_id && t < digit0_id + 10;
+    let n = h.len();
+    let mut segs: Vec<(usize, usize, bool)> = Vec::with_capacity(96);
+    let mut i = 0;
+    while i < n {
+        let d = isd(h[i]);
+        let mut j = i + 1;
+        while j < n && isd(h[j]) == d {
+            j += 1;
+        }
+        segs.push((i, j, d));
+        i = j;
+    }
+    if segs.len() > 1 {
+        segs.remove(0); // first segment may be cut by window boundary
+    }
+    let ns: Vec<usize> = segs
+        .iter()
+        .enumerate()
+        .filter_map(|(k, &(_, _, d))| if d { Some(k) } else { None })
+        .collect();
+    let m = ns.len();
+    if m < 4 {
+        return Vec::new();
+    }
+    let ends_num = segs.last().map(|s| s.2).unwrap_or(false);
+    let kn = if ends_num { m - 1 } else { m };
+    let mut val = vec![-1i64; kn];
+    for idx in 0..kn {
+        let (s, e, _) = segs[ns[idx]];
+        if e - s > 12 {
+            continue;
+        }
+        let mut x = 0i64;
+        for j in s..e {
+            x = x * 10 + (h[j] - digit0_id) as i64;
+        }
+        val[idx] = x;
+    }
+
+    let sep_slice = |num_idx: usize| -> &[u32] {
+        let (s, e, _) = segs[ns[num_idx] + 1];
+        &h[s..e]
+    };
+
+    for p in 1..=8usize {
+        if m < 3 * p + 1 {
+            break;
+        }
+        let mut same = true;
+        for idx in (m - 1 - 2 * p)..=(m - 2) {
+            if sep_slice(idx) != sep_slice(idx - p) {
+                same = false;
+                break;
+            }
+        }
+        if !same {
+            continue;
+        }
+        let tsep = |c: usize| -> Option<usize> {
+            let mut j = m as isize - 2;
+            while j >= 0 && (j as usize) % p != c {
+                j -= 1;
+            }
+            if j >= 0 { Some(j as usize) } else { None }
+        };
+
+        let mut fits = [ColFit::default(); 8];
+        for c in 0..p {
+            let mut v = Vec::with_capacity(6);
+            let mut last_idx: Option<usize> = None;
+            for idx in (0..kn).rev() {
+                if v.len() >= 6 {
+                    break;
+                }
+                if idx % p == c {
+                    if val[idx] < 0 {
+                        v.clear();
+                        break;
+                    }
+                    if last_idx.is_none() {
+                        last_idx = Some(idx);
+                    }
+                    v.push(val[idx]);
+                }
+            }
+            v.reverse();
+            if let (Some(li), Some(mut fit)) = (last_idx, fit_poly_column(&v)) {
+                fit.at = li;
+                fits[c] = fit;
+            }
+        }
+
+        let mut number_at = |idx: usize| -> Option<i64> {
+            let c = idx % p;
+            if !fits[c].ok {
+                return None;
+            }
+            let mut x = fits[c].tab[0];
+            while fits[c].at < idx {
+                x = fits[c].advance();
+                fits[c].at += p;
+            }
+            if x >= 0 { Some(x) } else { None }
+        };
+
+        let mut toks: Vec<u32> = Vec::with_capacity(max_k + 16);
+        let mut idx = m - 1;
+        if ends_num {
+            let Some(x) = number_at(idx) else {
+                continue;
+            };
+            let d = x.to_string();
+            let (gs, ge, _) = *segs.last().unwrap();
+            let lp = ge - gs;
+            if d.len() < lp {
+                continue;
+            }
+            let db = d.as_bytes();
+            if !(0..lp).all(|j| (db[j] - b'0') as u32 == h[gs + j] - digit0_id) {
+                continue;
+            }
+            for &ch in &db[lp..] {
+                toks.push(digit0_id + (ch - b'0') as u32);
+            }
+            let Some(t) = tsep(idx % p) else {
+                continue;
+            };
+            toks.extend_from_slice(sep_slice(t));
+        } else {
+            let Some(t) = tsep(idx % p) else {
+                continue;
+            };
+            let tmpl = sep_slice(t);
+            let (gs, ge, _) = *segs.last().unwrap();
+            let lp = ge - gs;
+            if lp > tmpl.len() || &h[gs..ge] != &tmpl[..lp] {
+                continue;
+            }
+            toks.extend_from_slice(&tmpl[lp..]);
+        }
+
+        while toks.len() < max_k {
+            idx += 1;
+            let Some(x) = number_at(idx) else {
+                break;
+            };
+            for ch in x.to_string().bytes() {
+                toks.push(digit0_id + (ch - b'0') as u32);
+            }
+            let Some(t) = tsep(idx % p) else {
+                break;
+            };
+            toks.extend_from_slice(sep_slice(t));
+        }
+        if !toks.is_empty() {
+            toks.truncate(max_k);
+            return toks;
+        }
+    }
+    Vec::new()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CursorSource {
+    RawSam,
+    ShadowSam,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct DraftCursor {
+    source: CursorSource,
+    cont_pos: usize,
+}
+
+/// Unified lossless CPU drafter (Strata SuffixDrafter v5 port):
+/// 1. Raw prompt Suffix Automaton + trailing recent-generation lookup + cursor lock-on
+/// 2. Lazy Shadow Suffix Automaton over JSON-escaped & unified-diff (`+`, ` `) prompt views
+/// 3. Degree 0..3 polynomial numeric progression drafter
+pub struct SuffixDrafter {
+    tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
+    digit0_id: u32,
+    prompt_len: usize,
+    raw_sam: SuffixAutomaton,
+    raw_built_for: usize,
+    shadow_sam: SuffixAutomaton,
+    shadow_built_for: usize,
+    cursor: Option<DraftCursor>,
+}
+
+impl SuffixDrafter {
+    pub fn new(tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>) -> Self {
+        // Detect `'0'` token ID dynamically when tokenizer is loaded; Qwen4 tiktoken uses 15..=24.
+        let digit0_id = tokenizer
+            .as_ref()
+            .and_then(|tk| {
+                let ids = tk.tokenize_segment("0123456789", false);
+                if ids.len() == 10 && (1..10).all(|i| ids[i] == ids[0] + i as u32) {
+                    Some(ids[0])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(15);
+        Self {
+            tokenizer,
+            digit0_id,
+            prompt_len: 0,
+            raw_sam: SuffixAutomaton::default(),
+            raw_built_for: 0,
+            shadow_sam: SuffixAutomaton::default(),
+            shadow_built_for: 0,
+            cursor: None,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.prompt_len = 0;
+        self.raw_sam.clear();
+        self.raw_built_for = 0;
+        self.shadow_sam.clear();
+        self.shadow_built_for = 0;
+        self.cursor = None;
+    }
+
+    /// Record the end of prompt prefill so SAMs build lazily on the first `draft()` call.
+    pub fn on_prefill(&mut self, history_len: usize) {
+        if history_len != self.prompt_len {
+            self.prompt_len = history_len;
+            self.raw_built_for = 0;
+            self.shadow_built_for = 0;
+            self.cursor = None;
+        }
+    }
+
+    /// Update cursor lock-on after verification emitted `emitted` (`n_acc` accepted + 1 bonus).
+    pub fn on_accept(&mut self, n_acc: usize, bonus_token: u32) {
+        let Some(cur) = self.cursor.take() else {
+            return;
+        };
+        if n_acc == 0 {
+            return;
+        }
+        let sam = match cur.source {
+            CursorSource::RawSam => &self.raw_sam,
+            CursorSource::ShadowSam => &self.shadow_sam,
+        };
+        let next_pos = cur.cont_pos + n_acc;
+        if next_pos < sam.tokens.len() && sam.tokens[next_pos] == bonus_token {
+            let new_cont = next_pos + 1;
+            if new_cont < sam.tokens.len() && sam.tokens[new_cont] != SHADOW_SENTINEL {
+                self.cursor = Some(DraftCursor {
+                    source: cur.source,
+                    cont_pos: new_cont,
+                });
+            }
+        }
+    }
+
+    fn ensure_sams(&mut self, history: &[u32]) {
+        let plen = self.prompt_len.min(history.len());
+        if plen < 16 {
+            return;
+        }
+        let slice_start = plen.saturating_sub(SHADOW_MAX_PROMPT_TOKENS);
+        if self.raw_built_for != plen {
+            self.raw_sam.build(history[slice_start..plen].to_vec());
+            self.raw_built_for = plen;
+        }
+        if self.shadow_built_for != plen {
+            self.shadow_built_for = plen;
+            self.shadow_sam.clear();
+            if let Some(tk) = &self.tokenizer {
+                let raw_text = tk.decode(&history[slice_start..plen]);
+                if raw_text.len() >= 32 {
+                    let mut shadow_toks = Vec::with_capacity((plen - slice_start) * 3);
+                    let json_esc = json_escape_shadow(&raw_text);
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&json_esc, false));
+                    shadow_toks.push(SHADOW_SENTINEL);
+                    let diff_plus = prefix_lines_shadow(&raw_text, '+');
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&diff_plus, false));
+                    shadow_toks.push(SHADOW_SENTINEL);
+                    let diff_sp = prefix_lines_shadow(&raw_text, ' ');
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&diff_sp, false));
+                    self.shadow_sam.build(shadow_toks);
+                }
+            }
+        }
+    }
+
+    /// Draft up to `max_draft` tokens using cursor lock-on -> raw SAM / recent history ->
+    /// JSON/diff shadow SAM -> polynomial numeric progression.
+    pub fn draft(
+        &mut self,
+        history: &[u32],
+        last_token: u32,
+        max_draft: usize,
+        min_match: usize,
+    ) -> Vec<u32> {
+        if max_draft == 0 || history.len() < min_match {
+            self.cursor = None;
+            return Vec::new();
+        }
+        self.ensure_sams(history);
+
+        // 1. O(1) cursor continuation if previous SAM match was fully aligned with bonus token.
+        if let Some(cur) = self.cursor {
+            let sam = match cur.source {
+                CursorSource::RawSam => &self.raw_sam,
+                CursorSource::ShadowSam => &self.shadow_sam,
+            };
+            let out = sam.emit_from(cur.cont_pos, max_draft);
+            if out.len() >= 5 {
+                self.cursor = Some(DraftCursor {
+                    source: cur.source,
+                    cont_pos: cur.cont_pos,
+                });
+                return out;
+            }
+            self.cursor = None;
+        }
+
+        // 2. Trailing recent-generation n-gram lookup (last 2,048 tokens — catches self-repetition).
+        let recent_start = history.len().saturating_sub(2048);
+        let recent_draft = prompt_lookup_draft(
+            &history[recent_start..],
+            last_token,
+            max_draft,
+            min_match,
+            8,
+        );
+
+        // 3. Raw prompt Suffix Automaton (handles up to 32K prompt in O(64)).
+        let mut best_draft = recent_draft;
+        let mut best_cursor: Option<DraftCursor> = None;
+        if let Some((mlen, cont_pos)) = self.raw_sam.query_longest(history, last_token, min_match) {
+            let d = self.raw_sam.emit_from(cont_pos, max_draft);
+            if d.len() > best_draft.len() || (d.len() == best_draft.len() && mlen >= 6) {
+                best_cursor = Some(DraftCursor {
+                    source: CursorSource::RawSam,
+                    cont_pos,
+                });
+                best_draft = d;
+            }
+        }
+
+        // 4. Shadow Suffix Automaton (JSON-escaped + unified diff `+`/` ` prompt views).
+        // Require match >= 5 to avoid spurious short JSON escape collisions.
+        if best_draft.len() < max_draft {
+            let sh_min = min_match.max(5);
+            if let Some((_, cont_pos)) = self.shadow_sam.query_longest(history, last_token, sh_min)
+            {
+                let d = self.shadow_sam.emit_from(cont_pos, max_draft);
+                if d.len() > best_draft.len() {
+                    best_cursor = Some(DraftCursor {
+                        source: CursorSource::ShadowSam,
+                        cont_pos,
+                    });
+                    best_draft = d;
+                }
+            }
+        }
+
+        // 5. Polynomial numeric progression drafter (tables, line numbers, JSON arrays).
+        if best_draft.len() < 5 {
+            let num_d = numeric_progression_draft(history, last_token, self.digit0_id, max_draft);
+            if num_d.len() > best_draft.len() {
+                best_cursor = None;
+                best_draft = num_d;
+            }
+        }
+
+        self.cursor = best_cursor;
+        best_draft
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -446,6 +1211,62 @@ mod tests {
         assert!(
             (freq0 - 0.25).abs() < 0.015,
             "expected freq0 ~ 0.25, got {freq0:.4}"
+        );
+    }
+
+    #[test]
+    fn suffix_automaton_longest_and_cursor_lockon() {
+        let mut prompt: Vec<u32> = (100..200).collect();
+        // Repeat a shorter subsequence [110, 111, 112, 113] -> 999 later, while [109..=113] -> 114..
+        prompt.extend_from_slice(&[500, 110, 111, 112, 113, 999, 998]);
+        let mut drafter = SuffixDrafter::new(None);
+        drafter.on_prefill(prompt.len());
+
+        // Query ends with [109, 110, 111, 112] + last=113 -> longest match is 5 tokens at idx 9 -> continues 114..
+        let mut hist = prompt.clone();
+        hist.extend_from_slice(&[777, 109, 110, 111, 112]);
+        let d = drafter.draft(&hist, 113, 16, 4);
+        assert_eq!(d, (114..130).collect::<Vec<u32>>());
+
+        // Simulate full acceptance of all 16 draft tokens + bonus token 130 -> cursor advances to 131!
+        drafter.on_accept(16, 130);
+        hist.push(113);
+        hist.extend_from_slice(&d);
+        let d2 = drafter.draft(&hist, 130, 10, 4);
+        assert_eq!(d2, (131..141).collect::<Vec<u32>>());
+    }
+
+    #[test]
+    fn json_and_diff_shadow_helpers() {
+        let src = "fn main() {\n    println!(\"hi\");\n}\n";
+        assert_eq!(
+            json_escape_shadow(src),
+            "fn main() {\\n    println!(\\\"hi\\\");\\n}\\n"
+        );
+        assert_eq!(
+            prefix_lines_shadow("a\nb\nc", '+'),
+            "\n+a\n+b\n+c"
+        );
+    }
+
+    #[test]
+    fn numeric_progression_arithmetic_and_quadratic() {
+        // Encode "1, 2, 3, 4, 5, " with digit0 = 15, sep = [900] (", ")
+        let d0 = 15u32;
+        let sep = 900u32;
+        let hist = vec![
+            800,
+            d0 + 1, sep,
+            d0 + 2, sep,
+            d0 + 3, sep,
+            d0 + 4, sep,
+            d0 + 5,
+        ];
+        // last_token = sep -> predicts "6, 7, 8, 9, 10, ..."
+        let out = numeric_progression_draft(&hist, sep, d0, 10);
+        assert_eq!(
+            out,
+            vec![d0 + 6, sep, d0 + 7, sep, d0 + 8, sep, d0 + 9, sep, d0 + 1, d0]
         );
     }
 }

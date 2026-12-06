@@ -374,8 +374,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16_replay_ve
     const int* __restrict__ active_t_dev, // optional [1] device active token count (VL1 cutoff, <= T)
     int T
 ) {
-    __shared__ float sh_g[16];
-    __shared__ float sh_beta[16];
+    __shared__ float sh_g[64];
+    __shared__ float sh_beta[64];
     const int eff_t = (active_t_dev != nullptr) ? max(1, min(T, __ldg(active_t_dev))) : T;
     const int hv = blockIdx.x;               // 0..31
     const int kh = hv >> 1;                  // 0..15

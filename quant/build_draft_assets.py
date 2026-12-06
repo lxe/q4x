@@ -319,8 +319,13 @@ def quantize_int4_g128_sym(w: torch.Tensor) -> Tuple[bytes, float]:
     return pack_int4_g128(q_u8, scales_f16), rel_rmse
 
 
-def pack_dflash2_w4(dflash2_dir: str, out_path: str, fc_dtype: str = "Q8_0") -> Dict:
-    """Pack DFlash2 into Q4X v1 with INT4_G128 attn/MLP, Q8_0 fc, BF16 conv/norms/candidate_selector."""
+def pack_dflash2_w4(
+    dflash2_dir: str,
+    out_path: str,
+    fc_dtype: str = "Q8_0",
+    quant_selector: bool = False,
+) -> Dict:
+    """Pack DFlash2 into Q4X v1 with INT4_G128 attn/MLP (+ optional INT4_G128 fc & selector codebooks)."""
     t0 = time.time()
     src_st = os.path.join(dflash2_dir, "model.safetensors")
     config = json.load(open(os.path.join(dflash2_dir, "config.json")))
@@ -334,6 +339,10 @@ def pack_dflash2_w4(dflash2_dir: str, out_path: str, fc_dtype: str = "Q8_0") -> 
         ".mlp.up_proj.weight",
         ".mlp.down_proj.weight",
     )
+    sel_codebook_names = (
+        "candidate_selector.predecessor_codebook",
+        "candidate_selector.successor_codebook",
+    )
 
     specs: List[TensorSpec] = []
     tensors_cpu: Dict[str, torch.Tensor] = {}
@@ -345,6 +354,9 @@ def pack_dflash2_w4(dflash2_dir: str, out_path: str, fc_dtype: str = "Q8_0") -> 
             if name == "fc.weight":
                 dt = fc_dtype
                 meta = {"group_size": 128, "symmetric": True, "hadamard": False} if dt == "INT4_G128" else None
+            elif quant_selector and name in sel_codebook_names and shape[-1] % 128 == 0:
+                dt = "INT4_G128"
+                meta = {"group_size": 128, "symmetric": True, "hadamard": False}
             elif any(name.endswith(sfx) for sfx in w4_suffixes) and shape[-1] % 128 == 0:
                 dt = "INT4_G128"
                 meta = {"group_size": 128, "symmetric": True, "hadamard": False}
@@ -354,10 +366,15 @@ def pack_dflash2_w4(dflash2_dir: str, out_path: str, fc_dtype: str = "Q8_0") -> 
             nb = tensor_nbytes(dt, shape, meta)
             specs.append(TensorSpec(name=name, dtype=dt, shape=shape, nbytes=nb, meta=meta))
 
+    profile = (
+        "dflash2_w4_sel4"
+        if (quant_selector and fc_dtype == "INT4_G128")
+        else ("dflash2_w4_fcq8" if fc_dtype == "Q8_0" else "dflash2_w4")
+    )
     writer = StreamingQ4xWriter(
         out_path=out_path,
         arch="qwen4_dflash2",
-        profile="dflash2_w4_fcq8" if fc_dtype == "Q8_0" else "dflash2_w4",
+        profile=profile,
         specs=specs,
         config=config,
         external_assets={"source_dir": dflash2_dir},
@@ -399,12 +416,22 @@ def main() -> None:
     ap.add_argument("--n", type=int, default=40960)
     ap.add_argument("--teacher-eval", default="~/ai/qwen4/fixtures/teacher_eval.bin")
     ap.add_argument("--extra", nargs="*", default=[])
+    ap.add_argument("--w4-sel4-only", action="store_true", help="Only build compact ~205 MiB INT4_G128 DFlash2 + INT4 selector pack")
     args = ap.parse_args()
 
     model_dir = os.path.expanduser(args.model_dir)
     dflash2_dir = os.path.expanduser(args.dflash2_dir)
     out_dir = os.path.expanduser(args.out_dir)
     teacher_eval = os.path.expanduser(args.teacher_eval)
+
+    if args.w4_sel4_only:
+        pack_dflash2_w4(
+            dflash2_dir=dflash2_dir,
+            out_path=os.path.join(out_dir, "qwen4-dflash2-w4-sel4.q4x"),
+            fc_dtype="INT4_G128",
+            quant_selector=True,
+        )
+        return
 
     build_draft_vocab(
         model_dir=model_dir,
@@ -417,6 +444,12 @@ def main() -> None:
         dflash2_dir=dflash2_dir,
         out_path=os.path.join(out_dir, "qwen4-dflash2-w4.q4x"),
         fc_dtype="Q8_0",
+    )
+    pack_dflash2_w4(
+        dflash2_dir=dflash2_dir,
+        out_path=os.path.join(out_dir, "qwen4-dflash2-w4-sel4.q4x"),
+        fc_dtype="INT4_G128",
+        quant_selector=True,
     )
 
 

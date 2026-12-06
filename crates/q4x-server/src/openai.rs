@@ -164,7 +164,7 @@ pub async fn chat_completions(
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 8,
+        max_draft: 63,
     };
 
     let id = request_id("chatcmpl-");
@@ -630,7 +630,7 @@ pub async fn responses(
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 8,
+        max_draft: 63,
     };
 
     let resp_id = request_id("resp_");

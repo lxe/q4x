@@ -2145,39 +2145,70 @@ fn try_load_dflash2_selector(
         found
     };
 
-    let (proj_bytes, pred_bytes, succ_bytes, vocab_size): (&[u8], &[u8], &[u8], usize) =
-        if let Some(st) = &ext_st {
-            let (_, pb) = st.tensor_bytes("candidate_selector.hidden_projection.weight")?;
-            let (pm, prb) = st.tensor_bytes("candidate_selector.predecessor_codebook")?;
-            let (_, sub) = st.tensor_bytes("candidate_selector.successor_codebook")?;
-            (pb, prb, sub, pm.shape[0])
-        } else {
-            match src {
-                WeightSource::Q4x(q) => {
-                    let (_, pb) = q.tensor_bytes(&k_proj)?;
-                    let (pm, prb) = q.tensor_bytes(&k_pred)?;
-                    let (_, sub) = q.tensor_bytes(&k_succ)?;
-                    (pb, prb, sub, pm.shape[0])
-                }
-                WeightSource::Bf16St(st) => {
-                    let (_, pb) = st.tensor_bytes(&k_proj)?;
-                    let (pm, prb) = st.tensor_bytes(&k_pred)?;
-                    let (_, sub) = st.tensor_bytes(&k_succ)?;
-                    (pb, prb, sub, pm.shape[0])
-                }
+    let (proj_bytes, pred_bytes, succ_bytes, vocab_size, pred_is_i4, succ_is_i4): (
+        &[u8],
+        &[u8],
+        &[u8],
+        usize,
+        bool,
+        bool,
+    ) = if let Some(st) = &ext_st {
+        let (_, pb) = st.tensor_bytes("candidate_selector.hidden_projection.weight")?;
+        let (pm, prb) = st.tensor_bytes("candidate_selector.predecessor_codebook")?;
+        let (_, sub) = st.tensor_bytes("candidate_selector.successor_codebook")?;
+        (pb, prb, sub, pm.shape[0], false, false)
+    } else {
+        match src {
+            WeightSource::Q4x(q) => {
+                let (_, pb) = q.tensor_bytes(&k_proj)?;
+                let (pm, prb) = q.tensor_bytes(&k_pred)?;
+                let (sm, sub) = q.tensor_bytes(&k_succ)?;
+                (
+                    pb,
+                    prb,
+                    sub,
+                    pm.shape[0],
+                    pm.dtype == DType::Int4G128,
+                    sm.dtype == DType::Int4G128,
+                )
             }
-        };
+            WeightSource::Bf16St(st) => {
+                let (_, pb) = st.tensor_bytes(&k_proj)?;
+                let (pm, prb) = st.tensor_bytes(&k_pred)?;
+                let (_, sub) = st.tensor_bytes(&k_succ)?;
+                (pb, prb, sub, pm.shape[0], false, false)
+            }
+        }
+    };
 
     let hidden_proj = gpu0.upload(proj_bytes)?;
-    let quant_k = gpu0.kernel("df2_quantize_int4_g128")?;
-    // Stream in 32K-row chunks (~16 MB temp staging) so peak VRAM during quantization stays tiny!
-    let chunk_rows = 32768usize.min(vocab_size);
-    let stage = gpu0.alloc(chunk_rows * rank * 2)?;
-    let (pred_qwords, pred_scales) =
-        upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, pred_bytes, vocab_size, rank)?;
-    let (succ_qwords, succ_scales) =
-        upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, succ_bytes, vocab_size, rank)?;
-    drop(stage);
+    let (pred_qwords, pred_scales, succ_qwords, succ_scales) = if pred_is_i4 && succ_is_i4 {
+        let q_bytes = vocab_size * (rank / 2);
+        let s_bytes = vocab_size * (rank / 128) * 2;
+        if pred_bytes.len() < q_bytes + s_bytes || succ_bytes.len() < q_bytes + s_bytes {
+            bail!(
+                "pre-quantized INT4_G128 DFlash2 selector codebook truncated (need {} B)",
+                q_bytes + s_bytes
+            );
+        }
+        (
+            gpu0.upload(&pred_bytes[..q_bytes])?,
+            gpu0.upload(&pred_bytes[q_bytes..q_bytes + s_bytes])?,
+            gpu0.upload(&succ_bytes[..q_bytes])?,
+            gpu0.upload(&succ_bytes[q_bytes..q_bytes + s_bytes])?,
+        )
+    } else {
+        let quant_k = gpu0.kernel("df2_quantize_int4_g128")?;
+        // Stream in 32K-row chunks (~16 MB temp staging) so peak VRAM during quantization stays tiny!
+        let chunk_rows = 32768usize.min(vocab_size);
+        let stage = gpu0.alloc(chunk_rows * rank * 2)?;
+        let (pq, ps) =
+            upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, pred_bytes, vocab_size, rank)?;
+        let (sq, ss) =
+            upload_codebook_int4_g128(gpu0, quant_k, &stage, chunk_rows, succ_bytes, vocab_size, rank)?;
+        drop(stage);
+        (pq, ps, sq, ss)
+    };
 
     let vram_mb = (hidden_proj.bytes
         + pred_qwords.bytes

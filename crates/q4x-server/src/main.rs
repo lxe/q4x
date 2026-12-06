@@ -260,7 +260,7 @@ enum Cmd {
         #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
         spec: CliSpecMode,
         /// Maximum draft tokens per speculative step.
-        #[arg(long, default_value_t = 8)]
+        #[arg(long, default_value_t = 63)]
         max_draft: usize,
         /// Number of timed runs to average.
         #[arg(long, default_value_t = 1)]
@@ -477,7 +477,7 @@ async fn main() -> Result<()> {
                         .context("`--model <PATH>` is required when not using `--mock`")?;
                     let tok_dir = resolve_tokenizer_dir(ple.as_deref(), Some(&model_path))
                         .context("could not locate Qwen4 tokenizer directory (pass `--ple <HF_DIR>`)")?;
-                    let tokenizer = q4x_core::tokenizer::Qwen4Tokenizer::from_dir(&tok_dir)?;
+                    let tokenizer = Arc::new(q4x_core::tokenizer::Qwen4Tokenizer::from_dir(&tok_dir)?);
                     tracing::info!(
                         dir = %tok_dir.display(),
                         vocab_size = tokenizer.vocab_size,
@@ -504,6 +504,7 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        tokenizer: Some(tokenizer.clone()),
                     };
                     tracing::info!(
                         model = %opts.model_path.display(),
@@ -514,7 +515,7 @@ async fn main() -> Result<()> {
                     );
                     let handle =
                         EngineHandle::spawn(move || CudaEngine::load(opts), cache_cfg, fp)?;
-                    (handle, Arc::new(tokenizer))
+                    (handle, tokenizer as Arc<dyn ChatTokenizer>)
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
@@ -625,6 +626,7 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        tokenizer: None,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
@@ -704,6 +706,9 @@ async fn main() -> Result<()> {
                     } else {
                         None
                     };
+                    let bench_tok = resolve_tokenizer_dir(ple.as_deref(), Some(&model_path))
+                        .and_then(|d| q4x_core::tokenizer::Qwen4Tokenizer::from_dir(&d).ok())
+                        .map(Arc::new);
                     let opts = CudaEngineOptions {
                         model_path,
                         ple_dir: ple,
@@ -720,6 +725,7 @@ async fn main() -> Result<()> {
                         loop_dir,
                         loop_depth,
                         loop_cd_omega,
+                        tokenizer: bench_tok,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_bench(&mut eng, &bcfg)?;
