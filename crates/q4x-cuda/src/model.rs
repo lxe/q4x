@@ -1006,13 +1006,15 @@ pub struct Q4xEngine {
     embed_stage: HostBuf,
     ple_stage: HostBuf,
     pos_stage: HostBuf,
+    /// Pinned host staging buffer for coalesced single-sync D2H of sampler top-K probs/ids!
+    samp_stage: HostBuf,
     /// Mapped host u32 flag signaled by `gpu0.side` once async Layer-1 PLE H2D finishes (overlapped with Layer 0!)
     #[allow(dead_code)]
     ple_ready_flag: HostBuf,
     /// Event on `gpu0.side` signaling completion of overlapped `commit_gdn_ple_replay_batched`
     rb_done_evt: Event,
     rb_pending: bool,
-    /// If GPU1's target graph was pre-launched during DFlash2 drafting, holds its `(t_len, use_sparse, lm_mode, lm_head_idx)` key!
+    /// If GPU1's target graph was pre-launched during DFlash2/MTP drafting, holds its `(t_len, use_sparse, lm_mode, lm_head_idx)` key!
     prelaunched_g1: Option<(usize, bool, u8, usize)>,
     /// Zero-initialized 4-byte device counter on GPU0 for 8-CTA `router_topk8_publish_t8_inline`
     route_done_cnt: Buf,
@@ -1024,10 +1026,21 @@ pub struct Q4xEngine {
     /// exact boundary token into `mtp_qsa` when a resumed turn prefills a new prompt suffix.
     mtp_pending_streams: Option<Vec<u8>>,
     profile: bool,
+    spec_profile: bool,
     profile_steps: usize,
     use_graphs: bool,
+    use_mtp_graphs: bool,
+    mtp_cap: usize,
+    mtp_tau: f32,
+    mtp_stoch_tau: f32,
+    mtp_greedy_draft: bool,
+    no_suffix: bool,
     graphs: HashMap<(usize, bool, u8, usize), DualGraph>,
     df2_graphs: HashMap<(usize, usize, usize), GraphExec>,
+    /// 1-step Native MTP CUDA graphs keyed by `(use_sparse, lm_head_idx, mode, k_val, inv_temp_bits, top_p_bits)`.
+    mtp_graphs: HashMap<(bool, usize, u8, usize, u32, u32), GraphExec>,
+    /// Decode-path MTP KV-ingest CUDA graphs keyed by `sub` (`1..=7`, `streams_ptr == s0.streams.ptr`).
+    mtp_ingest_graphs: HashMap<usize, GraphExec>,
     /// Active LM head index: `0` = base checkpoint `lm_head`, `1..=N` = `weights.lm_head_overlays[i-1]`.
     active_lm_head_idx: usize,
     /// Active writer-projection overlay index (`-1` = none) and scale multiplier (`0.0` = none).
@@ -1465,11 +1478,30 @@ impl Q4xEngine {
         let embed_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
         let ple_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
         let pos_stage = HostBuf::new(64, false)?;
+        let samp_stage = HostBuf::new(verify_cap.max(128) * 64 * 8, false)?;
         let ple_ready_flag = HostBuf::new(64, true)?;
         let rb_done_evt = gpu0.event()?;
         let route_done_cnt = gpu0.alloc_zeroed(4)?;
         let profile = std::env::var_os("Q4X_PROFILE").is_some();
+        let spec_profile = profile || std::env::var_os("Q4X_SPEC_PROFILE").is_some();
         let use_graphs = !profile && std::env::var_os("Q4X_NO_GRAPH").is_none();
+        let use_mtp_graphs = use_graphs && std::env::var_os("Q4X_NO_MTP_GRAPH").is_none();
+        let mtp_cap: usize = std::env::var("Q4X_MTP_K")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(5)
+            .clamp(1, 7);
+        let mtp_tau: f32 = std::env::var("Q4X_MTP_TAU")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.25);
+        let mtp_stoch_tau: f32 = std::env::var("Q4X_MTP_STOCH_TAU")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.0);
+        let mtp_greedy_draft =
+            std::env::var("Q4X_MTP_GREEDY_DRAFT").ok().as_deref() == Some("1");
+        let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
 
         let suffix_drafter = SuffixDrafter::new(cfg.tokenizer.clone());
         let burst_drafter = BurstDrafter::new(cfg.tokenizer.clone());
@@ -1496,6 +1528,7 @@ impl Q4xEngine {
             embed_stage,
             ple_stage,
             pos_stage,
+            samp_stage,
             ple_ready_flag,
             rb_done_evt,
             rb_pending: false,
@@ -1506,10 +1539,19 @@ impl Q4xEngine {
             last_stream_row: 0,
             mtp_pending_streams: None,
             profile,
+            spec_profile,
             profile_steps: 0,
             use_graphs,
+            use_mtp_graphs,
+            mtp_cap,
+            mtp_tau,
+            mtp_stoch_tau,
+            mtp_greedy_draft,
+            no_suffix,
             graphs: HashMap::new(),
             df2_graphs: HashMap::new(),
+            mtp_graphs: HashMap::new(),
+            mtp_ingest_graphs: HashMap::new(),
             active_lm_head_idx: 0,
             active_writer_idx: -1,
             active_writer_scale: 0.0,
@@ -2072,7 +2114,7 @@ impl Q4xEngine {
         let mut normal_lookup_meta: Option<(BurstSource, usize, usize, usize)> = None;
 
         if max_k > 0 && self.burst_edit_active && self.cfg.spec_mode != SpecMode::None {
-            let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
+            let no_suffix = self.no_suffix;
             // 1a. Try high-confidence wide burst (16..=max_k drafts in one batched forward pass).
             if !no_suffix {
                 if let Some(bp) = self
@@ -2113,13 +2155,32 @@ impl Q4xEngine {
                             normal_lookup_meta = Some((ip.src, ip.pos, ip.match_len, 0));
                             draft = ip.draft;
                         } else {
-                            let mtp_cap: usize = std::env::var("Q4X_MTP_K")
-                                .ok()
-                                .and_then(|s| s.parse().ok())
-                                .unwrap_or(5)
-                                .clamp(1, 7);
-                            let (mtp_toks, mtp_dists) =
-                                self.draft_mtp(last_token, max_k.min(mtp_cap), params, rng_state)?;
+                            let k_mtp = max_k.min(self.mtp_cap);
+                            // Only pre-launch GPU1's target graph when `draft.len()` cannot be
+                            // extended post-MTP by `extend_neural_draft` (guaranteed M = k_mtp + 1).
+                            let exp_m = k_mtp + 1;
+                            let exp_sparse = (self.state.pos + exp_m) / QSA_POOL > 512;
+                            let prelaunch_key = if self.use_graphs
+                                && (no_suffix || k_mtp >= k_inline)
+                                && (1..=8).contains(&exp_m)
+                                && (graph_lm_mode <= 1 || !has_q80p)
+                            {
+                                Some((
+                                    exp_m,
+                                    exp_sparse,
+                                    if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
+                                    self.active_lm_head_idx,
+                                ))
+                            } else {
+                                None
+                            };
+                            let (mtp_toks, mtp_dists) = self.draft_mtp(
+                                last_token,
+                                k_mtp,
+                                params,
+                                rng_state,
+                                prelaunch_key,
+                            )?;
                             draft = mtp_toks;
                             draft_dists = mtp_dists;
                             // Hybrid edit-end handoff: if MTP finished a short edit hunk and
@@ -2254,7 +2315,7 @@ impl Q4xEngine {
                     }
                 }
                 SpecMode::Mtp => {
-                    let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
+                    let no_suffix = self.no_suffix;
                     let (cand, allow_wide) = if no_suffix {
                         (Vec::new(), false)
                     } else {
@@ -2273,13 +2334,29 @@ impl Q4xEngine {
                         draft.truncate(7);
                         used_suffix_drafter = true;
                     } else {
-                        let mtp_cap: usize = std::env::var("Q4X_MTP_K")
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .unwrap_or(5)
-                            .clamp(1, 7);
-                        let (mtp_toks, mtp_dists) =
-                            self.draft_mtp(last_token, max_k.min(mtp_cap), params, rng_state)?;
+                        let k_mtp = max_k.min(self.mtp_cap);
+                        let exp_m = k_mtp + 1;
+                        let exp_sparse = (self.state.pos + exp_m) / QSA_POOL > 512;
+                        let prelaunch_key = if self.use_graphs
+                            && (1..=8).contains(&exp_m)
+                            && (graph_lm_mode <= 1 || !has_q80p)
+                        {
+                            Some((
+                                exp_m,
+                                exp_sparse,
+                                if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
+                                self.active_lm_head_idx,
+                            ))
+                        } else {
+                            None
+                        };
+                        let (mtp_toks, mtp_dists) = self.draft_mtp(
+                            last_token,
+                            k_mtp,
+                            params,
+                            rng_state,
+                            prelaunch_key,
+                        )?;
                         draft = mtp_toks;
                         draft_dists = mtp_dists;
                     }
@@ -2409,8 +2486,16 @@ impl Q4xEngine {
                     ],
                 )?;
             }
-            let top_probs: Vec<f32> = self.gpu0.download(self.s0.samp_top_p.ptr, eff_m * k_val)?;
-            let top_ids: Vec<i32> = self.gpu0.download(self.s0.samp_top_i.ptr, eff_m * k_val)?;
+            let n_samp = eff_m * k_val;
+            let stage_f32 = self.samp_stage.as_mut_slice::<f32>();
+            self.gpu0
+                .dtoh_async(&mut stage_f32[..n_samp], self.s0.samp_top_p.ptr)?;
+            let stage_i32 = self.samp_stage.as_mut_slice::<i32>();
+            self.gpu0
+                .dtoh_async(&mut stage_i32[n_samp..2 * n_samp], self.s0.samp_top_i.ptr)?;
+            self.gpu0.sync()?;
+            let top_probs = &self.samp_stage.as_slice::<f32>()[..n_samp];
+            let top_ids = &self.samp_stage.as_slice::<i32>()[n_samp..2 * n_samp];
             let dd_opt = if draft_dists.is_empty() {
                 None
             } else {
@@ -2419,8 +2504,8 @@ impl Q4xEngine {
             let (em, acc) = lossless_verify_topk_stochastic(
                 eff_draft,
                 dd_opt,
-                &top_ids,
-                &top_probs,
+                top_ids,
+                top_probs,
                 k_val,
                 rng_state,
             );
@@ -2498,10 +2583,11 @@ impl Q4xEngine {
         }
         let rb_ms = t_rb.elapsed().as_secs_f64() * 1e3;
 
-        if self.profile && self.stats.spec_steps < 10 {
+        if self.spec_profile && (self.stats.spec_steps < 25 || self.stats.spec_steps % 50 == 0) {
             eprintln!(
-                "[Q4X_SPEC_PROFILE step={} M={m} active={eff_m}] total={:.2}ms | draft={draft_ms:.2}ms verify={verify_ms:.2}ms rollback={rb_ms:.2}ms | accepted={n_acc}/{} (+1 bonus={})",
+                "[Q4X_SPEC_PROFILE step={} pos={} M={m} active={eff_m} graph={ran_graph}] total={:.2}ms | draft={draft_ms:.2}ms verify={verify_ms:.2}ms rollback={rb_ms:.2}ms | accepted={n_acc}/{} (+1 bonus={})",
                 self.stats.spec_steps,
+                pos_before,
                 t0.elapsed().as_secs_f64() * 1e3,
                 eff_draft.len(),
                 emitted.len(),
@@ -3324,16 +3410,18 @@ impl Q4xEngine {
         // 2. Gather embed + PLE (~18 us total from pre-warmed mmap RAM) + pos0 and stage async H2D
         //    BEFORE `gpu0.launch_graph` (which occupies CPU for ~550 us submitting ~1,000 nodes even
         //    though GPU0 begins executing at +5 us — so post-launch PLE staging caused a 300 us wait!).
-        let mut emb_u16 = Vec::with_capacity(t_len * HIDDEN_DIM);
-        self.weights.host.gather_embed_bf16(tokens, &mut emb_u16)?;
-        self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()].copy_from_slice(&emb_u16);
+        let emb_elems = t_len * HIDDEN_DIM;
+        self.weights.host.gather_embed_bf16_into(
+            tokens,
+            &mut self.embed_stage.as_mut_slice::<u16>()[..emb_elems],
+        )?;
         let ps = self.pos_stage.as_mut_slice::<i32>();
         ps[0] = pos0 as i32;
         ps[1] = active_t.clamp(1, t_len) as i32;
 
         self.gpu0.htod_async(
             self.s0.embed_bf16.ptr,
-            &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
+            &self.embed_stage.as_slice::<u16>()[..emb_elems],
         )?;
         if self.weights.host.ple_is_q8 {
             let nbytes = self.weights.host.gather_ple_q8_raw(
@@ -9014,17 +9102,16 @@ impl Q4xEngine {
         Ok((out, verify_len))
     }
 
-    /// Fast KV-only ingestion into Native Qwen4 MTP's QSA KV cache from exact Layer-39 target streams!
-    /// Does NOT touch `self.s0.streams` and skips QSA attention + MTP MoE (takes <80 us for 4 tokens, ~2 ms for 512!).
-    fn mtp_ingest_kv(&mut self, next_tokens: &[u32], streams_ptr: u64, pos0: usize) -> Result<()> {
-        let mtp = match &self.weights.mtp {
-            Some(m) => m,
-            None => return Ok(()),
-        };
-        let mtp_st = match &self.state.mtp_qsa {
-            Some(s) => s,
-            None => return Ok(()),
-        };
+    /// Enqueue one `sub`-token Native MTP KV-only ingestion body (`pos_ptr != 0` for CUDA graph capture).
+    fn enqueue_mtp_ingest_kv_sub(
+        &self,
+        sub: usize,
+        st_in_ptr: u64,
+        pos0: usize,
+        pos_ptr: u64,
+    ) -> Result<()> {
+        let mtp = self.weights.mtp.as_ref().unwrap();
+        let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
         let qw = match &mtp.layer.attn {
             AttnWeights::Qsa(q) => q,
             _ => return Ok(()),
@@ -9033,191 +9120,195 @@ impl Q4xEngine {
         let theta = self.weights.cfg.text_config.rope_parameters.rope_theta as f32;
         let max_ctx = mtp_st.idx_raw_k.bytes / (QSA_IDX_HD * 2);
 
-        let mut off = 0usize;
-        while off < next_tokens.len() {
-            // Sub-batch at 64 so `4 * sub <= 256 == PREFILL_CHUNK` fits in `Scratch`!
-            let sub = (next_tokens.len() - off).min(64);
-            let toks = &next_tokens[off..off + sub];
-            let st_in_ptr = streams_ptr + (off * HC_DIM * 4) as u64;
-            let p0 = pos0 + off;
+        self.gpu0.launch(
+            self.k0.bf16_to_f32_vec,
+            (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.embed_bf16.ptr),
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::I((sub * HIDDEN_DIM) as i32),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.rmsnorm_f32_bf16w,
+            (sub as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::P(mtp.pre_fc_norm_emb.ptr),
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::F(eps),
+                Arg::F(1.0),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.hc_grouped_norm,
+            (sub as u32, 4, 1),
+            256,
+            0,
+            &[
+                Arg::P(st_in_ptr),
+                Arg::P(mtp.pre_fc_norm_hid.ptr),
+                Arg::P(self.s0.hc_normed.ptr),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::I(sub as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+                Arg::F(eps),
+            ],
+        )?;
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.fc_embedding,
+            self.s0.ple_emb_f32.ptr,
+            self.s0.ple_val.ptr,
+            sub,
+        )?;
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.fc_hidden,
+            self.s0.hc_normed.ptr,
+            self.s0.ple_key.ptr,
+            4 * sub,
+        )?;
+        self.gpu0.launch(
+            self.k0.mtp_add_emb_to_streams,
+            (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_key.ptr),
+                Arg::P(self.s0.ple_val.ptr),
+                Arg::I(sub as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )?;
 
-            let mut emb_u16 = Vec::with_capacity(sub * HIDDEN_DIM);
-            self.weights.host.gather_embed_bf16(toks, &mut emb_u16)?;
-            self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()].copy_from_slice(&emb_u16);
-            self.gpu0.htod_async(
-                self.s0.embed_bf16.ptr,
-                &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
-            )?;
-            self.gpu0.launch(
-                self.k0.bf16_to_f32_vec,
-                (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.embed_bf16.ptr),
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::I((sub * HIDDEN_DIM) as i32),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.rmsnorm_f32_bf16w,
-                (sub as u32, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::P(mtp.pre_fc_norm_emb.ptr),
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::F(eps),
-                    Arg::F(1.0),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.hc_grouped_norm,
-                (sub as u32, 4, 1),
-                256,
-                0,
-                &[
-                    Arg::P(st_in_ptr),
-                    Arg::P(mtp.pre_fc_norm_hid.ptr),
-                    Arg::P(self.s0.hc_normed.ptr),
-                    Arg::P(0),
-                    Arg::P(0),
-                    Arg::P(0),
-                    Arg::I(sub as i32),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::I(4),
-                    Arg::F(eps),
-                ],
-            )?;
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &mtp.fc_embedding,
-                self.s0.ple_emb_f32.ptr,
-                self.s0.ple_val.ptr,
-                sub,
-            )?;
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &mtp.fc_hidden,
-                self.s0.hc_normed.ptr,
-                self.s0.ple_key.ptr,
-                4 * sub,
-            )?;
-            self.gpu0.launch(
-                self.k0.mtp_add_emb_to_streams,
-                (((sub * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.ple_key.ptr),
-                    Arg::P(self.s0.ple_val.ptr),
-                    Arg::I(sub as i32),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::I(4),
-                ],
-            )?;
+        // Run MTP attn_hc on `s0.ple_key` -> `s0.mixed` (without touching `s0.streams`!)
+        let hc = &mtp.layer.attn_hc;
+        let hn = hc_norm_targets(&self.s0, hc, sub);
+        self.gpu0.launch(
+            self.k0.hc_grouped_norm,
+            (sub as u32, 4, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_key.ptr),
+                Arg::P(hc.hc_norm.ptr),
+                Arg::P(self.s0.hc_normed.ptr),
+                Arg::P(hn[0]),
+                Arg::P(hn[1]),
+                Arg::P(hn[2]),
+                Arg::I(sub as i32),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+                Arg::F(eps),
+            ],
+        )?;
+        Self::run_hc_mix_after_norm(&self.gpu0, &self.k0, &self.s0, hc, sub)?;
 
-            // Run MTP attn_hc on `s0.ple_key` -> `s0.mixed` (without touching `s0.streams`!)
-            let hc = &mtp.layer.attn_hc;
-            let hn = hc_norm_targets(&self.s0, hc, sub);
+        // Project ONLY K, V, and Indexer K -> populate `mtp_qsa` KV + Indexer cache!
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &qw.k_proj,
+            self.s0.mixed.ptr,
+            self.s0.qsa_k.ptr,
+            sub,
+        )?;
+        let k_is_q8 = matches!(qw.k_proj, WeightMat::Q8R { .. });
+        Self::run_linear_opt(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &qw.v_proj,
+            self.s0.mixed.ptr,
+            self.s0.qsa_v.ptr,
+            sub,
+            k_is_q8,
+        )?;
+        Self::run_bf16_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            qw.idx_qk_proj.ptr,
+            640,
+            HIDDEN_DIM,
+            self.s0.mixed.ptr,
+            self.s0.qsa_idx_qk.ptr,
+            sub,
+        )?;
+        self.gpu0.launch(
+            self.k0.qsa_append_kv,
+            (sub as u32, QSA_NKV as u32, 1),
+            QSA_HD as u32,
+            0,
+            &[
+                Arg::P(self.s0.qsa_k.ptr),
+                Arg::P(self.s0.qsa_v.ptr),
+                Arg::P(qw.k_norm.ptr),
+                Arg::P(mtp_st.k_cache.ptr),
+                Arg::P(mtp_st.v_cache.ptr),
+                Arg::P(mtp_st.k_scales.ptr),
+                Arg::P(mtp_st.v_scales.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::I(max_ctx as i32),
+                Arg::I(mtp_st.kv_mode.as_i32()),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.qsa_indexer_prep_qk,
+            (sub as u32, 5, 1),
+            QSA_IDX_HD as u32,
+            0,
+            &[
+                Arg::P(self.s0.qsa_idx_qk.ptr),
+                Arg::P(qw.idx_q_ln.ptr),
+                Arg::P(self.s0.qsa_idx_q.ptr),
+                Arg::P(mtp_st.idx_raw_k.ptr),
+                Arg::I(pos0 as i32),
+                Arg::P(pos_ptr),
+                Arg::I(max_ctx as i32),
+                Arg::F(theta),
+                Arg::F(eps),
+            ],
+        )?;
+        if pos_ptr != 0 {
+            let max_pool_blocks = (sub + QSA_POOL - 1) / QSA_POOL;
             self.gpu0.launch(
-                self.k0.hc_grouped_norm,
-                (sub as u32, 4, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.ple_key.ptr),
-                    Arg::P(hc.hc_norm.ptr),
-                    Arg::P(self.s0.hc_normed.ptr),
-                    Arg::P(hn[0]),
-                    Arg::P(hn[1]),
-                    Arg::P(hn[2]),
-                    Arg::I(sub as i32),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::I(4),
-                    Arg::F(eps),
-                ],
-            )?;
-            Self::run_hc_mix_after_norm(&self.gpu0, &self.k0, &self.s0, hc, sub)?;
-
-            // Project ONLY K, V, and Indexer K -> populate `mtp_qsa` KV + Indexer cache!
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &qw.k_proj,
-                self.s0.mixed.ptr,
-                self.s0.qsa_k.ptr,
-                sub,
-            )?;
-            let k_is_q8 = matches!(qw.k_proj, WeightMat::Q8R { .. });
-            Self::run_linear_opt(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &qw.v_proj,
-                self.s0.mixed.ptr,
-                self.s0.qsa_v.ptr,
-                sub,
-                k_is_q8,
-            )?;
-            Self::run_bf16_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                qw.idx_qk_proj.ptr,
-                640,
-                HIDDEN_DIM,
-                self.s0.mixed.ptr,
-                self.s0.qsa_idx_qk.ptr,
-                sub,
-            )?;
-            self.gpu0.launch(
-                self.k0.qsa_append_kv,
-                (sub as u32, QSA_NKV as u32, 1),
-                QSA_HD as u32,
-                0,
-                &[
-                    Arg::P(self.s0.qsa_k.ptr),
-                    Arg::P(self.s0.qsa_v.ptr),
-                    Arg::P(qw.k_norm.ptr),
-                    Arg::P(mtp_st.k_cache.ptr),
-                    Arg::P(mtp_st.v_cache.ptr),
-                    Arg::P(mtp_st.k_scales.ptr),
-                    Arg::P(mtp_st.v_scales.ptr),
-                    Arg::I(p0 as i32),
-                    Arg::P(0),
-                    Arg::I(max_ctx as i32),
-                    Arg::I(mtp_st.kv_mode.as_i32()),
-                    Arg::F(theta),
-                    Arg::F(eps),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.qsa_indexer_prep_qk,
-                (sub as u32, 5, 1),
+                self.k0.qsa_indexer_pool_blocks,
+                (max_pool_blocks as u32, 1, 1),
                 QSA_IDX_HD as u32,
                 0,
                 &[
-                    Arg::P(self.s0.qsa_idx_qk.ptr),
-                    Arg::P(qw.idx_q_ln.ptr),
-                    Arg::P(self.s0.qsa_idx_q.ptr),
                     Arg::P(mtp_st.idx_raw_k.ptr),
-                    Arg::I(p0 as i32),
-                    Arg::P(0),
-                    Arg::I(max_ctx as i32),
+                    Arg::P(qw.idx_k_ln.ptr),
+                    Arg::P(mtp_st.idx_pooled_k.ptr),
+                    Arg::I(0),
+                    Arg::P(pos_ptr),
+                    Arg::I(sub as i32),
                     Arg::F(theta),
                     Arg::F(eps),
                 ],
             )?;
-            let b_start = p0 / QSA_POOL;
-            let b_end = (p0 + sub) / QSA_POOL;
+        } else {
+            let b_start = pos0 / QSA_POOL;
+            let b_end = (pos0 + sub) / QSA_POOL;
             if b_end > b_start {
                 self.gpu0.launch(
                     self.k0.qsa_indexer_pool_blocks,
@@ -9236,13 +9327,402 @@ impl Q4xEngine {
                     ],
                 )?;
             }
+        }
+        Ok(())
+    }
+
+    /// Fast KV-only ingestion into Native Qwen4 MTP's QSA KV cache from exact Layer-39 target streams!
+    /// Uses per-length CUDA Graphs for decode (`1..=7` tokens) and 512-token sub-batches for prefill!
+    fn mtp_ingest_kv(&mut self, next_tokens: &[u32], streams_ptr: u64, pos0: usize) -> Result<()> {
+        if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || next_tokens.is_empty() {
+            return Ok(());
+        }
+        if !matches!(
+            self.weights.mtp.as_ref().unwrap().layer.attn,
+            AttnWeights::Qsa(_)
+        ) {
+            return Ok(());
+        }
+
+        // Fast CUDA-graphed decode ingest (`1..=7` accepted tokens from `s0.streams`).
+        let sub_dec = next_tokens.len();
+        if self.use_mtp_graphs && (1..=7).contains(&sub_dec) && streams_ptr == self.s0.streams.ptr {
+            if !self.mtp_ingest_graphs.contains_key(&sub_dec) {
+                self.sync_pending_rollback()?;
+                self.gpu0.sync()?;
+                let cap_res: Result<GraphExec> = (|| {
+                    self.gpu0.begin_capture()?;
+                    self.enqueue_mtp_ingest_kv_sub(
+                        sub_dec,
+                        self.s0.streams.ptr,
+                        0,
+                        self.s0.pos_dev.ptr,
+                    )?;
+                    self.gpu0.end_capture()
+                })();
+                match cap_res {
+                    Ok(g) => {
+                        self.mtp_ingest_graphs.insert(sub_dec, g);
+                    }
+                    Err(e) => {
+                        self.gpu0.abort_capture();
+                        eprintln!(
+                            "[q4x-cuda] MTP ingest CUDA graph capture unavailable ({e}); using eager"
+                        );
+                        self.use_mtp_graphs = false;
+                    }
+                }
+            }
+            if let Some(g) = self.mtp_ingest_graphs.get(&sub_dec) {
+                // Use disjoint pinned slices (`embed_stage[9..16]`, `pos_stage[10..12]`) so an
+                // asynchronous `mtp_ingest_kv` at the end of `spec_step` can never race with the
+                // immediately following `draft_mtp` or `try_run_graph_step` H2D staging!
+                let emb_off = 9 * HIDDEN_DIM;
+                let emb_elems = sub_dec * HIDDEN_DIM;
+                self.weights.host.gather_embed_bf16_into(
+                    next_tokens,
+                    &mut self.embed_stage.as_mut_slice::<u16>()[emb_off..emb_off + emb_elems],
+                )?;
+                self.gpu0.htod_async(
+                    self.s0.embed_bf16.ptr,
+                    &self.embed_stage.as_slice::<u16>()[emb_off..emb_off + emb_elems],
+                )?;
+                let ps = self.pos_stage.as_mut_slice::<i32>();
+                ps[10] = pos0 as i32;
+                ps[11] = sub_dec as i32;
+                self.gpu0
+                    .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[10..12])?;
+                self.gpu0.launch_graph(g)?;
+                self.state.mtp_kv_pos = (pos0 + sub_dec).max(self.state.mtp_kv_pos);
+                return Ok(());
+            }
+        }
+
+        let mut off = 0usize;
+        while off < next_tokens.len() {
+            // Sub-batch at 512 so `4 * sub <= 2048 == PREFILL_CHUNK` fits in `Scratch` (8x fewer launches)!
+            let sub = (next_tokens.len() - off).min(512);
+            let toks = &next_tokens[off..off + sub];
+            let st_in_ptr = streams_ptr + (off * HC_DIM * 4) as u64;
+            let p0 = pos0 + off;
+            let emb_elems = sub * HIDDEN_DIM;
+            self.weights.host.gather_embed_bf16_into(
+                toks,
+                &mut self.embed_stage.as_mut_slice::<u16>()[..emb_elems],
+            )?;
+            self.gpu0.htod_async(
+                self.s0.embed_bf16.ptr,
+                &self.embed_stage.as_slice::<u16>()[..emb_elems],
+            )?;
+            self.enqueue_mtp_ingest_kv_sub(sub, st_in_ptr, p0, 0)?;
             off += sub;
         }
         self.state.mtp_kv_pos = (pos0 + next_tokens.len()).max(self.state.mtp_kv_pos);
         Ok(())
     }
 
-    /// Native Qwen4 MTP autoregressive drafter (`k_draft <= 7`):
+    fn mtp_uses_draft_vocab(&self) -> bool {
+        if self.weights.draft_vocab_ids.is_some() && self.active_draft_lm_head().is_some() {
+            return true;
+        }
+        self.weights.draft_vocab_ids.is_some()
+            && self.weights.draft_vocab_dev.is_some()
+            && matches!(self.active_lm_head(), LmHeadMat::Dense(WeightMat::Q8R { .. }))
+    }
+
+    /// Enqueue one 1-token Native MTP draft step (graph-capturable when `pos_ptr != 0`).
+    /// In stochastic mode, writes `[probs[0..k_val], ids[0..k_val]]` contiguously into `s0.samp_top_p`
+    /// so the caller downloads both in ONE pinned `dtoh_async` + `sync`.
+    #[allow(clippy::too_many_arguments)]
+    fn enqueue_draft_mtp_step(
+        &self,
+        pos0: usize,
+        pos_ptr: u64,
+        force_sparse: Option<bool>,
+        use_stochastic: bool,
+        k_val: usize,
+        inv_temp: f32,
+        top_p: f32,
+    ) -> Result<()> {
+        let mtp = self.weights.mtp.as_ref().unwrap();
+        let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
+        let theta = self.weights.cfg.text_config.rope_parameters.rope_theta as f32;
+
+        self.gpu0.launch(
+            self.k0.bf16_to_f32_vec,
+            ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.embed_bf16.ptr),
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+            ],
+        )?;
+        // Norm emb & norm hidden streams
+        self.gpu0.launch(
+            self.k0.rmsnorm_f32_bf16w,
+            (1, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::P(mtp.pre_fc_norm_emb.ptr),
+                Arg::P(self.s0.ple_emb_f32.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::F(eps),
+                Arg::F(1.0),
+            ],
+        )?;
+        self.gpu0.launch(
+            self.k0.hc_grouped_norm,
+            (1, 4, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_key.ptr),
+                Arg::P(mtp.pre_fc_norm_hid.ptr),
+                Arg::P(self.s0.hc_normed.ptr),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::P(0),
+                Arg::I(1),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+                Arg::F(eps),
+            ],
+        )?;
+        // Project emb -> ple_val [1, 2048] and each of 4 streams -> streams [4, 2048]
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.fc_embedding,
+            self.s0.ple_emb_f32.ptr,
+            self.s0.ple_val.ptr,
+            1,
+        )?;
+        Self::run_linear(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.fc_hidden,
+            self.s0.hc_normed.ptr,
+            self.s0.streams.ptr,
+            4,
+        )?;
+        self.gpu0.launch(
+            self.k0.mtp_add_emb_to_streams,
+            ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.streams.ptr),
+                Arg::P(self.s0.ple_val.ptr),
+                Arg::I(1),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )?;
+
+        // Run MTP layer (QSA + MoE)
+        let mtp_attn_q8 =
+            Self::run_hc_mix_opt(&self.gpu0, &self.k0, &self.s0, &mtp.layer.attn_hc, 1, eps, true)?;
+        if let AttnWeights::Qsa(qw) = &mtp.layer.attn {
+            Self::run_qsa(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                qw,
+                mtp_st,
+                pos0,
+                pos_ptr,
+                force_sparse,
+                1,
+                theta,
+                eps,
+                mtp_attn_q8,
+            )?;
+        }
+        let mtp_mlp_q8 = Self::run_hc_combine_and_mix_opt(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.layer.mlp_hc,
+            1,
+            eps,
+            true,
+        )?;
+        self.gpu0.launch(
+            self.k0.gemv_bf16_aux1_k2048,
+            (((256 + 1) as u32).div_ceil(4), 1, 1),
+            128,
+            0,
+            &[
+                Arg::P(mtp.layer.router_gate.ptr),
+                Arg::P(self.s0.router_logits.ptr),
+                Arg::I(256),
+                Arg::P(mtp.layer.shared.gate_scalar.ptr),
+                Arg::P(self.s0.sh_scalar.ptr),
+                Arg::P(self.s0.mixed.ptr),
+                Arg::I(1),
+            ],
+        )?;
+        Self::run_moe_single_gpu(
+            &self.gpu0,
+            &self.k0,
+            &self.s0,
+            &mtp.layer,
+            false,
+            1,
+            None,
+            eps,
+            mtp_mlp_q8,
+            1,
+            0,
+            0,
+        )?;
+
+        // Save pre-mixer streams for next MTP step (async D2D node inside CUDA graph!)
+        self.gpu0
+            .dtod(self.s0.ple_key.ptr, self.s0.streams.ptr, HC_DIM * 4)?;
+
+        // Final MTP mixer -> 40K draft head (6x faster!) or full lm_head
+        Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &mtp.final_hc, 1, eps)?;
+        let n_vocab: usize = if let (Some(ids), Some(draft_head)) = (
+            &self.weights.draft_vocab_ids,
+            self.active_draft_lm_head(),
+        ) {
+            Self::run_linear(
+                &self.gpu0,
+                &self.k0,
+                &self.s0,
+                draft_head,
+                self.s0.mixed.ptr,
+                self.s0.df2_draft_logits.ptr,
+                1,
+            )?;
+            ids.len()
+        } else if let (Some(ids), Some(dev), LmHeadMat::Dense(WeightMat::Q8R { qs, d, cols, .. })) =
+            (
+                &self.weights.draft_vocab_ids,
+                &self.weights.draft_vocab_dev,
+                self.active_lm_head(),
+            )
+        {
+            let nv = ids.len();
+            let nb = *cols / 32;
+            self.gpu0.launch(
+                self.k0.quantize_f32_to_q8,
+                ((nb as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.mixed.ptr),
+                    Arg::P(self.s0.act_q8.ptr),
+                    Arg::P(self.s0.act_d8.ptr),
+                    Arg::I(1),
+                    Arg::I(*cols as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.gemv_q8r_subset_dp4a,
+                ((nv as u32).div_ceil(4), 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(qs.ptr),
+                    Arg::P(d.ptr),
+                    Arg::P(dev.ptr),
+                    Arg::P(self.s0.act_q8.ptr),
+                    Arg::P(self.s0.act_d8.ptr),
+                    Arg::P(self.s0.df2_draft_logits.ptr),
+                    Arg::I(nv as i32),
+                    Arg::I(*cols as i32),
+                    Arg::I(1),
+                    Arg::I(*cols as i32),
+                    Arg::I(nv as i32),
+                ],
+            )?;
+            nv
+        } else {
+            self.run_lm_head_full_logits(
+                self.s0.mixed.ptr,
+                self.s0.df2_draft_logits.ptr,
+                1,
+                false,
+            )?;
+            self.vocab_size()
+        };
+
+        if use_stochastic {
+            self.gpu0.launch(
+                self.k0.sampler_topk_p1,
+                (64, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_draft_logits.ptr),
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::I(n_vocab as i32),
+                    Arg::I(k_val as i32),
+                ],
+            )?;
+            // Pack `probs[0..k_val]` and `ids[0..k_val]` contiguously in `samp_top_p[0..2*k_val]`
+            // for ONE single pinned D2H round-trip per MTP step!
+            let packed_ids_ptr = self.s0.samp_top_p.ptr + (k_val * 4) as u64;
+            self.gpu0.launch(
+                self.k0.sampler_topk_p2,
+                (1, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.samp_part_v.ptr),
+                    Arg::P(self.s0.samp_part_i.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(self.s0.samp_top_p.ptr),
+                    Arg::P(packed_ids_ptr),
+                    Arg::I(k_val as i32),
+                    Arg::F(inv_temp),
+                    Arg::F(top_p),
+                ],
+            )?;
+        } else {
+            let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_conf_p1,
+                (128, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.df2_draft_logits.ptr),
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(block_sum_ptr),
+                    Arg::I(n_vocab as i32),
+                ],
+            )?;
+            self.gpu0.launch(
+                self.k0.sampler_argmax_conf_p2,
+                (1, 1, 1),
+                128,
+                0,
+                &[
+                    Arg::P(self.s0.samp_bv.ptr),
+                    Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(block_sum_ptr),
+                    Arg::P(self.s0.samp_tok.ptr),
+                    Arg::I(128),
+                ],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Native Qwen4 MTP autoregressive drafter (`k_draft <= 7`, CUDA-graphed per step with single pinned D2H!):
     /// - When `T <= 1e-6` (greedy): single-pass online-softmax argmax + cumulative confidence early-stop.
     /// - When `T > 1e-6` (stochastic, e.g. `thinking: medium` at `T=1.0`): exact temperature-matched
     ///   top-K/top-P stochastic drafting (`d_i ~ q_T`, returning `q_i` for lossless Leviathan et al.
@@ -9253,20 +9733,14 @@ impl Q4xEngine {
         k_draft: usize,
         params: &SamplerParams,
         rng_state: &mut u64,
+        prelaunch_g1_key: Option<(usize, bool, u8, usize)>,
     ) -> Result<(Vec<u32>, Vec<Option<Vec<(u32, f32)>>>)> {
         if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || k_draft == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
         self.mtp_pending_streams = None;
-        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
-        let theta = self.weights.cfg.text_config.rope_parameters.rope_theta as f32;
-        let conf_tau: f32 = std::env::var("Q4X_MTP_TAU")
-            .ok()
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0.25);
-        let force_greedy_draft =
-            std::env::var("Q4X_MTP_GREEDY_DRAFT").ok().as_deref() == Some("1");
-        let use_stochastic = !force_greedy_draft
+        let conf_tau = self.mtp_tau;
+        let use_stochastic = !self.mtp_greedy_draft
             && params.temperature > 1e-6
             && (params.top_k == 0 || params.top_k <= 64);
         let k_val = if params.top_k == 0 {
@@ -9274,6 +9748,13 @@ impl Q4xEngine {
         } else {
             params.top_k.min(64)
         };
+        let inv_temp = if use_stochastic {
+            1.0 / params.temperature
+        } else {
+            0.0
+        };
+        let top_p = params.top_p;
+        let uses_sub_map = self.mtp_uses_draft_vocab();
         let mut drafts = Vec::with_capacity(k_draft);
         let mut draft_dists: Vec<Option<Vec<(u32, f32)>>> = Vec::with_capacity(k_draft);
         let mut cur_tok = anchor_token;
@@ -9281,244 +9762,130 @@ impl Q4xEngine {
 
         // Clone last accepted target streams (`s0.streams` row `last_stream_row`) into `s0.ple_key`!
         let src_streams_ptr = self.s0.streams.ptr + (self.last_stream_row * HC_DIM * 4) as u64;
-        self.gpu0.dtod(self.s0.ple_key.ptr, src_streams_ptr, HC_DIM * 4)?;
+        self.gpu0
+            .dtod(self.s0.ple_key.ptr, src_streams_ptr, HC_DIM * 4)?;
 
         for step in 0..k_draft {
-            let mtp = self.weights.mtp.as_ref().unwrap();
-            let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
-            let mut emb_u16 = Vec::with_capacity(HIDDEN_DIM);
-            self.weights.host.gather_embed_bf16(&[cur_tok], &mut emb_u16)?;
-            self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()].copy_from_slice(&emb_u16);
+            let mtp_pos = self.state.pos.saturating_sub(1) + step;
+            let step_sparse = (mtp_pos + 1) / QSA_POOL > 512;
+
+            // Zero-alloc gather of 1 BF16 embedding straight into disjoint pinned slice `embed_stage[8..9]` -> async H2D!
+            let emb_off = 8 * HIDDEN_DIM;
+            self.weights.host.gather_embed_bf16_into(
+                &[cur_tok],
+                &mut self.embed_stage.as_mut_slice::<u16>()[emb_off..emb_off + HIDDEN_DIM],
+            )?;
             self.gpu0.htod_async(
                 self.s0.embed_bf16.ptr,
-                &self.embed_stage.as_slice::<u16>()[..emb_u16.len()],
-            )?;
-            self.gpu0.launch(
-                self.k0.bf16_to_f32_vec,
-                ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.embed_bf16.ptr),
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::I(HIDDEN_DIM as i32),
-                ],
-            )?;
-            // Norm emb & norm hidden streams
-            self.gpu0.launch(
-                self.k0.rmsnorm_f32_bf16w,
-                (1, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::P(mtp.pre_fc_norm_emb.ptr),
-                    Arg::P(self.s0.ple_emb_f32.ptr),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::F(eps),
-                    Arg::F(1.0),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.hc_grouped_norm,
-                (1, 4, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.ple_key.ptr),
-                    Arg::P(mtp.pre_fc_norm_hid.ptr),
-                    Arg::P(self.s0.hc_normed.ptr),
-                    Arg::P(0),
-                    Arg::P(0),
-                    Arg::P(0),
-                    Arg::I(1),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::I(4),
-                    Arg::F(eps),
-                ],
-            )?;
-            // Project emb -> ple_val [1, 2048] and each of 4 streams -> streams [4, 2048]
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &mtp.fc_embedding,
-                self.s0.ple_emb_f32.ptr,
-                self.s0.ple_val.ptr,
-                1,
-            )?;
-            Self::run_linear(
-                &self.gpu0,
-                &self.k0,
-                &self.s0,
-                &mtp.fc_hidden,
-                self.s0.hc_normed.ptr,
-                self.s0.streams.ptr,
-                4,
-            )?;
-            self.gpu0.launch(
-                self.k0.mtp_add_emb_to_streams,
-                ((HIDDEN_DIM as u32).div_ceil(256), 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.streams.ptr),
-                    Arg::P(self.s0.ple_val.ptr),
-                    Arg::I(1),
-                    Arg::I(HIDDEN_DIM as i32),
-                    Arg::I(4),
-                ],
+                &self.embed_stage.as_slice::<u16>()[emb_off..emb_off + HIDDEN_DIM],
             )?;
 
-            // Run MTP layer (QSA + MoE)
-            let mtp_attn_q8 = Self::run_hc_mix_opt(&self.gpu0, &self.k0, &self.s0, &mtp.layer.attn_hc, 1, eps, true)?;
-            if let AttnWeights::Qsa(qw) = &mtp.layer.attn {
-                Self::run_qsa(
-                    &self.gpu0,
-                    &self.k0,
-                    &self.s0,
-                    qw,
-                    mtp_st,
-                    self.state.pos.saturating_sub(1) + step,
+            let mut ran_graph = false;
+            if self.use_mtp_graphs {
+                let key = (
+                    step_sparse,
+                    self.active_lm_head_idx,
+                    if use_stochastic { 1u8 } else { 0u8 },
+                    if use_stochastic { k_val } else { 0 },
+                    if use_stochastic { inv_temp.to_bits() } else { 0 },
+                    if use_stochastic { top_p.to_bits() } else { 0 },
+                );
+                if !self.mtp_graphs.contains_key(&key) {
+                    if self.mtp_graphs.len() >= 32 {
+                        self.mtp_graphs.clear();
+                    }
+                    self.sync_pending_rollback()?;
+                    self.gpu0.sync()?;
+                    let cap_res: Result<GraphExec> = (|| {
+                        self.gpu0.begin_capture()?;
+                        self.enqueue_draft_mtp_step(
+                            0,
+                            self.s0.pos_dev.ptr,
+                            Some(step_sparse),
+                            use_stochastic,
+                            k_val,
+                            inv_temp,
+                            top_p,
+                        )?;
+                        self.gpu0.end_capture()
+                    })();
+                    match cap_res {
+                        Ok(g) => {
+                            self.mtp_graphs.insert(key, g);
+                        }
+                        Err(e) => {
+                            self.gpu0.abort_capture();
+                            eprintln!(
+                                "[q4x-cuda] MTP draft CUDA graph capture unavailable ({e}); using eager"
+                            );
+                            self.use_mtp_graphs = false;
+                        }
+                    }
+                }
+                if let Some(g) = self.mtp_graphs.get(&key) {
+                    let ps = self.pos_stage.as_mut_slice::<i32>();
+                    ps[8] = mtp_pos as i32;
+                    ps[9] = 1;
+                    self.gpu0.htod_async(
+                        self.s0.pos_dev.ptr,
+                        &self.pos_stage.as_slice::<i32>()[8..10],
+                    )?;
+                    self.gpu0.launch_graph(g)?;
+                    ran_graph = true;
+                    // On the final fixed-length stochastic MTP step, pre-launch GPU1's target
+                    // CUDA graph right now while GPU0 is busy executing this MTP step (~450 us),
+                    // hiding ~240 us of GPU1 launch latency completely off the critical path!
+                    if use_stochastic && step + 1 == k_draft {
+                        if let Some(g1_key) = prelaunch_g1_key {
+                            if self.s1_full.is_none() && self.prelaunched_g1.is_none() {
+                                if let (Some(g1), Some(dg)) = (&self.gpu1, self.graphs.get(&g1_key))
+                                {
+                                    if let Some(ge1) = &dg.g1 {
+                                        g1.launch_graph(ge1)?;
+                                        self.prelaunched_g1 = Some(g1_key);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if !ran_graph {
+                self.enqueue_draft_mtp_step(
+                    mtp_pos,
                     0,
-                    None,
-                    1,
-                    theta,
-                    eps,
-                    mtp_attn_q8,
+                    Some(step_sparse),
+                    use_stochastic,
+                    k_val,
+                    inv_temp,
+                    top_p,
                 )?;
             }
-            let mtp_mlp_q8 = Self::run_hc_combine_and_mix_opt(&self.gpu0, &self.k0, &self.s0, &mtp.layer.mlp_hc, 1, eps, true)?;
-            self.gpu0.launch(
-                self.k0.gemv_bf16_aux1_k2048,
-                (((256 + 1) as u32).div_ceil(4), 1, 1),
-                128,
-                0,
-                &[
-                    Arg::P(mtp.layer.router_gate.ptr),
-                    Arg::P(self.s0.router_logits.ptr),
-                    Arg::I(256),
-                    Arg::P(mtp.layer.shared.gate_scalar.ptr),
-                    Arg::P(self.s0.sh_scalar.ptr),
-                    Arg::P(self.s0.mixed.ptr),
-                    Arg::I(1),
-                ],
-            )?;
-            Self::run_moe_single_gpu(&self.gpu0, &self.k0, &self.s0, &mtp.layer, false, 1, None, eps, mtp_mlp_q8, 1, 0, 0)?;
 
-            // Save pre-mixer streams for next MTP step
-            self.gpu0.dtod(self.s0.ple_key.ptr, self.s0.streams.ptr, HC_DIM * 4)?;
-
-            // Final MTP mixer -> 40K draft head (6x faster!) or full lm_head argmax
-            Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &mtp.final_hc, 1, eps)?;
-            let (n_vocab, sub_map): (usize, Option<&[u32]>) =
-                if let (Some(ids), Some(draft_head)) = (
-                    &self.weights.draft_vocab_ids,
-                    self.active_draft_lm_head(),
-                ) {
-                    Self::run_linear(
-                        &self.gpu0,
-                        &self.k0,
-                        &self.s0,
-                        draft_head,
-                        self.s0.mixed.ptr,
-                        self.s0.df2_draft_logits.ptr,
-                        1,
-                    )?;
-                    (ids.len(), Some(ids.as_slice()))
-                } else if let (Some(ids), Some(dev), LmHeadMat::Dense(WeightMat::Q8R { qs, d, cols, .. })) = (
-                    &self.weights.draft_vocab_ids,
-                    &self.weights.draft_vocab_dev,
-                    self.active_lm_head(),
-                ) {
-                    let nv = ids.len();
-                    let nb = *cols / 32;
-                    self.gpu0.launch(
-                        self.k0.quantize_f32_to_q8,
-                        ((nb as u32).div_ceil(4), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(self.s0.mixed.ptr),
-                            Arg::P(self.s0.act_q8.ptr),
-                            Arg::P(self.s0.act_d8.ptr),
-                            Arg::I(1),
-                            Arg::I(*cols as i32),
-                        ],
-                    )?;
-                    self.gpu0.launch(
-                        self.k0.gemv_q8r_subset_dp4a,
-                        ((nv as u32).div_ceil(4), 1, 1),
-                        128,
-                        0,
-                        &[
-                            Arg::P(qs.ptr),
-                            Arg::P(d.ptr),
-                            Arg::P(dev.ptr),
-                            Arg::P(self.s0.act_q8.ptr),
-                            Arg::P(self.s0.act_d8.ptr),
-                            Arg::P(self.s0.df2_draft_logits.ptr),
-                            Arg::I(nv as i32),
-                            Arg::I(*cols as i32),
-                            Arg::I(1),
-                            Arg::I(*cols as i32),
-                            Arg::I(nv as i32),
-                        ],
-                    )?;
-                    (nv, Some(ids.as_slice()))
-                } else {
-                    self.run_lm_head_full_logits(
-                        self.s0.mixed.ptr,
-                        self.s0.df2_draft_logits.ptr,
-                        1,
-                        false,
-                    )?;
-                    (self.vocab_size(), None)
-                };
             if step == 0 {
                 // Step 0 wrote exact KV for `(target_streams[pos-1], anchor_token)` at `pos - 1`.
                 self.state.mtp_kv_pos = self.state.pos;
             }
             if use_stochastic {
-                self.gpu0.launch(
-                    self.k0.sampler_topk_p1,
-                    (64, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.df2_draft_logits.ptr),
-                        Arg::P(self.s0.samp_part_v.ptr),
-                        Arg::P(self.s0.samp_part_i.ptr),
-                        Arg::I(n_vocab as i32),
-                        Arg::I(k_val as i32),
-                    ],
+                // Single coalesced pinned D2H of `[probs[0..k_val], ids[0..k_val]]`!
+                self.gpu0.dtoh_async(
+                    &mut self.samp_stage.as_mut_slice::<u32>()[..2 * k_val],
+                    self.s0.samp_top_p.ptr,
                 )?;
-                self.gpu0.launch(
-                    self.k0.sampler_topk_p2,
-                    (1, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.samp_part_v.ptr),
-                        Arg::P(self.s0.samp_part_i.ptr),
-                        Arg::P(0),
-                        Arg::P(0),
-                        Arg::P(self.s0.samp_top_p.ptr),
-                        Arg::P(self.s0.samp_top_i.ptr),
-                        Arg::I(k_val as i32),
-                        Arg::F(1.0 / params.temperature),
-                        Arg::F(params.top_p),
-                    ],
-                )?;
-                let probs: Vec<f32> = self.gpu0.download(self.s0.samp_top_p.ptr, k_val)?;
-                let ids: Vec<i32> = self.gpu0.download(self.s0.samp_top_i.ptr, k_val)?;
+                self.gpu0.sync()?;
+                let stage = self.samp_stage.as_slice::<u32>();
+                let sub_map = if uses_sub_map {
+                    self.weights.draft_vocab_ids.as_deref()
+                } else {
+                    None
+                };
                 let mut dist: Vec<(u32, f32)> = Vec::with_capacity(k_val);
                 for j in 0..k_val {
-                    let p = probs[j];
+                    let p = f32::from_bits(stage[j]);
                     if p <= 0.0 {
                         break;
                     }
-                    let raw = ids[j].max(0) as usize;
+                    let raw = (stage[k_val + j] as i32).max(0) as usize;
                     let tid = match sub_map {
                         Some(m) => m[raw],
                         None => raw as u32,
@@ -9535,43 +9902,33 @@ impl Q4xEngine {
                         break;
                     }
                 }
+                let p_top1 = dist.first().map(|&(_, p)| p).unwrap_or(0.0);
                 drafts.push(next_tok);
                 draft_dists.push(Some(dist));
                 cur_tok = next_tok;
+                // Exact lossless adaptive early-stop for stochastic MTP (`T > 0`):
+                // stopping after K drafts based ONLY on draft distribution confidence (`p_top1`)
+                // preserves the 100% exact target distribution while cutting M=6..8 -> M=3..4
+                // (~2-3 ms/step saved!) on high-entropy `<think>` tokens and extending up to
+                // K=7 (M=8) on confident code tokens!
+                cum_p *= p_top1;
+                if self.mtp_stoch_tau > 0.0 && step >= 1 && cum_p < self.mtp_stoch_tau {
+                    break;
+                }
             } else {
-                let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
-                self.gpu0.launch(
-                    self.k0.sampler_argmax_conf_p1,
-                    (128, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.df2_draft_logits.ptr),
-                        Arg::P(self.s0.samp_bv.ptr),
-                        Arg::P(self.s0.samp_bi.ptr),
-                        Arg::P(block_sum_ptr),
-                        Arg::I(n_vocab as i32),
-                    ],
+                // Single 8-byte pinned D2H of `[raw_id, p_max_bits]`!
+                self.gpu0.dtoh_async(
+                    &mut self.samp_stage.as_mut_slice::<u32>()[..2],
+                    self.s0.samp_tok.ptr,
                 )?;
-                self.gpu0.launch(
-                    self.k0.sampler_argmax_conf_p2,
-                    (1, 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(self.s0.samp_bv.ptr),
-                        Arg::P(self.s0.samp_bi.ptr),
-                        Arg::P(block_sum_ptr),
-                        Arg::P(self.s0.samp_tok.ptr),
-                        Arg::I(128),
-                    ],
-                )?;
-                let tp = self.gpu0.download::<u32>(self.s0.samp_tok.ptr, 2)?;
-                let raw_id = tp[0] as usize;
-                let p_max = f32::from_bits(tp[1]);
-                let next_tok = match sub_map {
-                    Some(m) => m[raw_id],
-                    None => raw_id as u32,
+                self.gpu0.sync()?;
+                let stage = self.samp_stage.as_slice::<u32>();
+                let raw_id = stage[0] as usize;
+                let p_max = f32::from_bits(stage[1]);
+                let next_tok = if uses_sub_map {
+                    self.weights.draft_vocab_ids.as_ref().unwrap()[raw_id]
+                } else {
+                    raw_id as u32
                 };
                 drafts.push(next_tok);
                 draft_dists.push(None);

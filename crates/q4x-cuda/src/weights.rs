@@ -412,15 +412,21 @@ impl HostEmbedPle {
 
     /// Gather `[tokens.len(), 2048]` BF16 embeddings into `out_u16`.
     pub fn gather_embed_bf16(&self, tokens: &[u32], out_u16: &mut Vec<u16>) -> Result<()> {
+        out_u16.resize(tokens.len() * self.embed_dim, 0);
+        self.gather_embed_bf16_into(tokens, out_u16)
+    }
+
+    /// Zero-allocation gather of `[tokens.len(), 2048]` BF16 embeddings straight into a caller slice
+    /// (e.g. pinned `embed_stage`), avoiding heap allocation + intermediate memcpy on hot decode steps.
+    pub fn gather_embed_bf16_into(&self, tokens: &[u32], dst: &mut [u16]) -> Result<()> {
         let raw = self.store.tensor_bytes(&self.embed_name)?;
         let row_bytes = self.embed_dim * 2;
-        out_u16.clear();
-        out_u16.reserve(tokens.len() * self.embed_dim);
-        for &tok in tokens {
+        let dim = self.embed_dim;
+        for (i, &tok) in tokens.iter().enumerate() {
             let tid = (tok as usize).min(self.vocab_size - 1);
             let slice = &raw[tid * row_bytes..(tid + 1) * row_bytes];
             let u16s: &[u16] = bytemuck::cast_slice(slice);
-            out_u16.extend_from_slice(u16s);
+            dst[i * dim..(i + 1) * dim].copy_from_slice(u16s);
         }
         Ok(())
     }
