@@ -192,7 +192,14 @@ pub async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>)
         "bos_token": "<|im_start|>",
         "eos_token": "<|im_end|>",
         "build_info": concat!("q4x ", env!("CARGO_PKG_VERSION")),
-        "ui_settings": {}
+        "ui_settings": if c.has_overlays() {
+            json!({
+                "showModelQuantization": true,
+                "groupModelsByFamily": false
+            })
+        } else {
+            json!({})
+        }
     }))
     .into_response()
 }

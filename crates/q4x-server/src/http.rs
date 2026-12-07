@@ -73,17 +73,19 @@ impl ServerConfig {
     }
 
     /// Enumerate virtual model IDs advertised via `/v1/models` (base + all valid single & combined overlays).
+    /// Uses `<model>:<overlay>[+<overlay>]` so llama.cpp's WebUI displays each overlay combo as an
+    /// explicit badge alongside the model name (`Qwen4 [35B-A3B] [styletune+uncensored]`).
     pub fn available_models(&self) -> Vec<String> {
         let mut out = vec![self.model_name.clone()];
         for lm in &self.lm_head_overlays {
-            out.push(format!("{}+{}", self.model_name, lm));
+            out.push(format!("{}:{}", self.model_name, lm));
         }
         for (wr, _) in &self.writer_overlays {
-            out.push(format!("{}+{}", self.model_name, wr));
+            out.push(format!("{}:{}", self.model_name, wr));
         }
         for lm in &self.lm_head_overlays {
             for (wr, _) in &self.writer_overlays {
-                out.push(format!("{}+{}+{}", self.model_name, lm, wr));
+                out.push(format!("{}:{}+{}", self.model_name, lm, wr));
             }
         }
         out
@@ -116,42 +118,52 @@ impl ServerConfig {
     ) -> anyhow::Result<OverlaySelection> {
         let mut sel = OverlaySelection::default();
 
-        // 1. Parse `+`-separated overlay tokens appended to model ID (e.g. `Qwen4-35B-A3B+styletune+uncensored:1.4`).
-        let mut parts = model.split('+');
-        let _base = parts.next();
-        for raw_tok in parts {
-            let tok = raw_tok.trim();
-            if tok.is_empty() || tok.eq_ignore_ascii_case("base") {
-                continue;
-            }
-            let (name, scale_opt) = match tok.split_once(':') {
-                Some((n, sc)) => {
+        // 1. Parse overlay suffix from model ID — supports both `<base>:<ov1>[+<ov2>]` (WebUI badge syntax)
+        //    and `<base>+<ov1>[+<ov2>]` (with optional scale via `=1.4`, `@1.4`, or `:1.4`).
+        let overlay_suffix: Option<&str> = match (model.find(':'), model.find('+')) {
+            (Some(ci), Some(pi)) if ci < pi => Some(&model[ci + 1..]),
+            (Some(ci), None) => Some(&model[ci + 1..]),
+            (_, Some(pi)) => Some(&model[pi + 1..]),
+            (None, None) => None,
+        };
+        if let Some(suffix) = overlay_suffix {
+            for raw_tok in suffix.split('+') {
+                let tok = raw_tok.trim();
+                if tok.is_empty() || tok.eq_ignore_ascii_case("base") {
+                    continue;
+                }
+                let (name, scale_opt) = if let Some((n, sc)) = tok
+                    .split_once('=')
+                    .or_else(|| tok.split_once('@'))
+                    .or_else(|| tok.split_once(':'))
+                {
                     let v: f32 = sc.parse().map_err(|_| {
                         anyhow::anyhow!("invalid overlay scale in model token {tok:?}")
                     })?;
                     (n.trim(), Some(v))
+                } else {
+                    (tok, None)
+                };
+                if let Some(lm) = self.find_lm_head(name) {
+                    if sel.lm_head.is_some() {
+                        anyhow::bail!("cannot combine multiple lm_head overlays in {model:?}");
+                    }
+                    sel.lm_head = Some(lm.to_string());
+                } else if let Some((wr, _def_sc)) = self.find_writer(name) {
+                    if sel.writer.is_some() {
+                        anyhow::bail!("cannot combine multiple writer overlays in {model:?}");
+                    }
+                    sel.writer = Some(wr.to_string());
+                    if let Some(sc) = scale_opt {
+                        sel.writer_scale = Some(sc);
+                    }
+                } else {
+                    anyhow::bail!(
+                        "unknown overlay {name:?} in model {model:?}; available lm_head={:?}, writer={:?}",
+                        self.lm_head_overlays,
+                        self.writer_overlays.iter().map(|(n, _)| n).collect::<Vec<_>>()
+                    );
                 }
-                None => (tok, None),
-            };
-            if let Some(lm) = self.find_lm_head(name) {
-                if sel.lm_head.is_some() {
-                    anyhow::bail!("cannot combine multiple lm_head overlays in {model:?}");
-                }
-                sel.lm_head = Some(lm.to_string());
-            } else if let Some((wr, _def_sc)) = self.find_writer(name) {
-                if sel.writer.is_some() {
-                    anyhow::bail!("cannot combine multiple writer overlays in {model:?}");
-                }
-                sel.writer = Some(wr.to_string());
-                if let Some(sc) = scale_opt {
-                    sel.writer_scale = Some(sc);
-                }
-            } else {
-                anyhow::bail!(
-                    "unknown overlay {name:?} in model {model:?}; available lm_head={:?}, writer={:?}",
-                    self.lm_head_overlays,
-                    self.writer_overlays.iter().map(|(n, _)| n).collect::<Vec<_>>()
-                );
             }
         }
 

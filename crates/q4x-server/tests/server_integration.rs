@@ -537,28 +537,33 @@ async fn overlay_models_router_and_selection() {
         ids,
         vec![
             "Qwen4-35B-A3B",
-            "Qwen4-35B-A3B+styletune",
-            "Qwen4-35B-A3B+uncensored",
-            "Qwen4-35B-A3B+openuncensored",
-            "Qwen4-35B-A3B+styletune+uncensored",
-            "Qwen4-35B-A3B+styletune+openuncensored",
+            "Qwen4-35B-A3B:styletune",
+            "Qwen4-35B-A3B:uncensored",
+            "Qwen4-35B-A3B:openuncensored",
+            "Qwen4-35B-A3B:styletune+uncensored",
+            "Qwen4-35B-A3B:styletune+openuncensored",
         ]
     );
     assert_eq!(mj["data"][4]["status"]["value"], "loaded");
 
-    // 3. Valid combined model ID + per-request scale override succeeds
-    let (s, _) = post_json(
-        &app,
-        "/v1/chat/completions",
-        json!({
-            "model": "Qwen4-35B-A3B+styletune+uncensored:1.4",
-            "messages": [{"role": "user", "content": "Hello"}],
-            "max_tokens": 8
-        }),
-        None,
-    )
-    .await;
-    assert_eq!(s, StatusCode::OK);
+    // 3. Valid combined model ID works with both `:` and legacy `+` syntax + scale override
+    for m in [
+        "Qwen4-35B-A3B:styletune+uncensored=1.4",
+        "Qwen4-35B-A3B+styletune+uncensored:1.4",
+    ] {
+        let (s, _) = post_json(
+            &app,
+            "/v1/chat/completions",
+            json!({
+                "model": m,
+                "messages": [{"role": "user", "content": "Hello"}],
+                "max_tokens": 8
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+    }
 
     // 4. Unknown overlay returns 400 Bad Request
     let (s, _) = post_json(
