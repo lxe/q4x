@@ -167,7 +167,9 @@ impl ModelState {
         has_mtp: bool,
         dflash2_layers: Option<(usize, usize)>, // (n_layers, window)
         loop_core: Option<(usize, usize, usize)>, // (core_start, core_end, num_passes)
+        verify_cap: usize,
     ) -> Result<Self> {
+        let verify_cap = verify_cap.max(MAX_VERIFY_TOKENS);
         let pick_gpu = |idx: usize| -> &Gpu {
             if idx == 1 {
                 gpu1.expect("gpu1 required for pp2 state")
@@ -177,14 +179,14 @@ impl ModelState {
         };
 
         let ple_hist = gpu0.alloc_zeroed(PLE_HCD * PLE_HIST * 4)?;
-        let ple_hsnap = gpu0.alloc_zeroed(MAX_VERIFY_TOKENS * PLE_HCD * PLE_HIST * 4)?;
+        let ple_hsnap = gpu0.alloc_zeroed(verify_cap * PLE_HCD * PLE_HIST * 4)?;
 
         let mut gdn = Vec::with_capacity(layer_dense_gpu.len());
         let mut qsa = Vec::with_capacity(layer_dense_gpu.len());
         let mut kv_vram_bytes = ple_hist.bytes;
 
         let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
-        let replay_bytes = MAX_VERIFY_TOKENS * GDN_REPLAY_STRIDE * 4;
+        let replay_bytes = verify_cap * GDN_REPLAY_STRIDE * 4;
         let conv_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
         let kv_bytes = kv_mode.kv_bytes_for(max_ctx);
         let sc_bytes = kv_mode.scale_bytes_for(max_ctx).max(16);
@@ -221,7 +223,7 @@ impl ModelState {
                 let s_f16 = g.alloc_zeroed(s_bytes)?;
                 let conv_hist = g.alloc_zeroed(conv_bytes)?;
                 let replay_kvgb = g.alloc_zeroed(replay_bytes)?;
-                let snap_conv = g.alloc_zeroed(MAX_VERIFY_TOKENS * conv_bytes)?;
+                let snap_conv = g.alloc_zeroed(verify_cap * conv_bytes)?;
                 kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
                 gdn.push(Some(GdnLayerState {
                     gpu_idx: gidx,
@@ -271,7 +273,7 @@ impl ModelState {
                         let s_f16 = g.alloc_zeroed(s_bytes)?;
                         let conv_hist = g.alloc_zeroed(conv_bytes)?;
                         let replay_kvgb = g.alloc_zeroed(replay_bytes)?;
-                        let snap_conv = g.alloc_zeroed(MAX_VERIFY_TOKENS * conv_bytes)?;
+                        let snap_conv = g.alloc_zeroed(verify_cap * conv_bytes)?;
                         kv_vram_bytes += s_f16.bytes + conv_hist.bytes;
                         pgdn[l] = Some(GdnLayerState {
                             gpu_idx: gidx,

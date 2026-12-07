@@ -158,13 +158,15 @@ pub async fn messages(
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 63,
+        max_draft: 127,
         cvec_scale: crate::openai::resolve_cvec_scale(
             req.cvec_scale,
             req.control_vector,
             req.experimental_speed_projection,
         ),
         overlays,
+        burst_edit: None,
+        prediction: None,
     };
 
     let msg_id = request_id("msg_");

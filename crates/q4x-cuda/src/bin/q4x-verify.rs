@@ -336,6 +336,7 @@ fn run_bench(args: &[String]) -> Result<()> {
     let max_ctx: usize = arg_val(args, "--ctx")
         .and_then(|s| s.parse().ok())
         .unwrap_or(32768);
+    let burst_edit = args.iter().any(|a| a == "--burst-edit");
 
     let cfg = Q4xEngineConfig {
         model_path: model.clone(),
@@ -350,6 +351,7 @@ fn run_bench(args: &[String]) -> Result<()> {
         max_ctx,
         load_mtp: spec_mode == SpecMode::Mtp,
         gpu0_expert_frac: arg_val(args, "--gpu0-frac").and_then(|s| s.parse().ok()),
+        burst_edit,
         ..Default::default()
     };
 
@@ -450,7 +452,7 @@ fn run_bench(args: &[String]) -> Result<()> {
         .collect::<Vec<_>>()
         .join(" ");
     println!(
-        "Decode ({generated} tok, spec={spec_mode:?}): {:.1} ms ({:.1} tok/s) | spec_steps={} drafted={} accepted={} (avg {:.2} tok/step) | {}",
+        "Decode ({generated} tok, spec={spec_mode:?}, burst_edit={burst_edit}): {:.1} ms ({:.1} tok/s) | spec_steps={} drafted={} accepted={} (avg {:.2} tok/step) | burst={} ({}/{}) | {}",
         dec_s * 1e3,
         generated as f64 / dec_s,
         end_st.spec_steps,
@@ -461,6 +463,9 @@ fn run_bench(args: &[String]) -> Result<()> {
         } else {
             1.0
         },
+        end_st.burst_steps,
+        end_st.burst_accepted,
+        end_st.burst_drafted,
         slot_str
     );
     Ok(())

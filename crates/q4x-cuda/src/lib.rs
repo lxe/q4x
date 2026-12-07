@@ -13,14 +13,14 @@ pub mod state;
 #[cfg(feature = "cuda")]
 pub mod weights;
 
-pub use handoff::{Topology, MAX_EXCHANGE_TOKENS, MAX_VERIFY_TOKENS};
+pub use handoff::{Topology, MAX_BURST_VERIFY_TOKENS, MAX_EXCHANGE_TOKENS, MAX_VERIFY_TOKENS};
 pub use q4x_core::cvec::CvecMode;
 pub use q4x_core::overlay::{
     LmHeadOverlaySpec, WriterOverlaySpec, parse_lm_head_overlay_spec, parse_writer_overlay_spec,
 };
 pub use spec::{
-    lossless_verify, numeric_progression_draft, prompt_lookup_draft, SamplerParams, SpecMode,
-    SpecStepOut, SuffixDrafter,
+    lossless_verify, numeric_progression_draft, prompt_lookup_draft, BurstDrafter, BurstSource,
+    SamplerParams, SpecMode, SpecStepOut, SuffixDrafter, BURST_SENTINEL,
 };
 
 #[cfg(feature = "cuda")]

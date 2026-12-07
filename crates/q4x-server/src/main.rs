@@ -138,6 +138,9 @@ enum Cmd {
         /// Speculative decoding backend.
         #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
         spec: CliSpecMode,
+        /// Enable Burst Speculative Editing (warm forward-cursor re-locking, AIMD bursts up to 128 rows, hybrid MTP/lookup blending, OpenAI `prediction` buffers).
+        #[arg(long)]
+        burst_edit: bool,
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
@@ -338,8 +341,11 @@ enum Cmd {
         /// Speculative decoding backend (`dflash2`, `mtp`, `lookup`, `none`).
         #[arg(long, value_enum, default_value_t = CliSpecMode::None)]
         spec: CliSpecMode,
+        /// Enable Burst Speculative Editing (warm forward-cursor re-locking + AIMD bursts up to 128 rows).
+        #[arg(long)]
+        burst_edit: bool,
         /// Maximum draft tokens per speculative step.
-        #[arg(long, default_value_t = 63)]
+        #[arg(long, default_value_t = 127)]
         max_draft: usize,
         /// Number of timed runs to average.
         #[arg(long, default_value_t = 1)]
@@ -472,6 +478,7 @@ async fn main() -> Result<()> {
             rank,
             topology,
             spec,
+            burst_edit,
             kv_mode,
             gpu0_expert_frac,
             device,
@@ -639,11 +646,13 @@ async fn main() -> Result<()> {
                         lm_head_overlays: parsed_lm_overlays,
                         writer_overlays: parsed_writer_overlays,
                         tokenizer: Some(tokenizer.clone()),
+                        burst_edit,
                     };
                     tracing::info!(
                         model = %base_opts.model_path.display(),
                         topology = eff_topo.as_str(),
                         spec = spec_mode.as_str(),
+                        burst_edit,
                         replicas = n_rep,
                         gpus = ?gpu_ids,
                         ctx,
@@ -685,6 +694,7 @@ async fn main() -> Result<()> {
                     webui_dir: resolved_webui,
                     lm_head_overlays: cfg_lm_names,
                     writer_overlays: cfg_writer_specs,
+                    burst_edit,
                     ..Default::default()
                 },
             );
@@ -784,6 +794,7 @@ async fn main() -> Result<()> {
                         lm_head_overlays: Vec::new(),
                         writer_overlays: Vec::new(),
                         tokenizer: None,
+                        burst_edit: false,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
@@ -821,6 +832,7 @@ async fn main() -> Result<()> {
             prompt_len,
             gen_len,
             spec,
+            burst_edit,
             max_draft,
             runs,
             ctx,
@@ -899,6 +911,7 @@ async fn main() -> Result<()> {
                         lm_head_overlays: Vec::new(),
                         writer_overlays: Vec::new(),
                         tokenizer: bench_tok,
+                        burst_edit,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_bench(&mut eng, &bcfg)?;
@@ -906,7 +919,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, burst_edit);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );

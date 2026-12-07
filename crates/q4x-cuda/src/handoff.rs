@@ -23,6 +23,8 @@ use anyhow::Result;
 pub const MAX_EXCHANGE_TOKENS: usize = 16;
 /// Maximum tokens per wide prompt-lookup / shadow speculative verification pass (`M = 1..=64`).
 pub const MAX_VERIFY_TOKENS: usize = 64;
+/// Maximum tokens per burst speculative editing verification pass (`--burst-edit`, `M = 1..=128`).
+pub const MAX_BURST_VERIFY_TOKENS: usize = 128;
 /// Maximum tokens per batched prefill chunk across both ExpertSplit & PP2 inter-GPU handoffs (`C = 2048`).
 pub const MAX_PP_TOKENS: usize = 2048;
 /// Qwen4-35B-A3B top-k routed experts per token.

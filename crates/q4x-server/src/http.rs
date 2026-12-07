@@ -47,6 +47,8 @@ pub struct ServerConfig {
     pub lm_head_overlays: Vec<String>,
     /// Loaded writer-projection overlay `(name, default_scale)` pairs (e.g. `[("uncensored", 1.8)]`).
     pub writer_overlays: Vec<(String, f32)>,
+    /// Whether Burst Speculative Editing (`--burst-edit`) is enabled by default.
+    pub burst_edit: bool,
 }
 
 impl Default for ServerConfig {
@@ -63,6 +65,7 @@ impl Default for ServerConfig {
             webui_dir: None,
             lm_head_overlays: Vec::new(),
             writer_overlays: Vec::new(),
+            burst_edit: false,
         }
     }
 }
@@ -368,7 +371,8 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
             "replicas": st.engine.replica_count(),
             "pending": st.engine.pending(),
             "vision": st.engine.supports_vision(),
-            "spec_mode": st.engine.spec_mode().as_str()
+            "spec_mode": st.engine.spec_mode().as_str(),
+            "burst_edit": st.cfg.burst_edit
         })),
     )
         .into_response()

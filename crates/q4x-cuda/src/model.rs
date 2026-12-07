@@ -12,11 +12,12 @@
 
 use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
-    ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_EXCHANGE_TOKENS, MAX_TOPK, MAX_VERIFY_TOKENS,
-    NUM_GRAPH_FLAGS,
+    ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_BURST_VERIFY_TOKENS, MAX_EXCHANGE_TOKENS,
+    MAX_TOPK, MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS,
 };
 use crate::spec::{
-    lossless_verify, lossless_verify_topk, SamplerParams, SpecMode, SpecStepOut, SuffixDrafter,
+    lossless_verify, lossless_verify_topk, BurstDrafter, BurstSource, SamplerParams, SpecMode,
+    SpecStepOut, SuffixDrafter,
 };
 use crate::state::{
     EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
@@ -66,6 +67,9 @@ pub struct EngineStats {
     pub spec_steps: u64,
     pub spec_drafted: u64,
     pub spec_accepted: u64,
+    pub burst_steps: u64,
+    pub burst_drafted: u64,
+    pub burst_accepted: u64,
     pub last_gpu0_wait_us: f64,
     pub last_gpu1_wait_us: f64,
 }
@@ -98,8 +102,11 @@ pub struct Q4xEngineConfig {
     pub lm_head_overlays: Vec<q4x_core::overlay::LmHeadOverlaySpec>,
     /// Optional runtime writer-projection overlays (e.g., AtomicChat LoRA GGUF, OpenUncensored edit.safetensors).
     pub writer_overlays: Vec<q4x_core::overlay::WriterOverlaySpec>,
-    /// Optional tokenizer for SuffixDrafter v5 JSON-escaped & unified-diff shadow views.
+    /// Optional tokenizer for SuffixDrafter v5 / BurstDrafter JSON-escaped & unified-diff shadow views.
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
+    /// Enable Burst Speculative Editing (`--burst-edit`: warm forward-cursor re-locking,
+    /// AIMD burst sizing up to 128 rows, hybrid MTP/lookup blending, OpenAI `prediction` buffers).
+    pub burst_edit: bool,
 }
 
 impl Default for Q4xEngineConfig {
@@ -129,6 +136,7 @@ impl Default for Q4xEngineConfig {
             lm_head_overlays: Vec::new(),
             writer_overlays: Vec::new(),
             tokenizer: None,
+            burst_edit: false,
         }
     }
 }
@@ -630,7 +638,8 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn alloc(g: &Gpu, max_ctx: usize, vocab_size: usize, is_gpu0: bool) -> Result<Self> {
+    fn alloc(g: &Gpu, max_ctx: usize, vocab_size: usize, is_gpu0: bool, verify_cap: usize) -> Result<Self> {
+        let verify_cap = verify_cap.max(MAX_VERIFY_TOKENS);
         let c = PREFILL_CHUNK;
         let max_blocks = (max_ctx / QSA_POOL).max(16);
         let logit_elems = if is_gpu0 { MAX_EXCHANGE_TOKENS * vocab_size } else { 16 };
@@ -815,13 +824,13 @@ impl Scratch {
             sh_out: view(off_sh_out, sz_sh_out),
             sh_scalar: view(off_sh_scalar, sz_sh_scalar),
             logits: g.alloc(logit_elems * 4)?,
-            samp_bv: g.alloc(MAX_VERIFY_TOKENS * 128 * 4)?,
-            samp_bi: g.alloc(MAX_VERIFY_TOKENS * 128 * 4)?,
-            samp_tok: g.alloc(MAX_VERIFY_TOKENS * 4)?,
-            samp_part_v: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 64 * 4 } else { 16 })?,
-            samp_part_i: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 64 * 4 } else { 16 })?,
-            samp_top_p: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 4 } else { 16 })?,
-            samp_top_i: g.alloc(if is_gpu0 { MAX_VERIFY_TOKENS * 64 * 4 } else { 16 })?,
+            samp_bv: g.alloc(verify_cap * 128 * 4)?,
+            samp_bi: g.alloc(verify_cap * 128 * 4)?,
+            samp_tok: g.alloc(verify_cap * 4)?,
+            samp_part_v: g.alloc(if is_gpu0 { verify_cap * 64 * 64 * 4 } else { 16 })?,
+            samp_part_i: g.alloc(if is_gpu0 { verify_cap * 64 * 64 * 4 } else { 16 })?,
+            samp_top_p: g.alloc(if is_gpu0 { verify_cap * 64 * 4 } else { 16 })?,
+            samp_top_i: g.alloc(if is_gpu0 { verify_cap * 64 * 4 } else { 16 })?,
             df2_taps: g.alloc(df2_tap_bytes)?,
             df2_ctx: view(off_df2_ctx, sz_df2_ctx),
             df2_h: g.alloc(8 * HIDDEN_DIM * 4)?,
@@ -1025,6 +1034,10 @@ pub struct Q4xEngine {
     active_writer_idx: i32,
     active_writer_scale: f32,
     suffix_drafter: SuffixDrafter,
+    burst_drafter: BurstDrafter,
+    burst_edit_default: bool,
+    burst_edit_active: bool,
+    verify_cap: usize,
     pub stats: EngineStats,
 }
 
@@ -1382,6 +1395,17 @@ impl Q4xEngine {
             .as_ref()
             .map(|la| (la.core_start, la.core_end, la.num_passes));
 
+        let burst_edit_default = match std::env::var("Q4X_BURST_EDIT").ok().as_deref() {
+            Some("1") | Some("true") | Some("TRUE") => true,
+            Some("0") | Some("false") | Some("FALSE") => false,
+            _ => cfg.burst_edit,
+        };
+        let verify_cap = if burst_edit_default {
+            MAX_BURST_VERIFY_TOKENS
+        } else {
+            MAX_VERIFY_TOKENS
+        };
+
         let state = ModelState::allocate(
             &gpu0,
             gpu1.as_ref(),
@@ -1392,16 +1416,17 @@ impl Q4xEngine {
             weights.mtp.is_some(),
             df2_info,
             loop_core,
+            verify_cap,
         )?;
 
-        let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true)?;
+        let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true, verify_cap)?;
         let loop_sc = match &weights.loop_adapter {
             Some(la) => Some(LoopScratch::alloc(&gpu0, la.rank, la.loop_cd_omega != 0.0)?),
             None => None,
         };
         let (s1_full, s1_aux) = match (&gpu1, topology) {
             (Some(g1), Topology::Pp2) => (
-                Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false)?),
+                Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false, verify_cap)?),
                 None,
             ),
             (Some(g1), Topology::ExpertSplit) => (None, Some(AuxMoeScratch::alloc(g1)?)),
@@ -1447,9 +1472,14 @@ impl Q4xEngine {
         let use_graphs = !profile && std::env::var_os("Q4X_NO_GRAPH").is_none();
 
         let suffix_drafter = SuffixDrafter::new(cfg.tokenizer.clone());
+        let burst_drafter = BurstDrafter::new(cfg.tokenizer.clone());
 
         Ok(Self {
-            cfg: Q4xEngineConfig { topology, ..cfg },
+            cfg: Q4xEngineConfig {
+                topology,
+                burst_edit: burst_edit_default,
+                ..cfg
+            },
             gpu0,
             gpu1,
             k0,
@@ -1484,6 +1514,10 @@ impl Q4xEngine {
             active_writer_idx: -1,
             active_writer_scale: 0.0,
             suffix_drafter,
+            burst_drafter,
+            burst_edit_default,
+            burst_edit_active: burst_edit_default,
+            verify_cap,
             stats,
         })
     }
@@ -1504,11 +1538,26 @@ impl Q4xEngine {
         self.sync_pending_rollback()?;
         self.state.reset(&self.gpu0, self.gpu1.as_ref())?;
         self.suffix_drafter.reset();
+        self.burst_drafter.reset();
         self.last_logits = None;
         self.last_stream_row = 0;
         self.mtp_pending_streams = None;
         self.stats.kv_pos = 0;
         Ok(())
+    }
+
+    /// Enable or disable Burst Speculative Editing for subsequent steps (`None` restores CLI default).
+    pub fn set_burst_edit(&mut self, enabled: Option<bool>) {
+        self.burst_edit_active = enabled.unwrap_or(self.burst_edit_default);
+    }
+
+    /// Install (or clear) an explicit per-request OpenAI `prediction` token buffer for Burst Speculative Editing.
+    pub fn set_prediction(&mut self, pred_tokens: Option<&[u32]>) {
+        self.burst_drafter.set_prediction(pred_tokens);
+    }
+
+    pub fn burst_edit_enabled(&self) -> bool {
+        self.burst_edit_default
     }
 
     /// Update the active runtime control-vector scale (`None` restores CLI default, `Some(0.0)`
@@ -1809,6 +1858,7 @@ impl Q4xEngine {
         }
         self.mtp_pending_streams = restored_mtp_streams;
         self.suffix_drafter.on_prefill(self.state.token_history.len());
+        self.burst_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = snap.logits.clone();
         self.stats.kv_pos = self.state.pos;
         Ok(self.last_logits.clone())
@@ -1853,6 +1903,7 @@ impl Q4xEngine {
         let vocab = self.vocab_size();
         let last_logits: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, vocab)?;
         self.suffix_drafter.on_prefill(self.state.token_history.len());
+        self.burst_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = Some(last_logits.clone());
         self.stats.kv_pos = self.state.pos;
         self.stats.total_prefill_tokens += tokens.len() as u64;
@@ -1988,7 +2039,11 @@ impl Q4xEngine {
         let is_greedy = params.temperature <= 1e-6;
         let is_fast_topk = !is_greedy && (params.top_k == 0 || params.top_k <= 64);
         let max_verify_cap = if is_greedy || is_fast_topk {
-            MAX_VERIFY_TOKENS
+            if self.burst_edit_active {
+                self.verify_cap
+            } else {
+                MAX_VERIFY_TOKENS
+            }
         } else {
             MAX_EXCHANGE_TOKENS
         };
@@ -2005,12 +2060,133 @@ impl Q4xEngine {
             2
         };
 
-        // 1. Draft up to max_k candidate tokens via SuffixDrafter v5 (Raw SAM + JSON/Diff Shadow
-        //    SAM + Polynomial Numeric Progression) -> wide verify M<=64 or DFlash2 M=8 CUDA graph!
+        // 1. Draft up to max_k candidate tokens via either:
+        //    - Burst Speculative Editing (`--burst-edit`: warm forward-cursor re-locking + AIMD
+        //      wide bursts up to 127 drafts + hybrid MTP/lookup M<=8 CUDA-graph extension), OR
+        //    - Legacy SuffixDrafter v5 (Raw SAM + JSON/Diff Shadow SAM + Polynomial Numeric).
         let mut draft = Vec::new();
         let mut verify_len_opt: Option<usize> = None;
         let mut used_suffix_drafter = false;
-        if max_k > 0 {
+        let mut burst_plan_meta: Option<(BurstSource, usize, usize)> = None;
+        let mut normal_lookup_meta: Option<(BurstSource, usize, usize, usize)> = None;
+
+        if max_k > 0 && self.burst_edit_active && self.cfg.spec_mode != SpecMode::None {
+            let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
+            // 1a. Try high-confidence wide burst (16..=max_k drafts in one batched forward pass).
+            if !no_suffix {
+                if let Some(bp) = self
+                    .burst_drafter
+                    .plan_burst(&self.state.token_history, last_token, max_k)
+                {
+                    burst_plan_meta = Some((bp.src, bp.pos, bp.match_len));
+                    draft = bp.draft;
+                }
+            }
+            // 1b. Otherwise run normal M<=8 CUDA-graph step (inline lookup or neural + hybrid extension).
+            if draft.is_empty() {
+                let k_inline = max_k.min(7);
+                match self.cfg.spec_mode {
+                    SpecMode::Lookup => {
+                        if let Some(ip) = self.burst_drafter.draft_inline(
+                            &self.state.token_history,
+                            last_token,
+                            k_inline,
+                            true,
+                        ) {
+                            normal_lookup_meta = Some((ip.src, ip.pos, ip.match_len, 0));
+                            draft = ip.draft;
+                        }
+                    }
+                    SpecMode::Mtp => {
+                        let inline_opt = if no_suffix {
+                            None
+                        } else {
+                            self.burst_drafter.draft_inline(
+                                &self.state.token_history,
+                                last_token,
+                                k_inline,
+                                false,
+                            )
+                        };
+                        if let Some(ip) = inline_opt {
+                            normal_lookup_meta = Some((ip.src, ip.pos, ip.match_len, 0));
+                            draft = ip.draft;
+                        } else {
+                            let mtp_cap: usize = std::env::var("Q4X_MTP_K")
+                                .ok()
+                                .and_then(|s| s.parse().ok())
+                                .unwrap_or(5)
+                                .clamp(1, 7);
+                            draft = self.draft_mtp(last_token, max_k.min(mtp_cap))?;
+                            // Hybrid edit-end handoff: if MTP finished a short edit hunk and
+                            // re-entered the prediction buffer / warm forward window, fill
+                            // remaining slots up to 7 right inside the same M<=8 CUDA graph!
+                            if !no_suffix && !draft.is_empty() && draft.len() < k_inline {
+                                let off = draft.len();
+                                if let Some((src, pos, mlen)) = self
+                                    .burst_drafter
+                                    .extend_neural_draft(
+                                        &self.state.token_history,
+                                        last_token,
+                                        &mut draft,
+                                        k_inline,
+                                    )
+                                {
+                                    normal_lookup_meta = Some((src, pos, mlen, off));
+                                }
+                            }
+                        }
+                    }
+                    SpecMode::Dflash2 => {
+                        let inline_opt = if no_suffix {
+                            None
+                        } else {
+                            self.burst_drafter.draft_inline(
+                                &self.state.token_history,
+                                last_token,
+                                k_inline,
+                                false,
+                            )
+                        };
+                        if let Some(ip) = inline_opt {
+                            normal_lookup_meta = Some((ip.src, ip.pos, ip.match_len, 0));
+                            draft = ip.draft;
+                        } else if self.weights.dflash2.is_some() {
+                            let k_df = max_k.min(7);
+                            let bs = self
+                                .weights
+                                .dflash2
+                                .as_ref()
+                                .unwrap()
+                                .cfg
+                                .dflash_config
+                                .block_size
+                                .min(8);
+                            let exp_m = k_df.min(bs - 1) + 1;
+                            let exp_sparse = (self.state.pos + exp_m) / QSA_POOL > 512;
+                            let prelaunch_key = if self.use_graphs
+                                && (1..=8).contains(&exp_m)
+                                && (graph_lm_mode <= 1 || !has_q80p)
+                            {
+                                Some((
+                                    exp_m,
+                                    exp_sparse,
+                                    if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
+                                    self.active_lm_head_idx,
+                                ))
+                            } else {
+                                None
+                            };
+                            let (df_toks, df_vlen) =
+                                self.draft_dflash2(last_token, k_df, prelaunch_key)?;
+                            draft = df_toks;
+                            verify_len_opt = Some(df_vlen);
+                        }
+                    }
+                    SpecMode::None => {}
+                }
+            }
+        } else if max_k > 0 {
             match self.cfg.spec_mode {
                 SpecMode::Lookup => {
                     let (cand, allow_wide) = self.suffix_drafter.draft_with_confidence(
@@ -2240,7 +2416,31 @@ impl Q4xEngine {
             (em, acc)
         };
 
-        if used_suffix_drafter {
+        if self.burst_edit_active {
+            if let Some(&bonus_tok) = emitted.last() {
+                if let Some((bsrc, bpos, blen)) = burst_plan_meta {
+                    self.burst_drafter.on_burst_result(
+                        bsrc,
+                        bpos,
+                        blen,
+                        eff_draft.len(),
+                        n_acc,
+                        bonus_tok,
+                        max_verify_cap - 1,
+                    );
+                    self.stats.burst_steps += 1;
+                    self.stats.burst_drafted += eff_draft.len() as u64;
+                    self.stats.burst_accepted += n_acc as u64;
+                } else {
+                    self.burst_drafter.on_normal_result(
+                        eff_draft.len(),
+                        n_acc,
+                        bonus_tok,
+                        normal_lookup_meta,
+                    );
+                }
+            }
+        } else if used_suffix_drafter {
             if let Some(&bonus_tok) = emitted.last() {
                 self.suffix_drafter.on_accept(n_acc, bonus_tok);
             }

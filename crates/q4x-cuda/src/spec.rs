@@ -1169,6 +1169,829 @@ impl SuffixDrafter {
     }
 }
 
+// ============================================================================
+// Burst Speculative Editing (`--burst-edit`):
+// Flat zero-allocation 3-gram index + warm forward-cursor re-locking +
+// AIMD adaptive burst controller over explicit `prediction` buffers, live
+// conversation history, and lazy JSON/diff shadow views.
+// ============================================================================
+
+pub const BURST_SENTINEL: u32 = u32::MAX;
+const BURST_N: usize = 3;
+const BURST_CAND: usize = 64;
+const BURST_MAXLEN: usize = 64;
+const BURST_NONE: u32 = u32::MAX;
+const BURST_HSIZE: usize = 1 << 19; // 512K buckets (2 MiB, lazily allocated)
+const BURST_HMASK: usize = BURST_HSIZE - 1;
+
+/// Flat zero-allocation intrusive 3-gram hash index supporting incremental `sync`,
+/// `truncate`, sentinel-separated multi-buffer indexing, and forward-cursor biased search.
+#[derive(Default)]
+pub struct FlatNgramIndex {
+    head: Vec<u32>,
+    prev: Vec<u32>,
+    pub tok: Vec<u32>,
+}
+
+impl FlatNgramIndex {
+    #[inline]
+    fn hash_ngram(t: &[u32]) -> u64 {
+        let mut h = 1469598103934665603u64;
+        for &tok in &t[..BURST_N] {
+            h ^= tok as u64;
+            h = h.wrapping_mul(1099598103934665603u64 ^ 0x9e37_79b9_7f4a_7c15);
+        }
+        h
+    }
+
+    #[inline]
+    fn bucket_of(t: &[u32]) -> usize {
+        let h = Self::hash_ngram(t);
+        ((h ^ (h >> 32)) as usize) & BURST_HMASK
+    }
+
+    #[inline]
+    fn has_sentinel(t: &[u32]) -> bool {
+        t[..BURST_N].contains(&BURST_SENTINEL)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.tok.is_empty()
+    }
+
+    pub fn clear(&mut self) {
+        if !self.head.is_empty() {
+            self.head.fill(BURST_NONE);
+        }
+        self.prev.clear();
+        self.tok.clear();
+    }
+
+    pub fn truncate(&mut self, c: usize) {
+        if c >= self.tok.len() {
+            return;
+        }
+        if !self.head.is_empty() {
+            let lo = c.max(BURST_N);
+            for p in (lo..self.tok.len()).rev() {
+                if Self::has_sentinel(&self.tok[p - BURST_N..p]) {
+                    continue;
+                }
+                let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
+                if self.head[b] == p as u32 {
+                    self.head[b] = self.prev[p];
+                }
+            }
+        }
+        self.tok.truncate(c);
+        self.prev.truncate(c);
+    }
+
+    pub fn sync(&mut self, src: &[u32], check_prefix: bool) {
+        let mut c = self.tok.len().min(src.len());
+        if check_prefix {
+            let mut k = 0usize;
+            while k < c && self.tok[k] == src[k] {
+                k += 1;
+            }
+            c = k;
+        }
+        if c < self.tok.len() {
+            self.truncate(c);
+        }
+        if src.len() > self.tok.len() {
+            if self.head.is_empty() {
+                self.head.resize(BURST_HSIZE, BURST_NONE);
+            }
+            let old_sz = self.tok.len();
+            self.tok.extend_from_slice(&src[old_sz..]);
+            self.prev.resize(src.len(), BURST_NONE);
+            for p in old_sz.max(BURST_N)..src.len() {
+                if Self::has_sentinel(&self.tok[p - BURST_N..p]) {
+                    continue;
+                }
+                let b = Self::bucket_of(&self.tok[p - BURST_N..p]);
+                self.prev[p] = self.head[b];
+                self.head[b] = p as u32;
+            }
+        }
+    }
+
+    pub fn build(&mut self, src: &[u32]) {
+        self.clear();
+        self.sync(src, false);
+    }
+
+    /// Find the best backward match of `tail` in `self.tok`.
+    /// Returns `Some((cont_pos, match_len, fwd_hit))`.
+    /// When `cursor` is warm, candidates in `[cursor, cursor + fwd_win]` get a `+16` effective
+    /// match-length boost so multi-hunk edits immediately re-lock onto the next unchanged line
+    /// instead of jumping to distant duplicate boilerplate.
+    pub fn find(
+        &self,
+        tail: &[u32],
+        cursor: Option<usize>,
+        fwd_win: usize,
+    ) -> Option<(usize, usize, bool)> {
+        if tail.len() < BURST_N || self.head.is_empty() || self.tok.is_empty() {
+            return None;
+        }
+        let tail_key = &tail[tail.len() - BURST_N..];
+        if Self::has_sentinel(tail_key) {
+            return None;
+        }
+
+        // 1) O(1) fast path: check exact cursor continuation first.
+        if let Some(cur) = cursor {
+            if cur >= BURST_N && cur < self.tok.len() && self.tok[cur] != BURST_SENTINEL {
+                let mut m = 0usize;
+                let max_m = BURST_MAXLEN.min(cur).min(tail.len());
+                while m < max_m
+                    && self.tok[cur - 1 - m] != BURST_SENTINEL
+                    && self.tok[cur - 1 - m] == tail[tail.len() - 1 - m]
+                {
+                    m += 1;
+                }
+                if m >= BURST_N {
+                    return Some((cur, m, true));
+                }
+            }
+        }
+
+        // 2) Scan up to BURST_CAND most-recent occurrences in the 3-gram hash bucket.
+        let b = Self::bucket_of(tail_key);
+        let mut best_pos: Option<usize> = None;
+        let mut best_len = 0usize;
+        let mut best_score = 0usize;
+        let mut best_dist = usize::MAX;
+        let mut best_fwd = false;
+
+        let mut p_u32 = self.head[b];
+        let mut seen = 0usize;
+        while p_u32 != BURST_NONE && seen < BURST_CAND {
+            let p = p_u32 as usize;
+            p_u32 = self.prev[p];
+            seen += 1;
+
+            if p >= self.tok.len() || self.tok[p] == BURST_SENTINEL {
+                continue;
+            }
+            let mut m = 0usize;
+            let max_m = BURST_MAXLEN.min(p).min(tail.len());
+            while m < max_m
+                && self.tok[p - 1 - m] != BURST_SENTINEL
+                && self.tok[p - 1 - m] == tail[tail.len() - 1 - m]
+            {
+                m += 1;
+            }
+            if m < BURST_N {
+                continue;
+            }
+
+            let in_fwd = cursor.is_some_and(|c| p >= c && p <= c.saturating_add(fwd_win));
+            let dist = if in_fwd {
+                p - cursor.unwrap()
+            } else {
+                usize::MAX
+            };
+            let score = m + if in_fwd { 16 } else { 0 };
+
+            let better = if score > best_score {
+                true
+            } else if score == best_score {
+                if in_fwd && best_fwd {
+                    dist < best_dist
+                } else {
+                    m > best_len
+                }
+            } else {
+                false
+            };
+
+            if better {
+                best_pos = Some(p);
+                best_len = m;
+                best_score = score;
+                best_dist = dist;
+                best_fwd = in_fwd;
+            }
+        }
+
+        best_pos.map(|p| (p, best_len, best_fwd))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BurstSource {
+    None,
+    Pred,
+    Hist,
+    Shadow,
+    Numeric,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct BurstMatch {
+    pub src: BurstSource,
+    pub pos: usize,
+    pub len: usize,
+    pub fwd_hit: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct BurstPlan {
+    pub src: BurstSource,
+    pub pos: usize,
+    pub match_len: usize,
+    pub draft: Vec<u32>,
+}
+
+/// Burst Speculative Editing controller (`--burst-edit`):
+/// Combines flat 3-gram indexing over explicit `prediction` buffers + live history + lazy
+/// JSON/diff shadow views, warm forward-cursor re-locking across multi-hunk edits, AIMD
+/// adaptive burst sizing (`24..=127` drafts), and hybrid inline MTP-draft extension!
+pub struct BurstDrafter {
+    tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
+    digit0_id: u32,
+    prompt_len: usize,
+    shadow_built_for: usize,
+
+    pub pred_idx: FlatNgramIndex,
+    pub hist_idx: FlatNgramIndex,
+    pub shadow_idx: FlatNgramIndex,
+
+    // EMA acceptance rates by match-length bucket (<=4, <=8, <=16, >16)
+    hist_rate: [f64; 4],
+    pred_rate: [f64; 4],
+
+    // Warm forward-cursor & AIMD burst state (per request)
+    cursor_src: BurstSource,
+    cursor_pos: Option<usize>,
+    cursor_age: usize,
+    pub burst_bet: usize,
+    cooldown: usize,
+    good: usize,
+    bursts_seen: usize,
+    clean_bursts: usize,
+
+    // Tunables
+    fwd_win: usize,
+    max_cursor_age: usize,
+    hist_smin: usize,
+    pred_smin: usize,
+}
+
+impl BurstDrafter {
+    pub fn new(tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>) -> Self {
+        let digit0_id = tokenizer
+            .as_ref()
+            .and_then(|tk| {
+                let ids = tk.tokenize_segment("0123456789", false);
+                if ids.len() == 10 && (1..10).all(|i| ids[i] == ids[0] + i as u32) {
+                    Some(ids[0])
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(15);
+        Self {
+            tokenizer,
+            digit0_id,
+            prompt_len: 0,
+            shadow_built_for: 0,
+            pred_idx: FlatNgramIndex::default(),
+            hist_idx: FlatNgramIndex::default(),
+            shadow_idx: FlatNgramIndex::default(),
+            hist_rate: [0.30, 0.50, 0.70, 0.85],
+            pred_rate: [0.75, 0.85, 0.92, 0.96],
+            cursor_src: BurstSource::None,
+            cursor_pos: None,
+            cursor_age: 0,
+            burst_bet: 63,
+            cooldown: 0,
+            good: 0,
+            bursts_seen: 0,
+            clean_bursts: 0,
+            fwd_win: 512,
+            max_cursor_age: 512,
+            hist_smin: 4,
+            pred_smin: 4,
+        }
+    }
+
+    #[inline]
+    fn bucket(len: usize) -> usize {
+        if len <= 4 {
+            0
+        } else if len <= 8 {
+            1
+        } else if len <= 16 {
+            2
+        } else {
+            3
+        }
+    }
+
+    pub fn has_prediction(&self) -> bool {
+        !self.pred_idx.is_empty()
+    }
+
+    pub fn reset_request(&mut self) {
+        self.pred_idx.clear();
+        self.pred_rate = [0.75, 0.85, 0.92, 0.96];
+        self.reset_cursor_state();
+    }
+
+    fn reset_cursor_state(&mut self) {
+        self.cursor_src = BurstSource::None;
+        self.cursor_pos = None;
+        self.cursor_age = 0;
+        self.burst_bet = 63;
+        self.cooldown = 0;
+        self.good = 0;
+        self.bursts_seen = 0;
+        self.clean_bursts = 0;
+    }
+
+    pub fn reset(&mut self) {
+        self.prompt_len = 0;
+        self.shadow_built_for = 0;
+        self.hist_idx.clear();
+        self.shadow_idx.clear();
+        self.reset_request();
+    }
+
+    /// Install (or clear) an explicit per-request OpenAI `prediction` token buffer.
+    /// Automatically appends a JSON-escaped mirror copy separated by `BURST_SENTINEL` when
+    /// a tokenizer is present and escaping changes the text, and primes cursor at position 0.
+    pub fn set_prediction(&mut self, pred_tokens: Option<&[u32]>) {
+        self.reset_request();
+        let Some(toks) = pred_tokens else {
+            return;
+        };
+        if toks.is_empty() {
+            return;
+        }
+        let mut buf: Vec<u32> = Vec::with_capacity(toks.len().min(SHADOW_MAX_PROMPT_TOKENS) * 2);
+        let raw_slice = &toks[..toks.len().min(SHADOW_MAX_PROMPT_TOKENS)];
+        if let Some(tk) = &self.tokenizer {
+            // Place JSON-escaped shadow copy BEFORE raw tokens so raw tokens have higher
+            // indices (scanned first in FlatNgramIndex's most-recent-first chain), while
+            // cursor initializes at `raw_start` for O(1) top-of-file lock-on!
+            let mut esc_toks: Vec<u32> = Vec::new();
+            for seg in raw_slice.split(|&t| t == BURST_SENTINEL) {
+                if seg.is_empty() {
+                    continue;
+                }
+                let raw = tk.decode(seg);
+                if raw.len() >= 16 {
+                    let esc = json_escape_shadow(&raw);
+                    if esc != raw {
+                        let ids = tk.tokenize_segment(&esc, false);
+                        if !ids.is_empty() {
+                            if !esc_toks.is_empty() {
+                                esc_toks.push(BURST_SENTINEL);
+                            }
+                            esc_toks.extend_from_slice(&ids);
+                        }
+                    }
+                }
+            }
+            if !esc_toks.is_empty() {
+                buf.extend_from_slice(&esc_toks);
+                buf.push(BURST_SENTINEL);
+            }
+        }
+        let raw_start = buf.len();
+        buf.extend_from_slice(raw_slice);
+        self.pred_idx.build(&buf);
+        self.cursor_src = BurstSource::Pred;
+        self.cursor_pos = Some(raw_start);
+        self.cursor_age = 0;
+        self.burst_bet = 63;
+    }
+
+    /// Record the end of prompt prefill. Preserves any active `prediction` buffer set for this turn.
+    pub fn on_prefill(&mut self, history_len: usize) {
+        if history_len != self.prompt_len {
+            self.prompt_len = history_len;
+            self.shadow_built_for = 0;
+        }
+        if self.has_prediction() {
+            self.cursor_src = BurstSource::Pred;
+            self.cursor_age = 0;
+            self.burst_bet = 63;
+            self.cooldown = 0;
+            self.good = 0;
+            self.bursts_seen = 0;
+            self.clean_bursts = 0;
+        } else {
+            self.reset_cursor_state();
+        }
+    }
+
+    fn ensure_synced(&mut self, history: &[u32]) {
+        self.hist_idx.sync(history, true);
+        let plen = self.prompt_len.min(history.len());
+        if plen >= 16 && self.shadow_built_for != plen {
+            self.shadow_built_for = plen;
+            self.shadow_idx.clear();
+            if let Some(tk) = &self.tokenizer {
+                let slice_start = plen.saturating_sub(SHADOW_MAX_PROMPT_TOKENS);
+                let raw_text = tk.decode(&history[slice_start..plen]);
+                if raw_text.len() >= 32 {
+                    let mut shadow_toks = Vec::with_capacity((plen - slice_start) * 3);
+                    let json_esc = json_escape_shadow(&raw_text);
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&json_esc, false));
+                    shadow_toks.push(BURST_SENTINEL);
+                    let diff_plus = prefix_lines_shadow(&raw_text, '+');
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&diff_plus, false));
+                    shadow_toks.push(BURST_SENTINEL);
+                    let diff_sp = prefix_lines_shadow(&raw_text, ' ');
+                    shadow_toks.extend_from_slice(&tk.tokenize_segment(&diff_sp, false));
+                    self.shadow_idx.build(&shadow_toks);
+                }
+            }
+        }
+    }
+
+    fn buf_of(&self, src: BurstSource) -> &[u32] {
+        match src {
+            BurstSource::Pred => &self.pred_idx.tok,
+            BurstSource::Hist => &self.hist_idx.tok,
+            BurstSource::Shadow => &self.shadow_idx.tok,
+            BurstSource::None | BurstSource::Numeric => &[],
+        }
+    }
+
+    fn build_tail(history: &[u32], last_token: u32, extra: &[u32]) -> Vec<u32> {
+        let keep = BURST_MAXLEN.saturating_sub(1 + extra.len());
+        let start = history.len().saturating_sub(keep);
+        let mut tail = Vec::with_capacity(history.len() - start + 1 + extra.len());
+        tail.extend_from_slice(&history[start..]);
+        tail.push(last_token);
+        tail.extend_from_slice(extra);
+        tail
+    }
+
+    pub fn find_tail(&self, tail: &[u32]) -> Option<BurstMatch> {
+        let cursor_warm = self.cursor_pos.is_some() && self.cursor_age <= self.max_cursor_age;
+
+        let pm = if self.has_prediction() {
+            let c = if cursor_warm && self.cursor_src == BurstSource::Pred {
+                self.cursor_pos
+            } else {
+                None
+            };
+            self.pred_idx
+                .find(tail, c, self.fwd_win)
+                .map(|(pos, len, fwd_hit)| BurstMatch {
+                    src: BurstSource::Pred,
+                    pos,
+                    len,
+                    fwd_hit,
+                })
+        } else {
+            None
+        };
+
+        let hm = if !self.hist_idx.is_empty() {
+            let c = if cursor_warm && self.cursor_src == BurstSource::Hist {
+                self.cursor_pos
+            } else {
+                None
+            };
+            self.hist_idx
+                .find(tail, c, self.fwd_win)
+                .map(|(pos, len, fwd_hit)| BurstMatch {
+                    src: BurstSource::Hist,
+                    pos,
+                    len,
+                    fwd_hit,
+                })
+        } else {
+            None
+        };
+
+        let sm = if !self.shadow_idx.is_empty() {
+            let c = if cursor_warm && self.cursor_src == BurstSource::Shadow {
+                self.cursor_pos
+            } else {
+                None
+            };
+            self.shadow_idx
+                .find(tail, c, self.fwd_win)
+                .map(|(pos, len, fwd_hit)| BurstMatch {
+                    src: BurstSource::Shadow,
+                    pos,
+                    len,
+                    fwd_hit,
+                })
+        } else {
+            None
+        };
+
+        // Pick best between Hist and Shadow first (preferring forward-cursor hit, then length).
+        let best_hs = match (hm, sm) {
+            (Some(h), Some(s)) => {
+                let hs = h.len + if h.fwd_hit { 16 } else { 0 };
+                let ss = s.len + if s.fwd_hit { 16 } else { 0 };
+                if ss > hs { Some(s) } else { Some(h) }
+            }
+            (Some(h), None) => Some(h),
+            (None, Some(s)) => Some(s),
+            (None, None) => None,
+        };
+
+        if let Some(p) = pm {
+            match best_hs {
+                None => return Some(p),
+                Some(h) if p.fwd_hit || p.len + 4 >= h.len => return Some(p),
+                Some(h) => return Some(h),
+            }
+        }
+        best_hs
+    }
+
+    fn emit_from_buf(&self, src: BurstSource, start: usize, max_toks: usize) -> Vec<u32> {
+        let buf = self.buf_of(src);
+        let end = (start + max_toks).min(buf.len());
+        let mut out = Vec::with_capacity(end.saturating_sub(start));
+        for &t in &buf[start..end] {
+            if t == BURST_SENTINEL {
+                break;
+            }
+            out.push(t);
+        }
+        out
+    }
+
+    /// Decide whether to fire a wide prefill-path burst verification (`16..=max_k` draft tokens).
+    /// Tuned for `q4x`'s 10 ms `M=8` CUDA graph + O(1) ReplaySSM zero-refeed rollback:
+    /// - Short unverified matches (4..9 tok) probe on the 10 ms `M=8` CUDA graph first (`draft_inline`
+    ///   or `extend_neural_draft`) so false positives inside edit hunks never pay an eager pass.
+    /// - Once verified (`good >= 4`) or on a strong match (`m.len >= 10`, or `m.len >= 8` with
+    ///   explicit `prediction`), fires `63 -> 95 -> 127` token bursts directly!
+    pub fn plan_burst(
+        &mut self,
+        history: &[u32],
+        last_token: u32,
+        max_k: usize,
+    ) -> Option<BurstPlan> {
+        if self.cooldown > 0 || max_k < 16 {
+            return None;
+        }
+        self.ensure_synced(history);
+
+        let min_draft = 16usize;
+        let tail = Self::build_tail(history, last_token, &[]);
+        if let Some(m) = self.find_tail(&tail) {
+            let trigger = match m.src {
+                BurstSource::Pred => {
+                    // Require verified M=8 lock-on (`good >= 4`) or >=10-tok match so 6-8 tok
+                    // structural indentation inside edit hunks probes on the 10 ms M=8 graph first.
+                    m.len >= 10 || (self.good >= self.pred_smin && m.len >= 4)
+                }
+                BurstSource::Hist | BurstSource::Shadow => {
+                    self.prompt_len >= 128
+                        && ((self.good >= self.hist_smin && m.len >= 4) || m.len >= 10)
+                }
+                BurstSource::None | BurstSource::Numeric => false,
+            };
+
+            if trigger {
+                let target_k = self.burst_bet.clamp(63.min(max_k), max_k);
+                let draft = self.emit_from_buf(m.src, m.pos, target_k);
+                if draft.len() >= min_draft {
+                    return Some(BurstPlan {
+                        src: m.src,
+                        pos: m.pos,
+                        match_len: m.len,
+                        draft,
+                    });
+                }
+            }
+        }
+
+        // Numeric progression fallback (tables, numbered lists, coordinates).
+        let num_cap = self.burst_bet.clamp(min_draft, max_k.min(63));
+        let num_d = numeric_progression_draft(history, last_token, self.digit0_id, num_cap);
+        if num_d.len() >= min_draft {
+            return Some(BurstPlan {
+                src: BurstSource::Numeric,
+                pos: 0,
+                match_len: 8,
+                draft: num_d,
+            });
+        }
+
+        None
+    }
+
+    /// Inline `M <= 8` CUDA-graph lookup drafter: fires as a cheap 10 ms probe on prediction
+    /// matches, warm forward-cursor re-locks (`len >= 4`), or strong history matches (`len >= 6`).
+    pub fn draft_inline(
+        &mut self,
+        history: &[u32],
+        last_token: u32,
+        max_k: usize,
+        allow_short: bool,
+    ) -> Option<BurstPlan> {
+        if max_k == 0 {
+            return None;
+        }
+        self.ensure_synced(history);
+        let tail = Self::build_tail(history, last_token, &[]);
+        if let Some(m) = self.find_tail(&tail) {
+            let strong = match m.src {
+                BurstSource::Pred => (m.fwd_hit && m.len >= 4) || m.len >= 6,
+                BurstSource::Hist | BurstSource::Shadow => {
+                    allow_short
+                        || (self.bursts_seen > 0 && m.fwd_hit && m.len >= 4)
+                        || (self.prompt_len >= 128 && m.len >= 6)
+                        || m.len >= 9
+                }
+                BurstSource::None | BurstSource::Numeric => false,
+            };
+            if strong {
+                let draft = self.emit_from_buf(m.src, m.pos, max_k);
+                if draft.len() >= if allow_short { 1 } else { 5 } {
+                    return Some(BurstPlan {
+                        src: m.src,
+                        pos: m.pos,
+                        match_len: m.len,
+                        draft,
+                    });
+                }
+            }
+        }
+        if allow_short {
+            let num_d = numeric_progression_draft(history, last_token, self.digit0_id, max_k);
+            if !num_d.is_empty() {
+                return Some(BurstPlan {
+                    src: BurstSource::Numeric,
+                    pos: 0,
+                    match_len: 8,
+                    draft: num_d,
+                });
+            }
+        }
+        None
+    }
+
+    /// Hybrid MTP + Burst lookup extension within the `M = 8` CUDA graph:
+    /// Only activates during active edit sessions (`bursts_seen > 0 || has_prediction()`) so
+    /// pure greenfield codegen has zero overhead. When MTP finishes a short edit hunk and
+    /// re-enters the warm forward window or prediction buffer, fills remaining slots up to
+    /// `max_total` (`<= 7`) so edit-end + re-lock happen in the SAME 10 ms graph step!
+    pub fn extend_neural_draft(
+        &mut self,
+        history: &[u32],
+        last_token: u32,
+        draft: &mut Vec<u32>,
+        max_total: usize,
+    ) -> Option<(BurstSource, usize, usize)> {
+        if draft.len() >= max_total || (self.bursts_seen == 0 && !self.has_prediction()) {
+            return None;
+        }
+        self.ensure_synced(history);
+        let tail = Self::build_tail(history, last_token, draft);
+        let m = self.find_tail(&tail)?;
+        let ok = match m.src {
+            BurstSource::Pred => m.len >= 3,
+            BurstSource::Hist | BurstSource::Shadow => m.fwd_hit && m.len >= 3,
+            BurstSource::None | BurstSource::Numeric => false,
+        };
+        if !ok {
+            return None;
+        }
+        let room = max_total - draft.len();
+        let ext = self.emit_from_buf(m.src, m.pos, room);
+        if ext.is_empty() {
+            return None;
+        }
+        draft.extend_from_slice(&ext);
+        Some((m.src, m.pos, m.len))
+    }
+
+    fn update_rate(&mut self, src: BurstSource, match_len: usize, accepted: bool) {
+        let b = Self::bucket(match_len);
+        let r = match src {
+            BurstSource::Pred => &mut self.pred_rate[b],
+            BurstSource::Hist | BurstSource::Shadow => &mut self.hist_rate[b],
+            BurstSource::None | BurstSource::Numeric => return,
+        };
+        *r = 0.9 * *r + 0.1 * if accepted { 1.0 } else { 0.0 };
+    }
+
+    /// Update warm forward cursor + AIMD burst window after a wide burst verification of `drafted`
+    /// tokens where `accepted` matched (`0 <= accepted <= drafted`) and `bonus_token` was emitted.
+    pub fn on_burst_result(
+        &mut self,
+        src: BurstSource,
+        start_pos: usize,
+        match_len: usize,
+        drafted: usize,
+        accepted: usize,
+        bonus_token: u32,
+        max_k: usize,
+    ) {
+        let full = accepted == drafted;
+        if src != BurstSource::Numeric {
+            self.update_rate(src, match_len, accepted >= 8 || full);
+        }
+
+        if full {
+            if src != BurstSource::Numeric && src != BurstSource::None {
+                let buf = self.buf_of(src);
+                let mut next_pos = start_pos + accepted;
+                if next_pos < buf.len() && buf[next_pos] == bonus_token {
+                    next_pos += 1;
+                }
+                self.cursor_src = src;
+                self.cursor_pos = Some(next_pos);
+                self.cursor_age = 0;
+            }
+            self.good += accepted;
+            self.bursts_seen += 1;
+            self.clean_bursts += 1;
+            // AIMD ramp tuned for q4x O(1) zero-refeed rollback:
+            // Stay at 63 across short/medium multi-hunk spans; ramp straight to 127 after 2
+            // consecutive 100%-clean bursts so long uninterrupted copies run at M=128 (~1,400+ tok/s).
+            let next_bet = if self.clean_bursts >= 2 {
+                max_k
+            } else {
+                63.min(max_k)
+            };
+            self.burst_bet = next_bet.min(max_k);
+            self.cooldown = 0;
+        } else if accepted >= 12 {
+            // Partial accept: hit an edit hunk boundary! Keep cursor locked right at the boundary
+            // and reset burst_bet to 63 (never below 63 on 2x3090 because O(1) rollback is free
+            // and M=64 amortizes MoE bandwidth cleanly).
+            if src != BurstSource::Numeric && src != BurstSource::None {
+                self.cursor_src = src;
+                self.cursor_pos = Some(start_pos + accepted);
+                self.cursor_age = 1;
+            }
+            self.good = 0;
+            self.bursts_seen += 1;
+            self.clean_bursts = 0;
+            self.burst_bet = 63.min(max_k);
+            self.cooldown = 0;
+        } else {
+            // Bad burst: short cooldown so MTP/DFlash2 M=8 CUDA graph handles novel code cleanly.
+            if accepted > 0 && src != BurstSource::Numeric && src != BurstSource::None {
+                self.cursor_src = src;
+                self.cursor_pos = Some(start_pos + accepted);
+            }
+            self.cursor_age = self.cursor_age.saturating_add(accepted + 1);
+            self.good = 0;
+            self.clean_bursts = 0;
+            self.burst_bet = 63.min(max_k);
+            self.cooldown = if accepted == 0 { 2 } else { 1 };
+        }
+    }
+
+    /// Update warm cursor, `good` streak, and `cooldown` after a normal (`M <= 8`) verify round.
+    pub fn on_normal_result(
+        &mut self,
+        drafted: usize,
+        accepted: usize,
+        bonus_token: u32,
+        lookup_info: Option<(BurstSource, usize, usize, usize)>, // (src, start_pos, match_len, offset_in_draft)
+    ) {
+        if self.cooldown > 0 {
+            self.cooldown -= 1;
+        }
+        if let Some((src, start_pos, match_len, offset)) = lookup_info {
+            if accepted > offset && src != BurstSource::None && src != BurstSource::Numeric {
+                let lk_acc = accepted - offset;
+                self.good += lk_acc;
+                let buf = self.buf_of(src);
+                let mut next_pos = start_pos + lk_acc;
+                if accepted == drafted && next_pos < buf.len() && buf[next_pos] == bonus_token {
+                    next_pos += 1;
+                    self.good += 1;
+                }
+                self.cursor_src = src;
+                self.cursor_pos = Some(next_pos);
+                self.cursor_age = 0;
+                self.update_rate(src, match_len, true);
+                if accepted < drafted {
+                    self.good = 0;
+                }
+                return;
+            }
+            if accepted == offset && src != BurstSource::None && src != BurstSource::Numeric {
+                self.update_rate(src, match_len, false);
+            }
+        }
+        self.cursor_age = self.cursor_age.saturating_add(accepted + 1);
+        self.good = 0;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1295,5 +2118,107 @@ mod tests {
             out,
             vec![d0 + 6, sep, d0 + 7, sep, d0 + 8, sep, d0 + 9, sep, d0 + 1, d0]
         );
+    }
+
+    #[test]
+    fn flat_ngram_forward_cursor_beats_distant_duplicate() {
+        // File has repeated boilerplate [10, 11, 12, 13] at pos 50 (near cursor=40)
+        // and a LONGER match [9, 10, 11, 12, 13] at pos 900 (far away).
+        let mut doc: Vec<u32> = (1000..2000).collect();
+        doc[50..58].copy_from_slice(&[10, 11, 12, 13, 200, 201, 202, 203]);
+        doc[900..909].copy_from_slice(&[9, 10, 11, 12, 13, 999, 998, 997, 996]);
+
+        let mut idx = FlatNgramIndex::default();
+        idx.build(&doc);
+
+        let tail = vec![9, 10, 11, 12, 13];
+        // Without cursor, longer match at 905 wins (len=5 -> continues 999..).
+        let (p_no_cur, l_no_cur, fwd_no) = idx.find(&tail, None, 512).unwrap();
+        assert_eq!(p_no_cur, 905);
+        assert_eq!(l_no_cur, 5);
+        assert!(!fwd_no);
+
+        // With warm cursor=40, forward window [40..552] gives +16 score boost -> re-locks at 54!
+        let (p_cur, l_cur, fwd_yes) = idx.find(&tail, Some(40), 512).unwrap();
+        assert_eq!(p_cur, 54);
+        assert_eq!(l_cur, 4);
+        assert!(fwd_yes);
+        assert_eq!(doc[p_cur], 200);
+    }
+
+    #[test]
+    fn burst_drafter_multi_hunk_relock_aimd_and_extend() {
+        // Build a 400-token source file in prompt.
+        let file: Vec<u32> = (100..500).collect();
+        let mut bd = BurstDrafter::new(None);
+        bd.on_prefill(file.len());
+
+        // Start rewriting the file: 10 matching tokens [100..=109] triggers initial 63-tok burst!
+        let mut hist = file.clone();
+        hist.extend_from_slice(&[9000, 100, 101, 102, 103, 104, 105, 106, 107, 108]);
+        let bp1 = bd.plan_burst(&hist, 109, 127).expect("initial burst should fire");
+        assert_eq!(bp1.src, BurstSource::Hist);
+        assert_eq!(bp1.draft.len(), 63);
+        assert_eq!(bp1.draft[0], 110);
+
+        // Full accept 1 -> stays at 63; full accept 2 -> AIMD ramps to 127!
+        bd.on_burst_result(bp1.src, bp1.pos, bp1.match_len, 63, 63, 173, 127);
+        assert_eq!(bd.burst_bet, 63);
+        hist.push(109);
+        hist.extend_from_slice(&bp1.draft);
+        let bp1b = bd.plan_burst(&hist, 173, 127).expect("second burst should fire");
+        assert_eq!(bp1b.draft.len(), 63);
+        bd.on_burst_result(bp1b.src, bp1b.pos, bp1b.match_len, 63, 63, 237, 127);
+        assert_eq!(bd.burst_bet, 127);
+
+        // Advance history and fire 127-tok burst, then simulate partial accept (20 tok) hitting an edit hunk!
+        hist.push(173);
+        hist.extend_from_slice(&bp1b.draft);
+        let bp2 = bd.plan_burst(&hist, 237, 127).expect("third burst should fire");
+        assert_eq!(bp2.draft.len(), 127);
+        assert_eq!(bp2.draft[0], 238);
+        // Partial accept of 20 tokens + edit bonus token 7777 -> keeps cursor locked near 258, resets bet to 63!
+        bd.on_burst_result(bp2.src, bp2.pos, bp2.match_len, 127, 20, 7777, 127);
+        assert_eq!(bd.burst_bet, 63);
+
+        // Simulate 3-token edit [7777, 7778, 7779], then MTP proposes [7780, 265, 266, 267] re-entering file!
+        hist.push(237);
+        hist.extend_from_slice(&bp2.draft[..20]);
+        hist.extend_from_slice(&[7777, 7778]);
+        let mut mtp = vec![7780, 265, 266, 267];
+        let ext = bd.extend_neural_draft(&hist, 7779, &mut mtp, 7);
+        assert!(ext.is_some(), "should seamlessly extend MTP draft upon forward re-lock");
+        assert_eq!(mtp, vec![7780, 265, 266, 267, 268, 269, 270]);
+
+        // After that normal round accepts all 7 + bonus 271, plan_burst IMMEDIATELY re-locks on the next step!
+        let (esrc, epos, elen) = ext.unwrap();
+        bd.on_normal_result(7, 7, 271, Some((esrc, epos, elen, 4)));
+        hist.push(7779);
+        hist.extend_from_slice(&mtp);
+        let bp3 = bd.plan_burst(&hist, 271, 127).expect("post-edit re-lock burst should fire");
+        assert_eq!(bp3.draft[0], 272);
+    }
+
+    #[test]
+    fn burst_drafter_explicit_prediction_and_cooldown() {
+        let pred: Vec<u32> = (500..650).collect();
+        let mut bd = BurstDrafter::new(None);
+        bd.set_prediction(Some(&pred));
+        bd.on_prefill(20);
+
+        // 10-token match fires burst directly from explicit prediction near pos 0!
+        let hist = vec![1, 2, 3, 4, 5, 500, 501, 502, 503, 504, 505, 506, 507, 508];
+        let bp = bd.plan_burst(&hist, 509, 127).expect("prediction burst should fire on 10-tok match");
+        assert_eq!(bp.src, BurstSource::Pred);
+        assert_eq!(bp.draft[0], 510);
+
+        // Bad burst (0 accepted) -> triggers cooldown=2 so we don't thrash!
+        bd.on_burst_result(bp.src, bp.pos, bp.match_len, bp.draft.len(), 0, 9999, 127);
+        assert!(bd.plan_burst(&hist, 509, 127).is_none());
+        bd.on_normal_result(4, 2, 9998, None);
+        assert!(bd.plan_burst(&hist, 509, 127).is_none());
+        bd.on_normal_result(4, 2, 9997, None);
+        // After 2 normal rounds, cooldown expires and burst can fire again.
+        assert!(bd.plan_burst(&hist, 509, 127).is_some());
     }
 }

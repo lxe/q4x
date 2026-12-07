@@ -105,6 +105,65 @@ pub struct ChatCompletionRequest {
     pub writer_overlay: Option<String>,
     #[serde(default)]
     pub writer_scale: Option<f32>,
+    /// OpenAI Predicted Outputs (`{"type": "content", "content": "..."}`, array of text parts, or string).
+    #[serde(default)]
+    pub prediction: Option<Value>,
+    /// Per-request Burst Speculative Editing toggle (`true`/`false`; omits to use server `--burst-edit` flag).
+    #[serde(default)]
+    pub burst_edit: Option<bool>,
+}
+
+const PRED_MAX_TOKENS: usize = 32_768;
+const PRED_SENTINEL: u32 = u32::MAX;
+
+/// Parse OpenAI Predicted Outputs (`prediction` field) into sentinel-separated token IDs.
+fn parse_openai_prediction(
+    pred: Option<&Value>,
+    tok: &dyn crate::chat::ChatTokenizer,
+) -> Option<Vec<u32>> {
+    let val = pred?;
+    let mut texts: Vec<String> = Vec::new();
+    fn collect_text(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::String(s) if !s.is_empty() => out.push(s.clone()),
+            Value::Array(arr) => {
+                for item in arr {
+                    collect_text(item, out);
+                }
+            }
+            Value::Object(map) => {
+                if let Some(c) = map.get("content") {
+                    collect_text(c, out);
+                } else if let Some(t) = map.get("text") {
+                    collect_text(t, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    collect_text(val, &mut texts);
+    if texts.is_empty() {
+        return None;
+    }
+    let mut out: Vec<u32> = Vec::new();
+    for t in &texts {
+        let ids = tok.encode_plain(t);
+        if ids.is_empty() {
+            continue;
+        }
+        if !out.is_empty() {
+            if out.len() + 1 >= PRED_MAX_TOKENS {
+                break;
+            }
+            out.push(PRED_SENTINEL);
+        }
+        let room = PRED_MAX_TOKENS.saturating_sub(out.len());
+        if room == 0 {
+            break;
+        }
+        out.extend_from_slice(&ids[..ids.len().min(room)]);
+    }
+    if out.is_empty() { None } else { Some(out) }
 }
 
 pub(crate) fn resolve_cvec_scale(
@@ -220,18 +279,22 @@ pub async fn chat_completions(
         .unwrap_or(st.cfg.default_max_tokens);
     let max_new = requested_max.min(st.cfg.ctx.saturating_sub(prompt_ids.len()));
 
+    let prediction = parse_openai_prediction(req.prediction.as_ref(), st.tok.as_ref());
+    let burst_edit = req.burst_edit.or(if prediction.is_some() { Some(true) } else { None });
     let params = GenParams {
         max_new,
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 63,
+        max_draft: 127,
         cvec_scale: resolve_cvec_scale(
             req.cvec_scale,
             req.control_vector,
             req.experimental_speed_projection,
         ),
         overlays,
+        burst_edit,
+        prediction,
     };
 
     let id = request_id("chatcmpl-");
@@ -614,6 +677,12 @@ pub struct ResponsesRequest {
     pub writer_overlay: Option<String>,
     #[serde(default)]
     pub writer_scale: Option<f32>,
+    /// OpenAI Predicted Outputs (`{"type": "content", "content": "..."}`, array of text parts, or string).
+    #[serde(default)]
+    pub prediction: Option<Value>,
+    /// Per-request Burst Speculative Editing toggle (`true`/`false`; omits to use server `--burst-edit` flag).
+    #[serde(default)]
+    pub burst_edit: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -722,18 +791,22 @@ pub async fn responses(
         .unwrap_or(st.cfg.default_max_tokens)
         .min(st.cfg.ctx.saturating_sub(prompt_ids.len()));
 
+    let prediction = parse_openai_prediction(req.prediction.as_ref(), st.tok.as_ref());
+    let burst_edit = req.burst_edit.or(if prediction.is_some() { Some(true) } else { None });
     let params = GenParams {
         max_new,
         sampling,
         stop_token_ids: st.tok.control_ids().stop_ids(),
         images: Arc::new(images),
-        max_draft: 63,
+        max_draft: 127,
         cvec_scale: resolve_cvec_scale(
             req.cvec_scale,
             req.control_vector,
             req.experimental_speed_projection,
         ),
         overlays,
+        burst_edit,
+        prediction,
     };
 
     let resp_id = request_id("resp_");

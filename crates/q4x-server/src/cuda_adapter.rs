@@ -42,6 +42,7 @@ pub struct CudaEngineOptions {
     pub lm_head_overlays: Vec<LmHeadOverlaySpec>,
     pub writer_overlays: Vec<WriterOverlaySpec>,
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
+    pub burst_edit: bool,
 }
 
 /// Thin adapter implementing `InferenceEngine` over `q4x_cuda::Q4xEngine`.
@@ -97,6 +98,7 @@ impl CudaEngine {
             lm_head_overlays: opts.lm_head_overlays,
             writer_overlays: opts.writer_overlays,
             tokenizer: opts.tokenizer,
+            burst_edit: opts.burst_edit,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
         Ok(Self {
@@ -139,6 +141,16 @@ impl InferenceEngine for CudaEngine {
         writer_scale: Option<f32>,
     ) -> Result<()> {
         self.inner.set_overlays(lm_head, writer, writer_scale)
+    }
+
+    fn set_burst_edit(&mut self, enabled: Option<bool>) -> Result<()> {
+        self.inner.set_burst_edit(enabled);
+        Ok(())
+    }
+
+    fn set_prediction(&mut self, tokens: Option<&[u32]>) -> Result<()> {
+        self.inner.set_prediction(tokens);
+        Ok(())
     }
 
     fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {
@@ -239,6 +251,9 @@ impl InferenceEngine for CudaEngine {
             spec_steps: s.spec_steps as usize,
             spec_drafted: s.spec_drafted as usize,
             spec_accepted_draft: s.spec_accepted as usize,
+            burst_steps: s.burst_steps as usize,
+            burst_drafted: s.burst_drafted as usize,
+            burst_accepted: s.burst_accepted as usize,
             gpu0_wait_us: s.last_gpu0_wait_us,
             gpu1_wait_us: s.last_gpu1_wait_us,
             gpu0_vram_used_mb: s.gpu0_weight_mb + s.kv_vram_mb,

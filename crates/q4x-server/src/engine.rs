@@ -112,6 +112,9 @@ pub struct EngineStats {
     pub spec_steps: usize,
     pub spec_drafted: usize,
     pub spec_accepted_draft: usize,
+    pub burst_steps: usize,
+    pub burst_drafted: usize,
+    pub burst_accepted: usize,
     pub gpu0_wait_us: f64,
     pub gpu1_wait_us: f64,
     pub gpu0_vram_used_mb: f64,
@@ -243,6 +246,16 @@ pub trait InferenceEngine: Send {
         Ok(())
     }
 
+    /// Enable or disable Burst Speculative Editing for the active request (`None` = server default).
+    fn set_burst_edit(&mut self, _enabled: Option<bool>) -> Result<()> {
+        Ok(())
+    }
+
+    /// Install (or clear) an explicit per-request OpenAI `prediction` token buffer.
+    fn set_prediction(&mut self, _tokens: Option<&[u32]>) -> Result<()> {
+        Ok(())
+    }
+
     /// Current engine telemetry & timing breakdown.
     fn stats(&self) -> EngineStats;
 }
@@ -284,6 +297,10 @@ pub struct GenParams {
     pub cvec_scale: Option<f32>,
     /// Optional per-request `lm_head` + writer-projection overlays.
     pub overlays: OverlaySelection,
+    /// Optional per-request Burst Speculative Editing toggle (`None` = server CLI default).
+    pub burst_edit: Option<bool>,
+    /// Optional per-request OpenAI `prediction` token buffer (sentinel-separated by `u32::MAX`).
+    pub prediction: Option<Vec<u32>>,
 }
 
 impl Default for GenParams {
@@ -293,9 +310,11 @@ impl Default for GenParams {
             sampling: SamplingParams::qwen4_thinking(),
             stop_token_ids: Vec::new(),
             images: Arc::new(Vec::new()),
-            max_draft: 63,
+            max_draft: 127,
             cvec_scale: None,
             overlays: OverlaySelection::default(),
+            burst_edit: None,
+            prediction: None,
         }
     }
 }
@@ -608,6 +627,7 @@ fn execute_job<E: InferenceEngine>(
 
     let t_prefill = Instant::now();
     engine.set_cvec_scale(job.params.cvec_scale)?;
+    engine.set_burst_edit(job.params.burst_edit)?;
     engine.set_overlays(
         job.params.overlays.lm_head.as_deref(),
         job.params.overlays.writer.as_deref(),
@@ -646,6 +666,8 @@ fn execute_job<E: InferenceEngine>(
     };
 
     let prefill_ms = t_prefill.elapsed().as_secs_f64() * 1e3;
+    // Install per-request OpenAI `prediction` buffer AFTER prefill/reset so `reset()` cannot clear it.
+    engine.set_prediction(job.params.prediction.as_deref())?;
     if job
         .tx
         .send(EngineEvent::Prefilled {
