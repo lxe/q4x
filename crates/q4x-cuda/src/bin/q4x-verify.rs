@@ -341,6 +341,7 @@ fn run_bench(args: &[String]) -> Result<()> {
         model_path: model.clone(),
         source_dir: arg_val(args, "--ple").map(PathBuf::from),
         dflash2_path: arg_val(args, "--dflash2").map(PathBuf::from),
+        mtp_path: arg_val(args, "--mtp").map(PathBuf::from),
         draft_vocab_path: arg_val(args, "--draft-vocab").map(PathBuf::from),
         expert_rank_path: arg_val(args, "--rank").map(PathBuf::from),
         topology: topo,
@@ -408,6 +409,8 @@ fn run_bench(args: &[String]) -> Result<()> {
     let mut cur = first_tok;
     let mut generated = 0usize;
     let mut gen_toks: Vec<u32> = Vec::with_capacity(gen_len + 8);
+    let mut slot_trials = [0u64; 8];
+    let mut slot_accept = [0u64; 8];
     let t_dec = Instant::now();
     if spec_mode == SpecMode::None {
         for _ in 0..gen_len {
@@ -416,14 +419,23 @@ fn run_bench(args: &[String]) -> Result<()> {
             generated += 1;
         }
     } else {
-        let max_draft = match spec_mode {
+        let default_draft = match spec_mode {
             SpecMode::Dflash2 => 7,
-            SpecMode::Mtp => 4,
+            SpecMode::Mtp => 5,
             SpecMode::Lookup => 8,
             SpecMode::None => 0,
         };
+        let max_draft: usize = arg_val(args, "--max-draft")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(default_draft);
         while generated < gen_len {
             let out = engine.spec_step(cur, max_draft, &params, &mut rng)?;
+            for s in 0..out.drafted.min(8) {
+                slot_trials[s] += 1;
+                if s < out.accepted_draft {
+                    slot_accept[s] += 1;
+                }
+            }
             gen_toks.extend_from_slice(&out.tokens);
             generated += out.tokens.len();
             cur = *out.tokens.last().unwrap();
@@ -432,8 +444,13 @@ fn run_bench(args: &[String]) -> Result<()> {
     let dec_s = t_dec.elapsed().as_secs_f64();
     let end_st = engine.stats();
     println!("First 24 toks: {:?}", &gen_toks[..gen_toks.len().min(24)]);
+    let slot_str: String = (0..8)
+        .filter(|&s| slot_trials[s] > 0)
+        .map(|s| format!("d{}={:.2}", s + 1, slot_accept[s] as f64 / slot_trials[s] as f64))
+        .collect::<Vec<_>>()
+        .join(" ");
     println!(
-        "Decode ({generated} tok, spec={spec_mode:?}): {:.1} ms ({:.1} tok/s) | spec_steps={} drafted={} accepted={} (avg {:.2} tok/step)",
+        "Decode ({generated} tok, spec={spec_mode:?}): {:.1} ms ({:.1} tok/s) | spec_steps={} drafted={} accepted={} (avg {:.2} tok/step) | {}",
         dec_s * 1e3,
         generated as f64 / dec_s,
         end_st.spec_steps,
@@ -443,7 +460,8 @@ fn run_bench(args: &[String]) -> Result<()> {
             (end_st.spec_accepted + end_st.spec_steps) as f64 / end_st.spec_steps as f64
         } else {
             1.0
-        }
+        },
+        slot_str
     );
     Ok(())
 }

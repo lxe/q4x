@@ -128,6 +128,142 @@ extern "C" __global__ void sampler_argmax_p2(
     }
 }
 
+// Single-pass online-softmax + argmax Pass 1 for 1-row draft confidence (e.g. MTP 40K draft head).
+// Reads logits[V] once and outputs per-block (best_v, best_i, sum_exp_shifted).
+// grid (128, 1, 1), block 256
+extern "C" __global__ void sampler_argmax_conf_p1(
+    const float* __restrict__ logits,
+    float* __restrict__ block_val,
+    int* __restrict__ block_idx,
+    float* __restrict__ block_sum,
+    int V
+) {
+    __shared__ float sv[8];
+    __shared__ int si[8];
+    __shared__ float ss[8];
+    const int b = blockIdx.x;
+    const int tid = threadIdx.x;
+
+    float best_v = -INFINITY;
+    int best_i = 0;
+    float sum_e = 0.0f;
+    const int stride = gridDim.x * blockDim.x;
+    for (int i = b * blockDim.x + tid; i < V; i += stride) {
+        float v = logits[i];
+        if (v > best_v) {
+            sum_e = (best_v == -INFINITY) ? 1.0f : (sum_e * __expf(best_v - v) + 1.0f);
+            best_v = v;
+            best_i = i;
+        } else {
+            sum_e += __expf(v - best_v);
+        }
+    }
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        float os = __shfl_xor_sync(0xffffffffu, sum_e, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            float scale = (best_v == -INFINITY) ? 0.0f : __expf(best_v - ov);
+            sum_e = os + sum_e * scale;
+            best_v = ov;
+            best_i = oi;
+        } else if (ov != -INFINITY) {
+            sum_e += os * __expf(ov - best_v);
+        }
+    }
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) {
+        sv[warp] = best_v;
+        si[warp] = best_i;
+        ss[warp] = sum_e;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mv = sv[0];
+        int mi = si[0];
+        float ms = ss[0];
+        for (int w = 1; w < 8; ++w) {
+            float ov = sv[w];
+            int oi = si[w];
+            float os = ss[w];
+            if (ov > mv || (ov == mv && oi < mi)) {
+                float scale = (mv == -INFINITY) ? 0.0f : __expf(mv - ov);
+                ms = os + ms * scale;
+                mv = ov;
+                mi = oi;
+            } else if (ov != -INFINITY) {
+                ms += os * __expf(ov - mv);
+            }
+        }
+        block_val[b] = mv;
+        block_idx[b] = mi;
+        block_sum[b] = ms;
+    }
+}
+
+// Single-pass online-softmax + argmax Pass 2: grid (1, 1, 1), block 128.
+// Writes out_tok_prob[0] = best_idx (u32), out_tok_prob[1] = float_as_uint(p_max) for 1x 8-byte D2H!
+extern "C" __global__ void sampler_argmax_conf_p2(
+    const float* __restrict__ block_val,
+    const int* __restrict__ block_idx,
+    const float* __restrict__ block_sum,
+    unsigned int* __restrict__ out_tok_prob,
+    int n_blocks
+) {
+    __shared__ float sv[4];
+    __shared__ int si[4];
+    __shared__ float ss[4];
+    const int tid = threadIdx.x;
+    float best_v = (tid < n_blocks) ? block_val[tid] : -INFINITY;
+    int best_i = (tid < n_blocks) ? block_idx[tid] : 0;
+    float sum_e = (tid < n_blocks) ? block_sum[tid] : 0.0f;
+
+#pragma unroll
+    for (int off = 16; off > 0; off >>= 1) {
+        float ov = __shfl_xor_sync(0xffffffffu, best_v, off);
+        int oi = __shfl_xor_sync(0xffffffffu, best_i, off);
+        float os = __shfl_xor_sync(0xffffffffu, sum_e, off);
+        if (ov > best_v || (ov == best_v && oi < best_i)) {
+            float scale = (best_v == -INFINITY) ? 0.0f : __expf(best_v - ov);
+            sum_e = os + sum_e * scale;
+            best_v = ov;
+            best_i = oi;
+        } else if (ov != -INFINITY) {
+            sum_e += os * __expf(ov - best_v);
+        }
+    }
+    const int warp = tid >> 5, lane = tid & 31;
+    if (lane == 0) {
+        sv[warp] = best_v;
+        si[warp] = best_i;
+        ss[warp] = sum_e;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        float mv = sv[0];
+        int mi = si[0];
+        float ms = ss[0];
+        for (int w = 1; w < 4; ++w) {
+            float ov = sv[w];
+            int oi = si[w];
+            float os = ss[w];
+            if (ov > mv || (ov == mv && oi < mi)) {
+                float scale = (mv == -INFINITY) ? 0.0f : __expf(mv - ov);
+                ms = os + ms * scale;
+                mv = ov;
+                mi = oi;
+            } else if (ov != -INFINITY) {
+                ms += os * __expf(ov - mv);
+            }
+        }
+        float p_max = (ms > 0.0f) ? (1.0f / ms) : 0.0f;
+        out_tok_prob[0] = (unsigned int)mi;
+        out_tok_prob[1] = __float_as_uint(p_max);
+    }
+}
+
 // HyperQwen Sort-Free Small Top-K (`k <= 64`, default `k = 20`) + Temperature + Top-P Sampler!
 //
 // Pass 1: Each of 64 blocks finds its local top-K candidates in a tiny register/shared heap

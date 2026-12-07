@@ -146,6 +146,8 @@ pub struct ModelState {
     pub loop_qsa: Vec<Vec<Option<QsaLayerState>>>,
     /// Optional MTP layer QSA cache
     pub mtp_qsa: Option<QsaLayerState>,
+    /// Number of exact positions `0..mtp_kv_pos` currently populated in `mtp_qsa`
+    pub mtp_kv_pos: usize,
     /// Optional DFlash2 sliding-window KV ring
     pub dflash2: Option<DFlash2State>,
     /// Pre-uploaded device pointer tables for 1-launch batched GDN+PLE rollback (GPU0 & optional GPU1)
@@ -367,6 +369,7 @@ impl ModelState {
             loop_gdn,
             loop_qsa,
             mtp_qsa,
+            mtp_kv_pos: 0,
             dflash2,
             rb_g0,
             rb_g1,
@@ -394,6 +397,7 @@ impl ModelState {
 
     pub fn reset(&mut self, gpu0: &Gpu, gpu1: Option<&Gpu>) -> Result<()> {
         self.pos = 0;
+        self.mtp_kv_pos = 0;
         self.token_history.clear();
         gpu0.memset(self.ple_hist.ptr, self.ple_hist.bytes)?;
         for st in self
@@ -518,6 +522,8 @@ impl ModelState {
         gpu0: &Gpu,
         gpu1: Option<&Gpu>,
         logits: Option<Vec<f32>>,
+        mtp_last_streams_ptr: Option<u64>,
+        hc_dim_bytes: usize,
     ) -> Result<EngineSnapshot> {
         gpu0.sync()?;
         if let Some(g1) = gpu1 {
@@ -604,6 +610,45 @@ impl ModelState {
             }
         }
 
+        // 4. Append MTP QSA KV + Indexer K + last Layer-39 streams so multi-turn prefix cache
+        //    restores keep 100% bit-exact MTP context across exact & suffix hits!
+        if let Some(mst) = &self.mtp_qsa {
+            let mpos = self.mtp_kv_pos.min(pos);
+            let m_blocks = mpos / QSA_POOL;
+            let m_kv = self.kv_mode.kv_bytes_for(mpos);
+            let m_sc = self.kv_mode.scale_bytes_for(mpos);
+            let m_rk = mpos * QSA_IDX_HD * 2;
+            let m_pk = m_blocks * QSA_IDX_HD * 2;
+            let has_ls: u32 = if mtp_last_streams_ptr.is_some() && hc_dim_bytes > 0 { 1 } else { 0 };
+            qsa_buf.extend_from_slice(b"MTPQ");
+            qsa_buf.extend_from_slice(&(mpos as u64).to_le_bytes());
+            qsa_buf.extend_from_slice(&(m_kv as u64).to_le_bytes());
+            qsa_buf.extend_from_slice(&(m_sc as u64).to_le_bytes());
+            qsa_buf.extend_from_slice(&(m_rk as u64).to_le_bytes());
+            qsa_buf.extend_from_slice(&(m_pk as u64).to_le_bytes());
+            qsa_buf.extend_from_slice(&has_ls.to_le_bytes());
+            qsa_buf.extend_from_slice(&(hc_dim_bytes as u32).to_le_bytes());
+            if m_kv > 0 {
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.k_cache.ptr, m_kv)?);
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.v_cache.ptr, m_kv)?);
+            }
+            if m_sc > 0 {
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.k_scales.ptr, m_sc)?);
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.v_scales.ptr, m_sc)?);
+            }
+            if m_rk > 0 {
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.idx_raw_k.ptr, m_rk)?);
+            }
+            if m_pk > 0 {
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(mst.idx_pooled_k.ptr, m_pk)?);
+            }
+            if let Some(ptr) = mtp_last_streams_ptr {
+                if hc_dim_bytes > 0 {
+                    qsa_buf.extend_from_slice(&gpu0.download::<u8>(ptr, hc_dim_bytes)?);
+                }
+            }
+        }
+
         Ok(EngineSnapshot {
             pos,
             gdn_state: gdn_buf,
@@ -617,7 +662,7 @@ impl ModelState {
         gpu0: &Gpu,
         gpu1: Option<&Gpu>,
         snap: &EngineSnapshot,
-    ) -> Result<()> {
+    ) -> Result<Option<Vec<u8>>> {
         if snap.pos > self.max_ctx {
             bail!("snapshot pos {} exceeds max_ctx {}", snap.pos, self.max_ctx);
         }
@@ -735,6 +780,54 @@ impl ModelState {
                 df.ctx_start_valid = pos;
             }
         }
-        Ok(())
+        let mut restored_mtp_streams: Option<Vec<u8>> = None;
+        self.mtp_kv_pos = 0;
+        if let Some(mst) = &self.mtp_qsa {
+            if qc + 52 <= q.len() && &q[qc..qc + 4] == b"MTPQ" {
+                qc += 4;
+                let mpos = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let m_kv = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let m_sc = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let m_rk = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let m_pk = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+                qc += 8;
+                let has_ls = u32::from_le_bytes(q[qc..qc + 4].try_into().unwrap());
+                qc += 4;
+                let ls_bytes = u32::from_le_bytes(q[qc..qc + 4].try_into().unwrap()) as usize;
+                qc += 4;
+                let payload_need = 2 * m_kv + 2 * m_sc + m_rk + m_pk + if has_ls != 0 { ls_bytes } else { 0 };
+                if qc + payload_need <= q.len() {
+                    if m_kv > 0 {
+                        gpu0.htod_sync(mst.k_cache.ptr, &q[qc..qc + m_kv])?;
+                        qc += m_kv;
+                        gpu0.htod_sync(mst.v_cache.ptr, &q[qc..qc + m_kv])?;
+                        qc += m_kv;
+                    }
+                    if m_sc > 0 {
+                        gpu0.htod_sync(mst.k_scales.ptr, &q[qc..qc + m_sc])?;
+                        qc += m_sc;
+                        gpu0.htod_sync(mst.v_scales.ptr, &q[qc..qc + m_sc])?;
+                        qc += m_sc;
+                    }
+                    if m_rk > 0 {
+                        gpu0.htod_sync(mst.idx_raw_k.ptr, &q[qc..qc + m_rk])?;
+                        qc += m_rk;
+                    }
+                    if m_pk > 0 {
+                        gpu0.htod_sync(mst.idx_pooled_k.ptr, &q[qc..qc + m_pk])?;
+                        qc += m_pk;
+                    }
+                    if has_ls != 0 && ls_bytes > 0 {
+                        restored_mtp_streams = Some(q[qc..qc + ls_bytes].to_vec());
+                    }
+                    self.mtp_kv_pos = mpos.min(pos);
+                }
+            }
+        }
+        Ok(restored_mtp_streams)
     }
 }

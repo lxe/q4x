@@ -76,6 +76,7 @@ pub struct Q4xEngineConfig {
     pub source_dir: Option<PathBuf>,
     pub dflash2_path: Option<PathBuf>,
     pub dflash2_config_dir: Option<PathBuf>,
+    pub mtp_path: Option<PathBuf>,
     pub draft_vocab_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
     pub topology: Topology,
@@ -108,6 +109,7 @@ impl Default for Q4xEngineConfig {
             source_dir: None,
             dflash2_path: None,
             dflash2_config_dir: None,
+            mtp_path: None,
             draft_vocab_path: None,
             expert_rank_path: None,
             topology: Topology::ExpertSplit,
@@ -274,6 +276,8 @@ struct Kernels {
     moe_combine_hc_and_norm: Kernel,
     sampler_argmax_p1: Kernel,
     sampler_argmax_p2: Kernel,
+    sampler_argmax_conf_p1: Kernel,
+    sampler_argmax_conf_p2: Kernel,
     sampler_topk_p1: Kernel,
     sampler_topk_p2: Kernel,
     q80p_publish_x: Kernel,
@@ -436,6 +440,8 @@ impl Kernels {
             moe_combine_hc_and_norm: g.kernel("moe_combine_hc_and_norm")?,
             sampler_argmax_p1: g.kernel("sampler_argmax_p1")?,
             sampler_argmax_p2: g.kernel("sampler_argmax_p2")?,
+            sampler_argmax_conf_p1: g.kernel("sampler_argmax_conf_p1")?,
+            sampler_argmax_conf_p2: g.kernel("sampler_argmax_conf_p2")?,
             sampler_topk_p1: g.kernel("sampler_topk_p1")?,
             sampler_topk_p2: g.kernel("sampler_topk_p2")?,
             q80p_publish_x: g.kernel("q80p_publish_x")?,
@@ -1005,6 +1011,9 @@ pub struct Q4xEngine {
     df2_mask_embed_bf16: Option<Buf>,
     last_logits: Option<Vec<f32>>,
     last_stream_row: usize,
+    /// Saved Layer-39 streams at `pos - 1` from a prefix-cache restore, used to ingest the
+    /// exact boundary token into `mtp_qsa` when a resumed turn prefills a new prompt suffix.
+    mtp_pending_streams: Option<Vec<u8>>,
     profile: bool,
     profile_steps: usize,
     use_graphs: bool,
@@ -1338,6 +1347,7 @@ impl Q4xEngine {
             source_dir: cfg.source_dir.clone(),
             dflash2_path: cfg.dflash2_path.clone(),
             dflash2_config_dir: cfg.dflash2_config_dir.clone(),
+            mtp_path: cfg.mtp_path.clone(),
             draft_vocab_path: cfg.draft_vocab_path.clone(),
             expert_rank_path: cfg.expert_rank_path.clone(),
             topology,
@@ -1464,6 +1474,7 @@ impl Q4xEngine {
             df2_mask_embed_bf16,
             last_logits: None,
             last_stream_row: 0,
+            mtp_pending_streams: None,
             profile,
             profile_steps: 0,
             use_graphs,
@@ -1494,6 +1505,8 @@ impl Q4xEngine {
         self.state.reset(&self.gpu0, self.gpu1.as_ref())?;
         self.suffix_drafter.reset();
         self.last_logits = None;
+        self.last_stream_row = 0;
+        self.mtp_pending_streams = None;
         self.stats.kv_pos = 0;
         Ok(())
     }
@@ -1769,14 +1782,32 @@ impl Q4xEngine {
         } else {
             None
         };
-        self.state
-            .snapshot_to_host(&self.gpu0, self.gpu1.as_ref(), logits)
+        let mtp_last_ptr = if self.state.mtp_qsa.is_some() && self.state.pos > 0 {
+            Some(self.s0.streams.ptr + (self.last_stream_row * HC_DIM * 4) as u64)
+        } else {
+            None
+        };
+        self.state.snapshot_to_host(
+            &self.gpu0,
+            self.gpu1.as_ref(),
+            logits,
+            mtp_last_ptr,
+            HC_DIM * 4,
+        )
     }
 
     pub fn restore_state(&mut self, snap: &EngineSnapshot) -> Result<Option<Vec<f32>>> {
         self.sync_pending_rollback()?;
-        self.state
+        let restored_mtp_streams = self
+            .state
             .restore_from_host(&self.gpu0, self.gpu1.as_ref(), snap)?;
+        if let Some(ref bytes) = restored_mtp_streams {
+            if bytes.len() == HC_DIM * 4 {
+                self.gpu0.htod_sync(self.s0.streams.ptr, bytes)?;
+                self.last_stream_row = 0;
+            }
+        }
+        self.mtp_pending_streams = restored_mtp_streams;
         self.suffix_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = snap.logits.clone();
         self.stats.kv_pos = self.state.pos;
@@ -1792,6 +1823,18 @@ impl Q4xEngine {
         let mtp_active = self.cfg.spec_mode == SpecMode::Mtp
             && self.weights.mtp.is_some()
             && self.state.mtp_qsa.is_some();
+        // If resuming from a prefix-cache snapshot with new suffix tokens, ingest the exact
+        // boundary pair `(h_{pos-1}, tokens[0])` at `pos - 1` before advancing `self.state.pos`.
+        if mtp_active && self.state.pos > 0 && self.state.mtp_kv_pos < self.state.pos {
+            if let Some(prev_streams) = self.mtp_pending_streams.take() {
+                if prev_streams.len() == HC_DIM * 4 {
+                    self.gpu0.htod_sync(self.s0.streams.ptr, &prev_streams)?;
+                    self.mtp_ingest_kv(&[tokens[0]], self.s0.streams.ptr, self.state.pos - 1)?;
+                }
+            }
+        } else {
+            self.mtp_pending_streams = None;
+        }
         let mut pos = 0;
         while pos < tokens.len() {
             let end = (pos + PREFILL_CHUNK).min(tokens.len());
@@ -1987,12 +2030,17 @@ impl Q4xEngine {
                     // progressions). Require >=6-token match to preempt DFlash2, and ONLY break out
                     // of the 10ms M=8 CUDA graph for wide verify (M=12..=64) on high-confidence
                     // matches (locked cursor, >=10-token SAM match, or polynomial progression)!
-                    let (cand, allow_wide) = self.suffix_drafter.draft_with_confidence(
-                        &self.state.token_history,
-                        last_token,
-                        max_k,
-                        6,
-                    );
+                    let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
+                    let (cand, allow_wide) = if no_suffix {
+                        (Vec::new(), false)
+                    } else {
+                        self.suffix_drafter.draft_with_confidence(
+                            &self.state.token_history,
+                            last_token,
+                            max_k,
+                            6,
+                        )
+                    };
                     if allow_wide && cand.len() >= 11 {
                         draft = cand;
                         used_suffix_drafter = true;
@@ -2024,16 +2072,31 @@ impl Q4xEngine {
                     }
                 }
                 SpecMode::Mtp => {
-                    draft = self
-                        .suffix_drafter
-                        .draft(&self.state.token_history, last_token, max_k, 4);
-                    if draft.len() >= 11 {
+                    let no_suffix = std::env::var("Q4X_NO_SUFFIX").ok().as_deref() == Some("1");
+                    let (cand, allow_wide) = if no_suffix {
+                        (Vec::new(), false)
+                    } else {
+                        self.suffix_drafter.draft_with_confidence(
+                            &self.state.token_history,
+                            last_token,
+                            max_k,
+                            6,
+                        )
+                    };
+                    if allow_wide && cand.len() >= 11 {
+                        draft = cand;
                         used_suffix_drafter = true;
-                    } else if draft.len() >= 2 {
+                    } else if cand.len() >= 5 {
+                        draft = cand;
                         draft.truncate(7);
                         used_suffix_drafter = true;
                     } else {
-                        draft = self.draft_mtp(last_token, max_k.min(4))?;
+                        let mtp_cap: usize = std::env::var("Q4X_MTP_K")
+                            .ok()
+                            .and_then(|s| s.parse().ok())
+                            .unwrap_or(5)
+                            .clamp(1, 7);
+                        draft = self.draft_mtp(last_token, max_k.min(mtp_cap))?;
                     }
                 }
                 SpecMode::None => {}
@@ -8807,24 +8870,20 @@ impl Q4xEngine {
                     Arg::F(eps),
                 ],
             )?;
-            Self::run_bf16_linear(
+            Self::run_linear(
                 &self.gpu0,
                 &self.k0,
                 &self.s0,
-                mtp.fc_embedding.ptr,
-                HIDDEN_DIM,
-                HIDDEN_DIM,
+                &mtp.fc_embedding,
                 self.s0.ple_emb_f32.ptr,
                 self.s0.ple_val.ptr,
                 sub,
             )?;
-            Self::run_bf16_linear(
+            Self::run_linear(
                 &self.gpu0,
                 &self.k0,
                 &self.s0,
-                mtp.fc_hidden.ptr,
-                HIDDEN_DIM,
-                HIDDEN_DIM,
+                &mtp.fc_hidden,
                 self.s0.hc_normed.ptr,
                 self.s0.ple_key.ptr,
                 4 * sub,
@@ -8958,18 +9017,25 @@ impl Q4xEngine {
             }
             off += sub;
         }
+        self.state.mtp_kv_pos = (pos0 + next_tokens.len()).max(self.state.mtp_kv_pos);
         Ok(())
     }
 
-    /// Native Qwen4 MTP 1-step autoregressive drafter (`k_draft <= 4`).
+    /// Native Qwen4 MTP autoregressive drafter (`k_draft <= 7`) with cumulative confidence early-stop.
     fn draft_mtp(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
         if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || k_draft == 0 {
             return Ok(Vec::new());
         }
+        self.mtp_pending_streams = None;
         let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
         let theta = self.weights.cfg.text_config.rope_parameters.rope_theta as f32;
+        let conf_tau: f32 = std::env::var("Q4X_MTP_TAU")
+            .ok()
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0.25);
         let mut drafts = Vec::with_capacity(k_draft);
         let mut cur_tok = anchor_token;
+        let mut cum_p = 1.0f32;
 
         // Clone last accepted target streams (`s0.streams` row `last_stream_row`) into `s0.ple_key`!
         let src_streams_ptr = self.s0.streams.ptr + (self.last_stream_row * HC_DIM * 4) as u64;
@@ -9030,24 +9096,20 @@ impl Q4xEngine {
                 ],
             )?;
             // Project emb -> ple_val [1, 2048] and each of 4 streams -> streams [4, 2048]
-            Self::run_bf16_linear(
+            Self::run_linear(
                 &self.gpu0,
                 &self.k0,
                 &self.s0,
-                mtp.fc_embedding.ptr,
-                HIDDEN_DIM,
-                HIDDEN_DIM,
+                &mtp.fc_embedding,
                 self.s0.ple_emb_f32.ptr,
                 self.s0.ple_val.ptr,
                 1,
             )?;
-            Self::run_bf16_linear(
+            Self::run_linear(
                 &self.gpu0,
                 &self.k0,
                 &self.s0,
-                mtp.fc_hidden.ptr,
-                HIDDEN_DIM,
-                HIDDEN_DIM,
+                &mtp.fc_hidden,
                 self.s0.hc_normed.ptr,
                 self.s0.streams.ptr,
                 4,
@@ -9171,8 +9233,9 @@ impl Q4xEngine {
                     )?;
                     (self.vocab_size(), None)
                 };
+            let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
             self.gpu0.launch(
-                self.k0.sampler_argmax_p1,
+                self.k0.sampler_argmax_conf_p1,
                 (128, 1, 1),
                 256,
                 0,
@@ -9180,29 +9243,40 @@ impl Q4xEngine {
                     Arg::P(self.s0.df2_draft_logits.ptr),
                     Arg::P(self.s0.samp_bv.ptr),
                     Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(block_sum_ptr),
                     Arg::I(n_vocab as i32),
                 ],
             )?;
             self.gpu0.launch(
-                self.k0.sampler_argmax_p2,
+                self.k0.sampler_argmax_conf_p2,
                 (1, 1, 1),
                 128,
                 0,
                 &[
                     Arg::P(self.s0.samp_bv.ptr),
                     Arg::P(self.s0.samp_bi.ptr),
+                    Arg::P(block_sum_ptr),
                     Arg::P(self.s0.samp_tok.ptr),
-                    Arg::P(0),
                     Arg::I(128),
                 ],
             )?;
-            let raw_id = self.gpu0.download::<i32>(self.s0.samp_tok.ptr, 1)?[0] as usize;
+            if step == 0 {
+                // Step 0 wrote exact KV for `(target_streams[pos-1], anchor_token)` at `pos - 1`.
+                self.state.mtp_kv_pos = self.state.pos;
+            }
+            let tp = self.gpu0.download::<u32>(self.s0.samp_tok.ptr, 2)?;
+            let raw_id = tp[0] as usize;
+            let p_max = f32::from_bits(tp[1]);
             let next_tok = match sub_map {
                 Some(m) => m[raw_id],
                 None => raw_id as u32,
             };
             drafts.push(next_tok);
             cur_tok = next_tok;
+            cum_p *= p_max;
+            if conf_tau > 0.0 && cum_p < conf_tau {
+                break;
+            }
         }
         Ok(drafts)
     }

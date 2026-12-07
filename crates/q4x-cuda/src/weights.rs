@@ -191,8 +191,8 @@ pub struct LayerWeights {
 pub struct MtpWeights {
     pub pre_fc_norm_emb: Buf,    // [2048] bf16
     pub pre_fc_norm_hid: Buf,    // [8192] bf16
-    pub fc_embedding: Buf,       // [2048, 2048] bf16
-    pub fc_hidden: Buf,          // [2048, 2048] bf16
+    pub fc_embedding: WeightMat, // [2048, 2048] bf16 or q8_0
+    pub fc_hidden: WeightMat,    // [2048, 2048] bf16 or q8_0
     pub layer: LayerWeights,
     pub final_hc: HcWeights,
 }
@@ -1546,6 +1546,7 @@ pub struct LoadOptions {
     pub source_dir: Option<PathBuf>,
     pub dflash2_path: Option<PathBuf>,
     pub dflash2_config_dir: Option<PathBuf>,
+    pub mtp_path: Option<PathBuf>,
     pub draft_vocab_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
     pub topology: Topology,
@@ -1842,21 +1843,28 @@ impl ModelWeights {
             _ => (LmHeadMat::Dense(src.upload_mat(gpu0, repack0, "lm_head.weight")?), None),
         };
 
-        // Optional native Qwen4 MTP layer
-        let mtp = if opts.load_mtp && src.contains("mtp.fc_embedding.weight") {
-            let (g0_exps, g1_exps): (Vec<usize>, Vec<usize>) =
-                if gpu1.is_some() && opts.topology == Topology::ExpertSplit {
-                    let n0 = ((tc.num_experts as f32) * gpu0_frac).round() as usize;
-                    ((0..n0).collect(), (n0..tc.num_experts).collect())
-                } else {
-                    ((0..tc.num_experts).collect(), vec![])
-                };
+        // Optional native Qwen4 MTP layer (standalone `--mtp` override takes precedence over embedded `mtp.*`).
+        let mtp_override_q4x: Option<Arc<Q4xFile>> = match &opts.mtp_path {
+            Some(p) if p.exists() => Some(Arc::new(Q4xFile::open(p)?)),
+            Some(p) => bail!("--mtp file not found: {}", p.display()),
+            None => None,
+        };
+        let mtp_override_src = mtp_override_q4x.as_ref().map(|q| WeightSource::Q4x(q.as_ref()));
+        let mtp_src: &WeightSource = mtp_override_src.as_ref().unwrap_or(&src);
+        let mtp = if opts.load_mtp && mtp_src.contains("mtp.fc_embedding.weight") {
+            // Keep all 256 MTP experts resident on GPU0 because `draft_mtp` executes
+            // `run_moe_single_gpu(&self.gpu0, ...)` with zero cross-GPU PCIe latency.
+            let g0_exps: Vec<usize> = (0..tc.num_experts).collect();
+            let g1_exps: Vec<usize> = vec![];
+            if let Some(p) = &opts.mtp_path {
+                eprintln!("[q4x] loading standalone MTP override from {}", p.display());
+            }
             let mtp_layer = load_layer(
                 gpu0,
-                gpu1,
+                None,
                 repack0,
-                repack1,
-                &src,
+                None,
+                mtp_src,
                 tc,
                 "mtp.layers.0",
                 0,
@@ -1868,12 +1876,12 @@ impl ModelWeights {
                 &g1_exps,
             )?;
             Some(MtpWeights {
-                pre_fc_norm_emb: src.upload_bf16(gpu0, "mtp.pre_fc_norm_embedding.weight")?,
-                pre_fc_norm_hid: src.upload_bf16(gpu0, "mtp.pre_fc_norm_hidden.weight")?,
-                fc_embedding: src.upload_bf16(gpu0, "mtp.fc_embedding.weight")?,
-                fc_hidden: src.upload_bf16(gpu0, "mtp.fc_hidden.weight")?,
+                pre_fc_norm_emb: mtp_src.upload_bf16(gpu0, "mtp.pre_fc_norm_embedding.weight")?,
+                pre_fc_norm_hid: mtp_src.upload_bf16(gpu0, "mtp.pre_fc_norm_hidden.weight")?,
+                fc_embedding: mtp_src.upload_mat(gpu0, repack0, "mtp.fc_embedding.weight")?,
+                fc_hidden: mtp_src.upload_mat(gpu0, repack0, "mtp.fc_hidden.weight")?,
                 layer: mtp_layer,
-                final_hc: load_hc(gpu0, repack0, &src, "mtp.hyper_connection_mixer", false)?,
+                final_hc: load_hc(gpu0, repack0, mtp_src, "mtp.hyper_connection_mixer", false)?,
             })
         } else {
             None

@@ -123,6 +123,9 @@ enum Cmd {
         /// Optional HF directory holding DFlash2 config.json.
         #[arg(long)]
         dflash2_config: Option<PathBuf>,
+        /// Optional standalone Qwen4 MTP weights override (.q4x, e.g. updated 1207 MTP head).
+        #[arg(long)]
+        mtp: Option<PathBuf>,
         /// Calibrated 40K draft vocabulary JSON (`draft_vocab_ids.json`).
         #[arg(long)]
         draft_vocab: Option<PathBuf>,
@@ -284,6 +287,9 @@ enum Cmd {
         /// Optional HF directory holding DFlash2 config.json.
         #[arg(long)]
         dflash2_config: Option<PathBuf>,
+        /// Optional standalone Qwen4 MTP weights override (.q4x, e.g. updated 1207 MTP head).
+        #[arg(long)]
+        mtp: Option<PathBuf>,
         /// Calibrated 40K draft vocabulary JSON.
         #[arg(long)]
         draft_vocab: Option<PathBuf>,
@@ -461,6 +467,7 @@ async fn main() -> Result<()> {
             ple,
             dflash2,
             dflash2_config,
+            mtp,
             draft_vocab,
             rank,
             topology,
@@ -492,7 +499,9 @@ async fn main() -> Result<()> {
         } => {
             let topo: Topology = topology.into();
             #[allow(unused_mut)]
-            let mut spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+            let mut spec_mode: SpecMode = if mtp.is_some() && matches!(spec, CliSpecMode::None) {
+                SpecMode::Mtp
+            } else if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
                 SpecMode::Dflash2
             } else {
                 spec.into()
@@ -610,6 +619,7 @@ async fn main() -> Result<()> {
                         ple_dir: ple.or(Some(tok_dir)),
                         dflash2_path: dflash2,
                         dflash2_config_dir: dflash2_cfg_dir,
+                        mtp_path: mtp,
                         draft_vocab_path: draft_vocab,
                         expert_rank_path: rank,
                         topology: eff_topo,
@@ -651,7 +661,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -754,6 +764,7 @@ async fn main() -> Result<()> {
                         ple_dir: ple,
                         dflash2_path: None,
                         dflash2_config_dir: None,
+                        mtp_path: None,
                         draft_vocab_path: None,
                         expert_rank_path: rank,
                         topology: topology.into(),
@@ -793,6 +804,7 @@ async fn main() -> Result<()> {
             ple,
             dflash2,
             dflash2_config,
+            mtp,
             draft_vocab,
             rank,
             topology,
@@ -815,7 +827,9 @@ async fn main() -> Result<()> {
             mock,
         } => {
             #[allow(unused_mut)]
-            let mut spec_mode: SpecMode = if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
+            let mut spec_mode: SpecMode = if mtp.is_some() && matches!(spec, CliSpecMode::None) {
+                SpecMode::Mtp
+            } else if dflash2.is_some() && matches!(spec, CliSpecMode::None) {
                 SpecMode::Dflash2
             } else {
                 spec.into()
@@ -865,6 +879,7 @@ async fn main() -> Result<()> {
                         ple_dir: ple,
                         dflash2_path: dflash2,
                         dflash2_config_dir: dflash2_cfg_dir,
+                        mtp_path: mtp,
                         draft_vocab_path: draft_vocab,
                         expert_rank_path: rank,
                         topology: topology.into(),
@@ -891,7 +906,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
