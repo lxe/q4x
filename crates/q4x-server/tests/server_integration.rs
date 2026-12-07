@@ -490,3 +490,87 @@ async fn multi_replica_serves_concurrent_requests_and_reports_health() {
         assert!(resp["usage"]["completion_tokens"].as_u64().unwrap() > 0);
     }
 }
+
+#[tokio::test]
+async fn overlay_models_router_and_selection() {
+    let tok = Arc::new(MockTokenizer::new());
+    let engine = EngineHandle::spawn(
+        || {
+            Ok(MockEngine::new(MockEngineConfig {
+                vocab_size: 4096,
+                context_limit: 8192,
+                ..Default::default()
+            }))
+        },
+        PrefixCacheConfig::default(),
+        CacheContextFingerprint::mock(),
+    )
+    .unwrap();
+    let cfg = ServerConfig {
+        lm_head_overlays: vec!["styletune".into()],
+        writer_overlays: vec![
+            ("uncensored".into(), 1.8),
+            ("openuncensored".into(), 1.0),
+        ],
+        ..Default::default()
+    };
+    let state = AppState::new(engine, tok, cfg);
+    let app = router(state);
+
+    // 1. /props reports router mode when overlays are present
+    let (s, raw_props) = get_req(&app, "/props", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let pj: Value = serde_json::from_str(&raw_props).unwrap();
+    assert_eq!(pj["role"], "router");
+
+    // 2. /v1/models lists base + all single & combined virtual overlay IDs as loaded
+    let (s, raw_models) = get_req(&app, "/v1/models", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let mj: Value = serde_json::from_str(&raw_models).unwrap();
+    let ids: Vec<String> = mj["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(
+        ids,
+        vec![
+            "Qwen4-35B-A3B",
+            "Qwen4-35B-A3B+styletune",
+            "Qwen4-35B-A3B+uncensored",
+            "Qwen4-35B-A3B+openuncensored",
+            "Qwen4-35B-A3B+styletune+uncensored",
+            "Qwen4-35B-A3B+styletune+openuncensored",
+        ]
+    );
+    assert_eq!(mj["data"][4]["status"]["value"], "loaded");
+
+    // 3. Valid combined model ID + per-request scale override succeeds
+    let (s, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen4-35B-A3B+styletune+uncensored:1.4",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 8
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK);
+
+    // 4. Unknown overlay returns 400 Bad Request
+    let (s, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "model": "Qwen4-35B-A3B+nonexistent",
+            "messages": [{"role": "user", "content": "Hello"}],
+            "max_tokens": 8
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}

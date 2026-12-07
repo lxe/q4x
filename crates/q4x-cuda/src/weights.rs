@@ -12,6 +12,9 @@ use crate::handoff::Topology;
 use anyhow::{bail, Context, Result};
 use q4x_core::config::{DFlash2Config, LayerType, Qwen4Config, Qwen4TextConfig};
 use q4x_core::cvec::{ControlVector, CvecMode};
+use q4x_core::overlay::{
+    LmHeadOverlaySpec, MAX_WRITER_OVERLAYS, WriterOverlayData, WriterOverlaySpec,
+};
 use q4x_core::format::{
     DType, DraftVocabFile, ExpertRank, Q4xFile, TensorMeta, TrellisCodebook, TrellisMeta,
 };
@@ -760,6 +763,95 @@ impl CvecWeights {
     }
 }
 
+/// One named LM head overlay (e.g., `styletune` from Gryphe/Qwen4-35B-A3B-StyleTune).
+pub struct NamedLmHeadOverlay {
+    pub name: String,
+    pub lm_head: LmHeadMat,
+    pub draft_lm_head: Option<WeightMat>,
+}
+
+/// C-ABI per-site writer-projection descriptor matching `struct WriterSiteDesc` in `hc.cuh`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct WriterSiteDescC {
+    pub ptrs: [u64; MAX_WRITER_OVERLAYS],
+    pub ranks: [i32; MAX_WRITER_OVERLAYS],
+    pub base_s: [f32; MAX_WRITER_OVERLAYS],
+}
+
+impl Default for WriterSiteDescC {
+    fn default() -> Self {
+        Self {
+            ptrs: [0; MAX_WRITER_OVERLAYS],
+            ranks: [0; MAX_WRITER_OVERLAYS],
+            base_s: [0.0; MAX_WRITER_OVERLAYS],
+        }
+    }
+}
+
+/// C-ABI runtime switch matching `struct WriterOverlayControl` in `hc.cuh`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct WriterOverlayControlC {
+    pub active_idx: i32,
+    pub scale: f32,
+}
+
+/// GPU-resident table of up to `MAX_WRITER_OVERLAYS` writer-projection overlays.
+/// Switching between Base (`active_idx = -1`) and any loaded overlay requires only an 8-byte
+/// `htod_async` write to `ctrl_g0` (and `ctrl_g1` in PP2) with ZERO CUDA graph re-capture!
+pub struct WriterOverlayGpu {
+    pub names: Vec<String>,
+    pub default_scales: Vec<f32>,
+    /// Keep all uploaded basis vectors alive on GPU0/GPU1 for the lifetime of `ModelWeights`.
+    pub _basis_bufs_g0: Vec<Buf>,
+    pub _basis_bufs_g1: Vec<Buf>,
+    /// Per-site `WriterSiteDescC` buffers on GPU0 (`None` if no loaded overlay touches that site).
+    pub embed_g0: Option<Buf>,
+    pub ple_val_g0: Option<Buf>,
+    pub attn_g0: Vec<Option<Buf>>,
+    pub mlp_g0: Vec<Option<Buf>>,
+    /// Per-site `WriterSiteDescC` buffers on GPU1 (PP2 dense layers only).
+    pub attn_g1: Option<Vec<Option<Buf>>>,
+    pub mlp_g1: Option<Vec<Option<Buf>>>,
+    /// 8-byte `WriterOverlayControlC` on GPU0 (and GPU1 if PP2).
+    pub ctrl_g0: Buf,
+    pub ctrl_g1: Option<Buf>,
+}
+
+impl WriterOverlayGpu {
+    pub fn find(&self, name: &str) -> Option<(usize, f32)> {
+        self.names
+            .iter()
+            .position(|n| n.eq_ignore_ascii_case(name))
+            .map(|i| (i, self.default_scales[i]))
+    }
+
+    pub fn attn_ptr(&self, dense_gpu: usize, layer: usize) -> Option<u64> {
+        if dense_gpu == 0 {
+            self.attn_g0.get(layer).and_then(|b| b.as_ref()).map(|b| b.ptr)
+        } else {
+            self.attn_g1
+                .as_ref()
+                .and_then(|v| v.get(layer))
+                .and_then(|b| b.as_ref())
+                .map(|b| b.ptr)
+        }
+    }
+
+    pub fn mlp_ptr(&self, dense_gpu: usize, layer: usize) -> Option<u64> {
+        if dense_gpu == 0 {
+            self.mlp_g0.get(layer).and_then(|b| b.as_ref()).map(|b| b.ptr)
+        } else {
+            self.mlp_g1
+                .as_ref()
+                .and_then(|v| v.get(layer))
+                .and_then(|b| b.as_ref())
+                .map(|b| b.ptr)
+        }
+    }
+}
+
 /// Complete loaded GPU + host-RAM weights for `Qwen/Qwen4-35B-A3B`.
 pub struct ModelWeights {
     pub cfg: Qwen4Config,
@@ -770,6 +862,8 @@ pub struct ModelWeights {
     pub lm_head: LmHeadMat,
     /// Optional contiguous 40K draft LM head (`WeightMat::Q8R` on GPU0, 85 MiB) for fast coalesced DFlash2/MTP!
     pub draft_lm_head: Option<WeightMat>,
+    /// Optional runtime `lm_head` overlays (e.g., Gryphe StyleTune) indexed 0..N (engine idx = 1..=N).
+    pub lm_head_overlays: Vec<NamedLmHeadOverlay>,
     /// Optional calibrated 40K draft vocabulary token IDs uploaded to GPU0 (`[n_draft] i32`)
     pub draft_vocab_ids: Option<Vec<u32>>,
     pub draft_vocab_dev: Option<Buf>,
@@ -777,6 +871,7 @@ pub struct ModelWeights {
     pub dflash2: Option<DFlash2Weights>,
     pub loop_adapter: Option<LoopAdapterWeights>,
     pub cvec: Option<CvecWeights>,
+    pub writer_overlays: Option<WriterOverlayGpu>,
     pub host: Arc<HostEmbedPle>,
     pub ple_prefetch: PlePrefetcher,
     pub gpu0_weight_bytes: usize,
@@ -1463,6 +1558,8 @@ pub struct LoadOptions {
     pub cvec_mode: CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    pub lm_head_overlays: Vec<LmHeadOverlaySpec>,
+    pub writer_overlays: Vec<WriterOverlaySpec>,
 }
 
 impl ModelWeights {
@@ -1835,6 +1932,43 @@ impl ModelWeights {
             _ => None,
         };
 
+        let mut lm_head_overlays = Vec::with_capacity(opts.lm_head_overlays.len());
+        for spec in &opts.lm_head_overlays {
+            let (ov_lm, ov_draft) = load_lm_head_overlay(
+                gpu0,
+                gpu1,
+                repack0,
+                opts.topology,
+                &spec.path,
+                draft_vocab_ids.as_deref(),
+                disable_q80p,
+            )?;
+            eprintln!(
+                "[q4x] loaded lm_head overlay {:?} from {} ({} rows, q80p={})",
+                spec.name,
+                spec.path.display(),
+                ov_lm.rows(),
+                matches!(ov_lm, LmHeadMat::Q80p(_)),
+            );
+            lm_head_overlays.push(NamedLmHeadOverlay {
+                name: spec.name.clone(),
+                lm_head: ov_lm,
+                draft_lm_head: ov_draft,
+            });
+        }
+
+        let writer_overlays = if opts.writer_overlays.is_empty() {
+            None
+        } else {
+            Some(load_writer_overlays(
+                gpu0,
+                gpu1,
+                &layers,
+                &opts.writer_overlays,
+                tc.hidden_size,
+            )?)
+        };
+
         let host = if is_amalgam {
             Arc::new(HostEmbedPle::open_from_q4x(
                 Arc::clone(q4x_holder.as_ref().unwrap()),
@@ -1864,12 +1998,14 @@ impl ModelWeights {
             final_hc,
             lm_head,
             draft_lm_head,
+            lm_head_overlays,
             draft_vocab_ids,
             draft_vocab_dev,
             mtp,
             dflash2,
             loop_adapter,
             cvec,
+            writer_overlays,
             host,
             ple_prefetch,
             gpu0_weight_bytes: free0_before.saturating_sub(free0_after),
@@ -2512,5 +2648,310 @@ fn load_cvec_weights(
         mode,
         layer_start,
         layer_end,
+    })
+}
+
+fn load_lm_head_overlay(
+    gpu0: &Gpu,
+    gpu1: Option<&Gpu>,
+    repack0: Kernel,
+    topology: Topology,
+    path: &Path,
+    draft_vocab_ids: Option<&[u32]>,
+    disable_q80p: bool,
+) -> Result<(LmHeadMat, Option<WeightMat>)> {
+    let f = Q4xFile::open(path)
+        .with_context(|| format!("open lm_head overlay {}", path.display()))?;
+    let (tm, bytes) = f.tensor_bytes("lm_head.weight")?;
+    let rows = tm.shape[0];
+    let cols = tm.shape[1];
+    if !disable_q80p && tm.dtype == DType::Q8_0 && cols == 2048 {
+        let row_bytes_q8 = (cols / 32) * 34;
+        let draft_head = if let Some(ids) = draft_vocab_ids {
+            let nv = ids.len();
+            let mut sub_raw = vec![0u8; nv * row_bytes_q8];
+            for (i, &tok) in ids.iter().enumerate() {
+                let r = tok as usize;
+                sub_raw[i * row_bytes_q8..(i + 1) * row_bytes_q8]
+                    .copy_from_slice(&bytes[r * row_bytes_q8..(r + 1) * row_bytes_q8]);
+            }
+            Some(upload_mat_bytes(gpu0, repack0, tm, &sub_raw, nv, cols)?)
+        } else {
+            None
+        };
+
+        let upload_q80p_shard = |g: &Gpu, row_off: usize, n_rows: usize| -> Result<Q80pShard> {
+            let rk = g.kernel("repack_q8_0_to_q80p")?;
+            let slice = &bytes[row_off * row_bytes_q8..(row_off + n_rows) * row_bytes_q8];
+            let tmp = g.upload(slice)?;
+            let hi4 = g.alloc(n_rows * (cols / 2))?;
+            let mid2 = g.alloc(n_rows * (cols / 4))?;
+            let lo2 = g.alloc(n_rows * (cols / 4))?;
+            let d = g.alloc(n_rows * (cols / 32) * 2)?;
+            let nblocks = n_rows * (cols / 32);
+            g.launch(
+                rk,
+                ((nblocks as u32).div_ceil(256), 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(tmp.ptr),
+                    Arg::P(hi4.ptr),
+                    Arg::P(mid2.ptr),
+                    Arg::P(lo2.ptr),
+                    Arg::P(d.ptr),
+                    Arg::I(n_rows as i32),
+                    Arg::I(cols as i32),
+                ],
+            )?;
+            g.sync()?;
+            Ok(Q80pShard {
+                hi4,
+                mid2,
+                lo2,
+                d,
+                rows: n_rows,
+                row_offset: row_off,
+            })
+        };
+
+        let (g0_shard, g1_shard) = if let (Some(g1), Topology::ExpertSplit) = (gpu1, topology) {
+            let v0 = (((rows * 42) / 100) + 15) & !15;
+            let v1 = rows - v0;
+            (
+                upload_q80p_shard(gpu0, 0, v0)?,
+                Some(upload_q80p_shard(g1, v0, v1)?),
+            )
+        } else {
+            (upload_q80p_shard(gpu0, 0, rows)?, None)
+        };
+        Ok((
+            LmHeadMat::Q80p(LmHeadQ80p {
+                g0: g0_shard,
+                g1: g1_shard,
+                total_rows: rows,
+                cols,
+            }),
+            draft_head,
+        ))
+    } else {
+        Ok((
+            LmHeadMat::Dense(upload_mat_bytes(gpu0, repack0, tm, bytes, rows, cols)?),
+            None,
+        ))
+    }
+}
+
+fn load_writer_overlays(
+    gpu0: &Gpu,
+    gpu1: Option<&Gpu>,
+    layers: &[LayerWeights],
+    specs: &[WriterOverlaySpec],
+    hidden_dim: usize,
+) -> Result<WriterOverlayGpu> {
+    if specs.len() > MAX_WRITER_OVERLAYS {
+        bail!(
+            "at most {MAX_WRITER_OVERLAYS} --writer-overlay entries are supported, got {}",
+            specs.len()
+        );
+    }
+    let n_layers = layers.len();
+    let has_g1_dense = gpu1.is_some() && layers.iter().any(|l| l.dense_gpu != 0);
+
+    let mut names = Vec::with_capacity(specs.len());
+    let mut default_scales = Vec::with_capacity(specs.len());
+    let mut basis_bufs_g0: Vec<Buf> = Vec::new();
+    let mut basis_bufs_g1: Vec<Buf> = Vec::new();
+
+    let mut embed_desc = WriterSiteDescC::default();
+    let mut embed_any = false;
+    let mut ple_desc = WriterSiteDescC::default();
+    let mut ple_any = false;
+    let mut attn_descs = vec![WriterSiteDescC::default(); n_layers];
+    let mut attn_any = vec![false; n_layers];
+    let mut mlp_descs = vec![WriterSiteDescC::default(); n_layers];
+    let mut mlp_any = vec![false; n_layers];
+
+    for (ov_idx, spec) in specs.iter().enumerate() {
+        let ov = WriterOverlayData::from_file(&spec.path, n_layers, hidden_dim)?;
+        names.push(spec.name.clone());
+        default_scales.push(spec.default_scale);
+
+        let shared_ptr_g0 = if let Some(ref sb) = ov.shared_basis {
+            let b = gpu0.upload(sb)?;
+            let p = b.ptr;
+            basis_bufs_g0.push(b);
+            Some(p)
+        } else {
+            None
+        };
+        let shared_ptr_g1 = if has_g1_dense {
+            if let (Some(ref sb), Some(g1)) = (&ov.shared_basis, gpu1) {
+                let b = g1.upload(sb)?;
+                let p = b.ptr;
+                basis_bufs_g1.push(b);
+                Some(p)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        if let Some(ref site) = ov.embed {
+            let ptr = if site.use_shared_basis {
+                shared_ptr_g0.unwrap()
+            } else {
+                let b = gpu0.upload(&site.basis)?;
+                let p = b.ptr;
+                basis_bufs_g0.push(b);
+                p
+            };
+            embed_desc.ptrs[ov_idx] = ptr;
+            embed_desc.ranks[ov_idx] = site.rank as i32;
+            embed_desc.base_s[ov_idx] = site.base_strength;
+            embed_any = true;
+        }
+        if let Some(ref site) = ov.ple_val {
+            let ptr = if site.use_shared_basis {
+                shared_ptr_g0.unwrap()
+            } else {
+                let b = gpu0.upload(&site.basis)?;
+                let p = b.ptr;
+                basis_bufs_g0.push(b);
+                p
+            };
+            ple_desc.ptrs[ov_idx] = ptr;
+            ple_desc.ranks[ov_idx] = site.rank as i32;
+            ple_desc.base_s[ov_idx] = site.base_strength;
+            ple_any = true;
+        }
+        for l in 0..n_layers {
+            let on_g1 = layers[l].dense_gpu != 0;
+            if let Some(ref site) = ov.attn_out[l] {
+                let ptr = if on_g1 {
+                    if site.use_shared_basis {
+                        shared_ptr_g1.unwrap()
+                    } else {
+                        let b = gpu1.unwrap().upload(&site.basis)?;
+                        let p = b.ptr;
+                        basis_bufs_g1.push(b);
+                        p
+                    }
+                } else if site.use_shared_basis {
+                    shared_ptr_g0.unwrap()
+                } else {
+                    let b = gpu0.upload(&site.basis)?;
+                    let p = b.ptr;
+                    basis_bufs_g0.push(b);
+                    p
+                };
+                attn_descs[l].ptrs[ov_idx] = ptr;
+                attn_descs[l].ranks[ov_idx] = site.rank as i32;
+                attn_descs[l].base_s[ov_idx] = site.base_strength;
+                attn_any[l] = true;
+            }
+            if let Some(ref site) = ov.mlp_out[l] {
+                let ptr = if on_g1 {
+                    if site.use_shared_basis {
+                        shared_ptr_g1.unwrap()
+                    } else {
+                        let b = gpu1.unwrap().upload(&site.basis)?;
+                        let p = b.ptr;
+                        basis_bufs_g1.push(b);
+                        p
+                    }
+                } else if site.use_shared_basis {
+                    shared_ptr_g0.unwrap()
+                } else {
+                    let b = gpu0.upload(&site.basis)?;
+                    let p = b.ptr;
+                    basis_bufs_g0.push(b);
+                    p
+                };
+                mlp_descs[l].ptrs[ov_idx] = ptr;
+                mlp_descs[l].ranks[ov_idx] = site.rank as i32;
+                mlp_descs[l].base_s[ov_idx] = site.base_strength;
+                mlp_any[l] = true;
+            }
+        }
+
+        eprintln!(
+            "[q4x] loaded writer overlay {:?} ({}, {} sites, default_scale={:.2}) from {}",
+            spec.name,
+            ov.source_format,
+            ov.covered_sites(),
+            spec.default_scale,
+            spec.path.display(),
+        );
+    }
+
+    let embed_g0 = if embed_any {
+        Some(gpu0.upload(&[embed_desc])?)
+    } else {
+        None
+    };
+    let ple_val_g0 = if ple_any {
+        Some(gpu0.upload(&[ple_desc])?)
+    } else {
+        None
+    };
+    let mut attn_g0: Vec<Option<Buf>> = (0..n_layers).map(|_| None).collect();
+    let mut mlp_g0: Vec<Option<Buf>> = (0..n_layers).map(|_| None).collect();
+    let mut attn_g1: Option<Vec<Option<Buf>>> = if has_g1_dense {
+        Some((0..n_layers).map(|_| None).collect())
+    } else {
+        None
+    };
+    let mut mlp_g1: Option<Vec<Option<Buf>>> = if has_g1_dense {
+        Some((0..n_layers).map(|_| None).collect())
+    } else {
+        None
+    };
+
+    for l in 0..n_layers {
+        if attn_any[l] {
+            if layers[l].dense_gpu == 0 {
+                attn_g0[l] = Some(gpu0.upload(&[attn_descs[l]])?);
+            } else if let (Some(g1), Some(v1)) = (gpu1, attn_g1.as_mut()) {
+                v1[l] = Some(g1.upload(&[attn_descs[l]])?);
+            }
+        }
+        if mlp_any[l] {
+            if layers[l].dense_gpu == 0 {
+                mlp_g0[l] = Some(gpu0.upload(&[mlp_descs[l]])?);
+            } else if let (Some(g1), Some(v1)) = (gpu1, mlp_g1.as_mut()) {
+                v1[l] = Some(g1.upload(&[mlp_descs[l]])?);
+            }
+        }
+    }
+
+    let init_ctrl = WriterOverlayControlC {
+        active_idx: -1,
+        scale: 0.0,
+    };
+    let ctrl_g0 = gpu0.upload(&[init_ctrl])?;
+    let ctrl_g1 = if has_g1_dense {
+        match gpu1 {
+            Some(g1) => Some(g1.upload(&[init_ctrl])?),
+            None => None,
+        }
+    } else {
+        None
+    };
+
+    Ok(WriterOverlayGpu {
+        names,
+        default_scales,
+        _basis_bufs_g0: basis_bufs_g0,
+        _basis_bufs_g1: basis_bufs_g1,
+        embed_g0,
+        ple_val_g0,
+        attn_g0,
+        mlp_g0,
+        attn_g1,
+        mlp_g1,
+        ctrl_g0,
+        ctrl_g1,
     })
 }

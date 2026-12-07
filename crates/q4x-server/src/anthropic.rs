@@ -50,6 +50,14 @@ pub struct MessagesRequest {
     pub experimental_speed_projection: Option<bool>,
     #[serde(default)]
     pub cvec_scale: Option<f32>,
+    #[serde(default)]
+    pub overlays: Option<Value>,
+    #[serde(default)]
+    pub lm_head_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -75,6 +83,17 @@ pub async fn messages(
         .clone()
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| st.cfg.model_name.clone());
+
+    let overlays = match st.cfg.resolve_overlays(
+        &model,
+        req.overlays.as_ref(),
+        req.lm_head_overlay.as_deref(),
+        req.writer_overlay.as_deref(),
+        req.writer_scale,
+    ) {
+        Ok(ov) => ov,
+        Err(e) => return anthropic_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    };
 
     let effort = match resolve_anthropic_effort(req.thinking.as_ref(), req.output_config.as_ref()) {
         Ok(e) => e,
@@ -140,6 +159,7 @@ pub async fn messages(
             req.control_vector,
             req.experimental_speed_projection,
         ),
+        overlays,
     };
 
     let msg_id = request_id("msg_");

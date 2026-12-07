@@ -24,15 +24,28 @@ use crate::http::{AppState, RequestTiming, decode_data_url, openai_error, unix_t
 // ======================== /v1/models ========================
 
 pub async fn list_models(State(st): State<Arc<AppState>>) -> Response {
+    let created = unix_timestamp();
+    let data: Vec<Value> = st
+        .cfg
+        .available_models()
+        .into_iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "model": id,
+                "object": "model",
+                "created": created,
+                "owned_by": "q4x",
+                "context_window": st.cfg.ctx,
+                "status": {
+                    "value": "loaded"
+                }
+            })
+        })
+        .collect();
     axum::Json(json!({
         "object": "list",
-        "data": [{
-            "id": st.cfg.model_name,
-            "object": "model",
-            "created": unix_timestamp(),
-            "owned_by": "q4x",
-            "context_window": st.cfg.ctx
-        }]
+        "data": data
     }))
     .into_response()
 }
@@ -83,6 +96,15 @@ pub struct ChatCompletionRequest {
     /// Explicit per-request runtime control vector scale override.
     #[serde(default)]
     pub cvec_scale: Option<f32>,
+    /// Per-request overlays: array of names (`["styletune", "uncensored"]`) or map (`{"uncensored": 1.4}`).
+    #[serde(default)]
+    pub overlays: Option<Value>,
+    #[serde(default)]
+    pub lm_head_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_scale: Option<f32>,
 }
 
 pub(crate) fn resolve_cvec_scale(
@@ -122,6 +144,17 @@ pub async fn chat_completions(
         .clone()
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| st.cfg.model_name.clone());
+
+    let overlays = match st.cfg.resolve_overlays(
+        &model,
+        req.overlays.as_ref(),
+        req.lm_head_overlay.as_deref(),
+        req.writer_overlay.as_deref(),
+        req.writer_scale,
+    ) {
+        Ok(ov) => ov,
+        Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    };
 
     let enable_thinking = req
         .enable_thinking
@@ -193,6 +226,7 @@ pub async fn chat_completions(
             req.control_vector,
             req.experimental_speed_projection,
         ),
+        overlays,
     };
 
     let id = request_id("chatcmpl-");
@@ -567,6 +601,14 @@ pub struct ResponsesRequest {
     pub experimental_speed_projection: Option<bool>,
     #[serde(default)]
     pub cvec_scale: Option<f32>,
+    #[serde(default)]
+    pub overlays: Option<Value>,
+    #[serde(default)]
+    pub lm_head_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_overlay: Option<String>,
+    #[serde(default)]
+    pub writer_scale: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -584,6 +626,17 @@ pub async fn responses(
         .clone()
         .filter(|m| !m.is_empty())
         .unwrap_or_else(|| st.cfg.model_name.clone());
+
+    let overlays = match st.cfg.resolve_overlays(
+        &model,
+        req.overlays.as_ref(),
+        req.lm_head_overlay.as_deref(),
+        req.writer_overlay.as_deref(),
+        req.writer_scale,
+    ) {
+        Ok(ov) => ov,
+        Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    };
 
     let effort_str = req.reasoning.as_ref().and_then(|r| r.effort.as_deref());
     let effort = match ReasoningEffort::resolve(None, effort_str) {
@@ -670,6 +723,7 @@ pub async fn responses(
             req.control_vector,
             req.experimental_speed_projection,
         ),
+        overlays,
     };
 
     let resp_id = request_id("resp_");

@@ -93,6 +93,10 @@ pub struct Q4xEngineConfig {
     pub cvec_mode: q4x_core::cvec::CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    /// Optional runtime `lm_head` overlays (e.g., Gryphe StyleTune `Q8_0` `.q4x`).
+    pub lm_head_overlays: Vec<q4x_core::overlay::LmHeadOverlaySpec>,
+    /// Optional runtime writer-projection overlays (e.g., AtomicChat LoRA GGUF, OpenUncensored edit.safetensors).
+    pub writer_overlays: Vec<q4x_core::overlay::WriterOverlaySpec>,
     /// Optional tokenizer for SuffixDrafter v5 JSON-escaped & unified-diff shadow views.
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
@@ -120,6 +124,8 @@ impl Default for Q4xEngineConfig {
             cvec_mode: q4x_core::cvec::CvecMode::Project,
             cvec_layer_start: 1,
             cvec_layer_end: 39,
+            lm_head_overlays: Vec::new(),
+            writer_overlays: Vec::new(),
             tokenizer: None,
         }
     }
@@ -175,6 +181,8 @@ struct Kernels {
     hc_combine: Kernel,
     mtp_add_emb_to_streams: Kernel,
     cvec_apply_streams: Kernel,
+    writer_proj_f32: Kernel,
+    writer_proj_streams: Kernel,
     ple_gate_and_norm: Kernel,
     ple_dilated_conv_residual: Kernel,
     ple_history_advance: Kernel,
@@ -262,6 +270,7 @@ struct Kernels {
     moe_trellis_down_reduce: Kernel,
     swiglu_f32: Kernel,
     moe_combine_hc: Kernel,
+    moe_combine_proj_hc: Kernel,
     moe_combine_hc_and_norm: Kernel,
     sampler_argmax_p1: Kernel,
     sampler_argmax_p2: Kernel,
@@ -334,6 +343,8 @@ impl Kernels {
             hc_combine: g.kernel("hc_combine")?,
             mtp_add_emb_to_streams: g.kernel("mtp_add_emb_to_streams")?,
             cvec_apply_streams: g.kernel("cvec_apply_streams")?,
+            writer_proj_f32: g.kernel("writer_proj_f32")?,
+            writer_proj_streams: g.kernel("writer_proj_streams")?,
             ple_gate_and_norm: g.kernel("ple_gate_and_norm")?,
             ple_dilated_conv_residual: g.kernel("ple_dilated_conv_residual")?,
             ple_history_advance: g.kernel("ple_history_advance")?,
@@ -421,6 +432,7 @@ impl Kernels {
             moe_trellis_down_reduce: g.kernel("moe_trellis_down_reduce")?,
             swiglu_f32: g.kernel("swiglu_f32")?,
             moe_combine_hc: g.kernel("moe_combine_hc")?,
+            moe_combine_proj_hc: g.kernel("moe_combine_proj_hc")?,
             moe_combine_hc_and_norm: g.kernel("moe_combine_hc_and_norm")?,
             sampler_argmax_p1: g.kernel("sampler_argmax_p1")?,
             sampler_argmax_p2: g.kernel("sampler_argmax_p2")?,
@@ -985,8 +997,8 @@ pub struct Q4xEngine {
     /// Event on `gpu0.side` signaling completion of overlapped `commit_gdn_ple_replay_batched`
     rb_done_evt: Event,
     rb_pending: bool,
-    /// If GPU1's target graph was pre-launched during DFlash2 drafting, holds its `(t_len, use_sparse, lm_mode)` key!
-    prelaunched_g1: Option<(usize, bool, u8)>,
+    /// If GPU1's target graph was pre-launched during DFlash2 drafting, holds its `(t_len, use_sparse, lm_mode, lm_head_idx)` key!
+    prelaunched_g1: Option<(usize, bool, u8, usize)>,
     /// Zero-initialized 4-byte device counter on GPU0 for 8-CTA `router_topk8_publish_t8_inline`
     route_done_cnt: Buf,
     /// Pre-uploaded `<|MASK|>` BF16 embedding on GPU0 for 1-token DFlash2 HtoD init
@@ -996,8 +1008,13 @@ pub struct Q4xEngine {
     profile: bool,
     profile_steps: usize,
     use_graphs: bool,
-    graphs: HashMap<(usize, bool, u8), DualGraph>,
-    df2_graphs: HashMap<(usize, usize), GraphExec>,
+    graphs: HashMap<(usize, bool, u8, usize), DualGraph>,
+    df2_graphs: HashMap<(usize, usize, usize), GraphExec>,
+    /// Active LM head index: `0` = base checkpoint `lm_head`, `1..=N` = `weights.lm_head_overlays[i-1]`.
+    active_lm_head_idx: usize,
+    /// Active writer-projection overlay index (`-1` = none) and scale multiplier (`0.0` = none).
+    active_writer_idx: i32,
+    active_writer_scale: f32,
     suffix_drafter: SuffixDrafter,
     pub stats: EngineStats,
 }
@@ -1333,6 +1350,8 @@ impl Q4xEngine {
             cvec_mode: cfg.cvec_mode,
             cvec_layer_start: cfg.cvec_layer_start,
             cvec_layer_end: cfg.cvec_layer_end,
+            lm_head_overlays: cfg.lm_head_overlays.clone(),
+            writer_overlays: cfg.writer_overlays.clone(),
         };
 
         let weights = ModelWeights::load(&gpu0, gpu1.as_ref(), &load_opts)?;
@@ -1450,6 +1469,9 @@ impl Q4xEngine {
             use_graphs,
             graphs: HashMap::new(),
             df2_graphs: HashMap::new(),
+            active_lm_head_idx: 0,
+            active_writer_idx: -1,
+            active_writer_scale: 0.0,
             suffix_drafter,
             stats,
         })
@@ -1494,6 +1516,188 @@ impl Q4xEngine {
         }
         cv.active_scale = target;
         Ok(())
+    }
+
+    #[inline]
+    fn active_lm_head(&self) -> &LmHeadMat {
+        if self.active_lm_head_idx == 0 {
+            &self.weights.lm_head
+        } else {
+            &self.weights.lm_head_overlays[self.active_lm_head_idx - 1].lm_head
+        }
+    }
+
+    #[inline]
+    fn active_draft_lm_head(&self) -> Option<&WeightMat> {
+        if self.active_lm_head_idx == 0 {
+            self.weights.draft_lm_head.as_ref()
+        } else {
+            self.weights.lm_head_overlays[self.active_lm_head_idx - 1]
+                .draft_lm_head
+                .as_ref()
+                .or(self.weights.draft_lm_head.as_ref())
+        }
+    }
+
+    /// Select active `lm_head` overlay and/or writer-projection overlay for subsequent steps.
+    /// - `lm_head`: `None` (base) or loaded overlay name (e.g. `"styletune"`).
+    /// - `writer`: `None` (disabled) or loaded overlay name (e.g. `"uncensored"`, `"openuncensored"`).
+    /// - `writer_scale`: optional scale multiplier override (`None` uses the overlay's default scale).
+    /// Switching writer overlays writes just 8 bytes to device memory (zero CUDA graph re-capture!).
+    pub fn set_overlays(
+        &mut self,
+        lm_head: Option<&str>,
+        writer: Option<&str>,
+        writer_scale: Option<f32>,
+    ) -> Result<()> {
+        let new_lm_idx = match lm_head {
+            None => 0usize,
+            Some(name) if name.is_empty() || name.eq_ignore_ascii_case("base") => 0usize,
+            Some(name) => self
+                .weights
+                .lm_head_overlays
+                .iter()
+                .position(|o| o.name.eq_ignore_ascii_case(name))
+                .map(|i| i + 1)
+                .ok_or_else(|| anyhow::anyhow!("unknown lm_head overlay {name:?}"))?,
+        };
+        if new_lm_idx != self.active_lm_head_idx {
+            self.active_lm_head_idx = new_lm_idx;
+            self.prelaunched_g1 = None;
+        }
+
+        let (new_wr_idx, new_wr_scale): (i32, f32) = match writer {
+            None => (-1, 0.0),
+            Some(name) if name.is_empty() || name.eq_ignore_ascii_case("base") => (-1, 0.0),
+            Some(name) => {
+                let wov = self
+                    .weights
+                    .writer_overlays
+                    .as_ref()
+                    .ok_or_else(|| anyhow::anyhow!("no writer overlays loaded (requested {name:?})"))?;
+                let (idx, def_sc) = wov
+                    .find(name)
+                    .ok_or_else(|| anyhow::anyhow!("unknown writer overlay {name:?}"))?;
+                (idx as i32, writer_scale.unwrap_or(def_sc))
+            }
+        };
+
+        if new_wr_idx != self.active_writer_idx || (new_wr_scale - self.active_writer_scale).abs() > 1e-7 {
+            if let Some(wov) = self.weights.writer_overlays.as_ref() {
+                let ctrl = crate::weights::WriterOverlayControlC {
+                    active_idx: new_wr_idx,
+                    scale: new_wr_scale,
+                };
+                self.gpu0.htod_sync(wov.ctrl_g0.ptr, &[ctrl])?;
+                if let (Some(g1), Some(c1)) = (self.gpu1.as_ref(), wov.ctrl_g1.as_ref()) {
+                    g1.htod_sync(c1.ptr, &[ctrl])?;
+                }
+            }
+            self.active_writer_idx = new_wr_idx;
+            self.active_writer_scale = new_wr_scale;
+        }
+        Ok(())
+    }
+
+    fn apply_writer_proj_embed(&self, t_len: usize) -> Result<()> {
+        let Some(wov) = self.weights.writer_overlays.as_ref() else {
+            return Ok(());
+        };
+        let Some(desc) = wov.embed_g0.as_ref() else {
+            return Ok(());
+        };
+        self.gpu0.launch(
+            self.k0.writer_proj_streams,
+            (4, t_len as u32, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.streams.ptr),
+                Arg::P(desc.ptr),
+                Arg::P(wov.ctrl_g0.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+                Arg::I(4),
+            ],
+        )
+    }
+
+    fn apply_writer_proj_ple(&self, t_len: usize) -> Result<()> {
+        let Some(wov) = self.weights.writer_overlays.as_ref() else {
+            return Ok(());
+        };
+        let Some(desc) = wov.ple_val_g0.as_ref() else {
+            return Ok(());
+        };
+        self.gpu0.launch(
+            self.k0.writer_proj_f32,
+            (t_len as u32, 1, 1),
+            256,
+            0,
+            &[
+                Arg::P(self.s0.ple_val.ptr),
+                Arg::P(desc.ptr),
+                Arg::P(wov.ctrl_g0.ptr),
+                Arg::I(HIDDEN_DIM as i32),
+            ],
+        )
+    }
+
+    fn apply_writer_proj_attn(&self, dense_gpu: usize, layer: usize, t_len: usize) -> Result<()> {
+        let Some(wov) = self.weights.writer_overlays.as_ref() else {
+            return Ok(());
+        };
+        let Some(desc_ptr) = wov.attn_ptr(dense_gpu, layer) else {
+            return Ok(());
+        };
+        if dense_gpu == 0 {
+            self.gpu0.launch(
+                self.k0.writer_proj_f32,
+                (t_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(self.s0.sub_out.ptr),
+                    Arg::P(desc_ptr),
+                    Arg::P(wov.ctrl_g0.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                ],
+            )
+        } else if let (Some(g1), Some(k1), Some(s1), Some(c1)) = (
+            self.gpu1.as_ref(),
+            self.k1.as_ref(),
+            self.s1_full.as_ref(),
+            wov.ctrl_g1.as_ref(),
+        ) {
+            g1.launch(
+                k1.writer_proj_f32,
+                (t_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(s1.sub_out.ptr),
+                    Arg::P(desc_ptr),
+                    Arg::P(c1.ptr),
+                    Arg::I(HIDDEN_DIM as i32),
+                ],
+            )
+        } else {
+            Ok(())
+        }
+    }
+
+    fn writer_mlp_site_and_ctrl(&self, dense_gpu: usize, layer: usize) -> (u64, u64) {
+        let Some(wov) = self.weights.writer_overlays.as_ref() else {
+            return (0, 0);
+        };
+        let Some(desc_ptr) = wov.mlp_ptr(dense_gpu, layer) else {
+            return (0, 0);
+        };
+        let ctrl_ptr = if dense_gpu == 0 {
+            wov.ctrl_g0.ptr
+        } else {
+            wov.ctrl_g1.as_ref().map_or(0, |b| b.ptr)
+        };
+        (desc_ptr, ctrl_ptr)
     }
 
     fn apply_cvec_layer(&self, dense_gpu: usize, layer: usize, t_len: usize) -> Result<()> {
@@ -1616,7 +1820,7 @@ impl Q4xEngine {
     /// Single-token decode step returning full `[V]` FP32 logits (uses CUDA Graph replay when available!).
     pub fn decode(&mut self, token: u32) -> Result<Vec<f32>> {
         let t0 = Instant::now();
-        let ran_graph = if self.use_graphs && !matches!(self.weights.lm_head, LmHeadMat::Q80p(_)) {
+        let ran_graph = if self.use_graphs && !matches!(self.active_lm_head(), LmHeadMat::Q80p(_)) {
             self.try_run_graph_step(&[token], false, 2, 1)?
         } else {
             false
@@ -1749,7 +1953,7 @@ impl Q4xEngine {
 
         // Determine target graph `lm_mode` upfront so `draft_dflash2` can pre-launch GPU1's target
         // CUDA graph during the ~865 us DFlash2 draft window (hiding ~245 us of GPU1 launch latency!).
-        let has_q80p = matches!(self.weights.lm_head, LmHeadMat::Q80p(_));
+        let has_q80p = matches!(self.active_lm_head(), LmHeadMat::Q80p(_));
         let graph_lm_mode: u8 = if is_greedy {
             0
         } else if is_fast_topk && has_q80p {
@@ -1805,7 +2009,12 @@ impl Q4xEngine {
                             && (1..=8).contains(&exp_m)
                             && (graph_lm_mode <= 1 || !has_q80p)
                         {
-                            Some((exp_m, exp_sparse, if graph_lm_mode <= 1 { graph_lm_mode } else { 2 }))
+                            Some((
+                                exp_m,
+                                exp_sparse,
+                                if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
+                                self.active_lm_head_idx,
+                            ))
                         } else {
                             None
                         };
@@ -2093,6 +2302,7 @@ impl Q4xEngine {
                 Arg::I(4),
             ],
         )?;
+        self.apply_writer_proj_embed(t_len)?;
 
         let df2_targets: Vec<usize> = if self.cfg.spec_mode == SpecMode::Dflash2 {
             self.weights
@@ -2223,6 +2433,7 @@ impl Q4xEngine {
                         )?;
                     }
                 }
+                self.apply_writer_proj_attn(0, l, t_len)?;
                 let mlp_preq8 = Self::run_hc_combine_and_mix_opt(
                     &self.gpu0,
                     &self.k0,
@@ -2286,6 +2497,7 @@ impl Q4xEngine {
                         )?;
                     }
                 }
+                self.apply_writer_proj_attn(1, l, t_len)?;
                 let mlp_preq8 = Self::run_hc_combine_and_mix_opt(
                     g1,
                     k1,
@@ -2300,7 +2512,8 @@ impl Q4xEngine {
                 } else {
                     None
                 };
-                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
+                let (ov_site, ov_ctrl) = self.writer_mlp_site_and_ctrl(1, l);
+                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1, ov_site, ov_ctrl)?;
                 next_norm_fused = can_fuse_next_norm;
             }
 
@@ -2352,7 +2565,7 @@ impl Q4xEngine {
         let final_preq8 =
             Self::run_hc_mix_opt(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, t_len, eps, true)?;
 
-        let ran_q80p_graph = if let LmHeadMat::Q80p(q) = &self.weights.lm_head {
+        let ran_q80p_graph = if let LmHeadMat::Q80p(q) = self.active_lm_head() {
             if lm_mode <= 1 && (1..=8).contains(&t_len) {
                 if !final_preq8 {
                     let nb = t_len * (HIDDEN_DIM / 32);
@@ -2730,7 +2943,7 @@ impl Q4xEngine {
         }
 
         if !ran_q80p_graph {
-            let LmHeadMat::Dense(w) = &self.weights.lm_head else {
+            let LmHeadMat::Dense(w) = self.active_lm_head() else {
                 bail!("enqueue_graph_body: Q80P LM head requires lm_mode <= 1 for graph path");
             };
             Self::run_linear_opt(
@@ -2784,7 +2997,7 @@ impl Q4xEngine {
         self.sync_pending_rollback()?;
         let pos0 = self.state.pos;
         let use_sparse = (pos0 + t_len) / QSA_POOL > 512;
-        let key = (t_len, use_sparse, lm_mode);
+        let key = (t_len, use_sparse, lm_mode, self.active_lm_head_idx);
 
         // 1. Capture graph on first hit for this (t_len, use_sparse, lm_mode) bucket (M = 1..=8!)
         if !self.graphs.contains_key(&key) {
@@ -2946,6 +3159,7 @@ impl Q4xEngine {
                 Arg::I(4),
             ],
         )?;
+        self.apply_writer_proj_embed(t_len)?;
 
         let df2_targets: Vec<usize> = if self.cfg.spec_mode == SpecMode::Dflash2 {
             self.weights
@@ -3149,6 +3363,7 @@ impl Q4xEngine {
                 }
 
                 // --- Fused Attention HC combine + MLP HC mix ---
+                self.apply_writer_proj_attn(0, l, t_len)?;
                 let mlp_preq8 = Self::run_hc_combine_and_mix_opt(
                     &self.gpu0,
                     &self.k0,
@@ -3212,13 +3427,15 @@ impl Q4xEngine {
                         Self::run_qsa(g1, k1, s1, qw, st, pos0, 0, None, t_len, theta, eps, attn_preq8)?;
                     }
                 }
+                self.apply_writer_proj_attn(1, l, t_len)?;
                 let mlp_preq8 = Self::run_hc_combine_and_mix_opt(g1, k1, s1, &self.weights.layers[l].mlp_hc, t_len, eps, true)?;
                 let next_hc = if can_fuse_next_norm {
                     Some(&self.weights.layers[l + 1].attn_hc)
                 } else {
                     None
                 };
-                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1)?;
+                let (ov_site, ov_ctrl) = self.writer_mlp_site_and_ctrl(1, l);
+                Self::run_moe_single_gpu(g1, k1, s1, &self.weights.layers[l], true, t_len, next_hc, eps, mlp_preq8, 1, ov_site, ov_ctrl)?;
                 next_norm_fused = can_fuse_next_norm;
             }
 
@@ -3332,7 +3549,7 @@ impl Q4xEngine {
         let vocab = self.vocab_size() as i32;
         Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, m, eps)?;
 
-        if let LmHeadMat::Q80p(q) = &self.weights.lm_head {
+        if let LmHeadMat::Q80p(q) = self.active_lm_head() {
             let use_g1 = q.g1.is_some()
                 && self.gpu1.is_some()
                 && self.k1.is_some()
@@ -3646,7 +3863,7 @@ impl Q4xEngine {
         let vocab = self.vocab_size() as i32;
         Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, m, eps)?;
 
-        if let LmHeadMat::Q80p(q) = &self.weights.lm_head {
+        if let LmHeadMat::Q80p(q) = self.active_lm_head() {
             let use_g1 = q.g1.is_some()
                 && self.gpu1.is_some()
                 && self.k1.is_some()
@@ -3911,7 +4128,7 @@ impl Q4xEngine {
         t_len: usize,
         pre_q8: bool,
     ) -> Result<()> {
-        match &self.weights.lm_head {
+        match self.active_lm_head() {
             LmHeadMat::Dense(w) => {
                 Self::run_linear_opt(&self.gpu0, &self.k0, &self.s0, w, x_ptr, y_ptr, t_len, pre_q8)
             }
@@ -5035,6 +5252,8 @@ impl Q4xEngine {
                 HIDDEN_DIM,
             )?;
         }
+
+        self.apply_writer_proj_ple(t_len)?;
 
         self.gpu0.launch(
             self.k0.ple_gate_and_norm,
@@ -6516,6 +6735,7 @@ impl Q4xEngine {
 
         if !has_g1_split {
             let next_hc = next_hc_layer.map(|nl| &self.weights.layers[nl].attn_hc);
+            let (ov_site, ov_ctrl) = self.writer_mlp_site_and_ctrl(0, l);
             return Self::run_moe_single_gpu(
                 &self.gpu0,
                 &self.k0,
@@ -6527,6 +6747,8 @@ impl Q4xEngine {
                 eps,
                 mixed_preq8,
                 router_splits,
+                ov_site,
+                ov_ctrl,
             );
         }
 
@@ -6825,6 +7047,7 @@ impl Q4xEngine {
             let y1_bf16 = if g1_y_bf16 && !use_q8_xch { xch.y_gpu1_dev() } else { 0 };
             let y1_q8 = if use_q8_xch { xch_y1_q8 } else { 0 };
             let y1_q8_d = if use_q8_xch { xch_y1_d } else { 0 };
+            let (ov_site, ov_ctrl) = self.writer_mlp_site_and_ctrl(0, l);
             if let Some(nl) = next_hc_layer.filter(|_| off == 0 && sub == t_len) {
                 let nhc = &self.weights.layers[nl].attn_hc;
                 let hn = hc_norm_targets(&self.s0, nhc, sub);
@@ -6852,6 +7075,31 @@ impl Q4xEngine {
                         Arg::I(HIDDEN_DIM as i32),
                         Arg::I(4),
                         Arg::F(eps),
+                        Arg::P(ov_site),
+                        Arg::P(ov_ctrl),
+                    ],
+                )?;
+            } else if ov_site != 0 {
+                self.gpu0.launch(
+                    self.k0.moe_combine_proj_hc,
+                    (sub as u32, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(st_ptr),
+                        Arg::P(post_ptr),
+                        Arg::P(y0_ptr),
+                        Arg::P(y1_f32),
+                        Arg::P(y1_bf16),
+                        Arg::P(y1_q8),
+                        Arg::P(y1_q8_d),
+                        Arg::P(sh_out_ptr),
+                        Arg::P(sh_sc_ptr),
+                        Arg::P(ov_site),
+                        Arg::P(ov_ctrl),
+                        Arg::I(sub as i32),
+                        Arg::I(HIDDEN_DIM as i32),
+                        Arg::I(4),
                     ],
                 )?;
             } else {
@@ -6894,6 +7142,8 @@ impl Q4xEngine {
         eps: f32,
         mixed_preq8: bool,
         mut router_splits: i32,
+        ov_site: u64,
+        ov_ctrl: u64,
     ) -> Result<()> {
         let mut fused_aux = !use_g1_pool && t_len <= MAX_EXCHANGE_TOKENS;
         if use_g1_pool {
@@ -7042,6 +7292,31 @@ impl Q4xEngine {
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(4),
                     Arg::F(eps),
+                    Arg::P(ov_site),
+                    Arg::P(ov_ctrl),
+                ],
+            )
+        } else if ov_site != 0 {
+            gpu.launch(
+                k.moe_combine_proj_hc,
+                (t_len as u32, 1, 1),
+                256,
+                0,
+                &[
+                    Arg::P(sc.streams.ptr),
+                    Arg::P(sc.hc_post.ptr),
+                    Arg::P(sc.moe_y.ptr),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(0),
+                    Arg::P(sc.sh_out.ptr),
+                    Arg::P(sc.sh_scalar.ptr),
+                    Arg::P(ov_site),
+                    Arg::P(ov_ctrl),
+                    Arg::I(t_len as i32),
+                    Arg::I(HIDDEN_DIM as i32),
+                    Arg::I(4),
                 ],
             )
         } else {
@@ -7318,7 +7593,7 @@ impl Q4xEngine {
             )?;
         }
 
-        let lm_is_q8 = self.weights.lm_head.is_q8_like();
+        let lm_is_q8 = self.active_lm_head().is_q8_like();
         let mut draft_preq8 = false;
 
         if let Some(first_lw) = df2.layers.first() {
@@ -7905,7 +8180,7 @@ impl Q4xEngine {
             if let (Some(ids), Some(dev), Some(draft_head)) = (
                 &self.weights.draft_vocab_ids,
                 &self.weights.draft_vocab_dev,
-                &self.weights.draft_lm_head,
+                self.active_draft_lm_head(),
             ) {
                 let nv = ids.len();
                 let used_fused_topk = if let WeightMat::Q8R { qs, d, cols, .. } = draft_head {
@@ -8013,7 +8288,7 @@ impl Q4xEngine {
             } else if let (Some(ids), Some(dev), LmHeadMat::Dense(WeightMat::Q8R { qs, d, cols, .. })) = (
                 &self.weights.draft_vocab_ids,
                 &self.weights.draft_vocab_dev,
-                &self.weights.lm_head,
+                self.active_lm_head(),
             ) {
                 let nv = ids.len();
                 if !draft_preq8 {
@@ -8177,7 +8452,7 @@ impl Q4xEngine {
         let (n_vocab, ids_are_global): (usize, bool) =
             if let (Some(ids), Some(draft_head)) = (
                 &self.weights.draft_vocab_ids,
-                &self.weights.draft_lm_head,
+                self.active_draft_lm_head(),
             ) {
                 let nv = ids.len();
                 Self::run_linear_opt(
@@ -8194,7 +8469,7 @@ impl Q4xEngine {
             } else if let (Some(ids), Some(dev), LmHeadMat::Dense(WeightMat::Q8R { qs, d, cols, .. })) = (
                 &self.weights.draft_vocab_ids,
                 &self.weights.draft_vocab_dev,
-                &self.weights.lm_head,
+                self.active_lm_head(),
             ) {
                 let nv = ids.len();
                 if !draft_preq8 {
@@ -8302,7 +8577,7 @@ impl Q4xEngine {
         &mut self,
         anchor_token: u32,
         k_draft: usize,
-        prelaunch_g1_key: Option<(usize, bool, u8)>,
+        prelaunch_g1_key: Option<(usize, bool, u8, usize)>,
     ) -> Result<(Vec<u32>, usize)> {
         let (block_size, mask_id, has_selector) = match &self.weights.dflash2 {
             Some(d) => (
@@ -8339,7 +8614,7 @@ impl Q4xEngine {
         let mut ids_are_global = has_selector || k_out >= 2 || self.weights.draft_vocab_ids.is_none();
 
         if can_graph {
-            let key = (k_out, df_splits);
+            let key = (k_out, df_splits, self.active_lm_head_idx);
             if !self.df2_graphs.contains_key(&key) {
                 self.gpu0.sync()?;
                 let cap_res: Result<(GraphExec, bool)> = (|| {
@@ -8825,7 +9100,7 @@ impl Q4xEngine {
                     Arg::I(1),
                 ],
             )?;
-            Self::run_moe_single_gpu(&self.gpu0, &self.k0, &self.s0, &mtp.layer, false, 1, None, eps, mtp_mlp_q8, 1)?;
+            Self::run_moe_single_gpu(&self.gpu0, &self.k0, &self.s0, &mtp.layer, false, 1, None, eps, mtp_mlp_q8, 1, 0, 0)?;
 
             // Save pre-mixer streams for next MTP step
             self.gpu0.dtod(self.s0.ple_key.ptr, self.s0.streams.ptr, HC_DIM * 4)?;
@@ -8835,7 +9110,7 @@ impl Q4xEngine {
             let (n_vocab, sub_map): (usize, Option<&[u32]>) =
                 if let (Some(ids), Some(draft_head)) = (
                     &self.weights.draft_vocab_ids,
-                    &self.weights.draft_lm_head,
+                    self.active_draft_lm_head(),
                 ) {
                     Self::run_linear(
                         &self.gpu0,
@@ -8850,7 +9125,7 @@ impl Q4xEngine {
                 } else if let (Some(ids), Some(dev), LmHeadMat::Dense(WeightMat::Q8R { qs, d, cols, .. })) = (
                     &self.weights.draft_vocab_ids,
                     &self.weights.draft_vocab_dev,
-                    &self.weights.lm_head,
+                    self.active_lm_head(),
                 ) {
                     let nv = ids.len();
                     let nb = *cols / 32;

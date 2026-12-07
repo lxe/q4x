@@ -1367,3 +1367,148 @@ extern "C" __global__ void __launch_bounds__(256) cvec_apply_streams(
         }
     }
 }
+
+// =============================================================================
+// Runtime Writer-Projection Overlays (exact equivalence to W' = W - s * B B^T W)
+// =============================================================================
+// Shared C-ABI descriptors (matched by #[repr(C)] structs in Rust) so switching
+// between Base, AtomicChat rank-1 LoRA, and OpenUncensored rank-2 edit.safetensors
+// (or changing scale per request) requires ZERO CUDA graph re-capture!
+
+#define Q4X_MAX_WRITER_OVERLAYS 8
+
+struct WriterSiteDesc {
+    uint64_t ptrs[Q4X_MAX_WRITER_OVERLAYS];
+    int32_t  ranks[Q4X_MAX_WRITER_OVERLAYS];
+    float    base_s[Q4X_MAX_WRITER_OVERLAYS];
+};
+
+struct WriterOverlayControl {
+    int32_t active_idx; // -1 = disabled, 0..N-1 = active writer overlay
+    float   scale;      // user multiplier (0.0 = disabled)
+};
+
+// Apply y <- y - (scale * base_s) * B (B^T y) in place to 8 register values (D == 2048, blockDim == 256).
+// Exact even for non-orthogonal B because all dots are computed against the original `vals`.
+__device__ __forceinline__ void apply_writer_proj_regs8(
+    float vals[8],
+    float* __restrict__ sh,
+    const WriterSiteDesc* __restrict__ site,
+    const WriterOverlayControl* __restrict__ ctrl,
+    int D
+) {
+    if (!site || !ctrl) return;
+    const int ov = ctrl->active_idx;
+    const float mult = ctrl->scale;
+    if (ov < 0 || ov >= Q4X_MAX_WRITER_OVERLAYS || mult == 0.0f) return;
+    const int rank = site->ranks[ov];
+    const float eff_s = mult * site->base_s[ov];
+    if (rank <= 0 || eff_s == 0.0f) return;
+    const float* B = reinterpret_cast<const float*>(site->ptrs[ov]);
+    if (!B) return;
+
+    float delta[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) delta[i] = 0.0f;
+
+    for (int r = 0; r < rank; ++r) {
+        const float* br = B + (size_t)r * D;
+        float dot = 0.0f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = threadIdx.x + i * 256;
+            dot = fmaf(vals[i], br[d], dot);
+        }
+        dot = block_sum(dot, sh);
+        const float coeff = -eff_s * dot;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) {
+            const int d = threadIdx.x + i * 256;
+            delta[i] = fmaf(coeff, br[d], delta[i]);
+        }
+    }
+#pragma unroll
+    for (int i = 0; i < 8; ++i) vals[i] += delta[i];
+}
+
+// In-place writer projection on a [T, D] f32 activation buffer (e.g. `ple_val`, `sub_out`).
+// grid (T, 1, 1), block 256
+extern "C" __global__ void __launch_bounds__(256) writer_proj_f32(
+    float* __restrict__ x_all,
+    const WriterSiteDesc* __restrict__ site,
+    const WriterOverlayControl* __restrict__ ctrl,
+    int D
+) {
+    if (!site || !ctrl) return;
+    const int ov = ctrl->active_idx;
+    const float mult = ctrl->scale;
+    if (ov < 0 || ov >= Q4X_MAX_WRITER_OVERLAYS || mult == 0.0f) return;
+    const int rank = site->ranks[ov];
+    const float eff_s = mult * site->base_s[ov];
+    if (rank <= 0 || eff_s == 0.0f) return;
+
+    const int t = blockIdx.x;
+    float* x = x_all + (size_t)t * D;
+    __shared__ float sh[32];
+    if (D == 2048) {
+        float vals[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vals[i] = x[threadIdx.x + i * 256];
+        apply_writer_proj_regs8(vals, sh, site, ctrl, D);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[threadIdx.x + i * 256] = vals[i];
+    } else {
+        const float* B = reinterpret_cast<const float*>(site->ptrs[ov]);
+        if (!B) return;
+        for (int r = 0; r < rank; ++r) {
+            const float* br = B + (size_t)r * D;
+            float dot = 0.0f;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) dot = fmaf(x[d], br[d], dot);
+            dot = block_sum(dot, sh);
+            const float coeff = -eff_s * dot;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) x[d] = fmaf(coeff, br[d], x[d]);
+        }
+    }
+}
+
+// In-place writer projection on [T, HC, D] f32 streams (used for `embed_tokens` after expand).
+// grid (HC, T, 1), block 256
+extern "C" __global__ void __launch_bounds__(256) writer_proj_streams(
+    float* __restrict__ streams,
+    const WriterSiteDesc* __restrict__ site,
+    const WriterOverlayControl* __restrict__ ctrl,
+    int D,
+    int HC
+) {
+    if (!site || !ctrl) return;
+    const int ov = ctrl->active_idx;
+    const float mult = ctrl->scale;
+    if (ov < 0 || ov >= Q4X_MAX_WRITER_OVERLAYS || mult == 0.0f) return;
+    const int rank = site->ranks[ov];
+    const float eff_s = mult * site->base_s[ov];
+    if (rank <= 0 || eff_s == 0.0f) return;
+
+    const int c = blockIdx.x;
+    const int t = blockIdx.y;
+    float* x = streams + ((size_t)t * HC + c) * D;
+    __shared__ float sh[32];
+    if (D == 2048) {
+        float vals[8];
+#pragma unroll
+        for (int i = 0; i < 8; ++i) vals[i] = x[threadIdx.x + i * 256];
+        apply_writer_proj_regs8(vals, sh, site, ctrl, D);
+#pragma unroll
+        for (int i = 0; i < 8; ++i) x[threadIdx.x + i * 256] = vals[i];
+    } else {
+        const float* B = reinterpret_cast<const float*>(site->ptrs[ov]);
+        if (!B) return;
+        for (int r = 0; r < rank; ++r) {
+            const float* br = B + (size_t)r * D;
+            float dot = 0.0f;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) dot = fmaf(x[d], br[d], dot);
+            dot = block_sum(dot, sh);
+            const float coeff = -eff_s * dot;
+            for (int d = threadIdx.x; d < D; d += blockDim.x) x[d] = fmaf(coeff, br[d], x[d]);
+        }
+    }
+}

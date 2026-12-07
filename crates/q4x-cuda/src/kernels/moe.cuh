@@ -1730,7 +1730,59 @@ extern "C" __global__ void moe_combine_hc(
     }
 }
 
-// Fused MoE Combine + HC Residual + Next HC Grouped Norm (kills 38 launches + 38 `streams` HBM reads!):
+// Fused Combine + Shared Expert Sigmoid Gate + Optional Writer-Projection Overlay + HC Residual Write!
+// Used whenever writer-projection overlays are loaded (1 block per token, 256 threads x 8 floats for D=2048).
+// grid (T, 1, 1), block 256
+extern "C" __global__ void __launch_bounds__(256) moe_combine_proj_hc(
+    float* __restrict__ streams,              // [T, 4, D]
+    const float* __restrict__ post,           // [T, 4]
+    const float* __restrict__ y_gpu0,         // [T, D]
+    const float* __restrict__ y_gpu1,         // [T, D] f32 (mapped host or nullptr)
+    const uint16_t* __restrict__ y_gpu1_bf16, // [T, D] bf16 (mapped host or nullptr)
+    const int8_t* __restrict__ y_gpu1_q8,     // [T, D] i8 (mapped host or nullptr)
+    const __half* __restrict__ y_gpu1_q8_d,   // [T, D/32] f16 scales (mapped host or nullptr)
+    const float* __restrict__ y_sh,           // [T, D]
+    const float* __restrict__ sh_gate,        // [T]
+    const WriterSiteDesc* __restrict__ ov_site,
+    const WriterOverlayControl* __restrict__ ov_ctrl,
+    int T,
+    int D,
+    int HC
+) {
+    __shared__ float sh[32];
+    const int t = blockIdx.x;
+    if (t >= T) return;
+    const float sg = sigmoidf(sh_gate[t]);
+    const float* y0 = y_gpu0 + (size_t)t * D;
+    const float* y1 = y_gpu1 ? (y_gpu1 + (size_t)t * D) : nullptr;
+    const uint16_t* y1b = y_gpu1_bf16 ? (y_gpu1_bf16 + (size_t)t * D) : nullptr;
+    const int8_t* y1q = y_gpu1_q8 ? (y_gpu1_q8 + (size_t)t * D) : nullptr;
+    const __half* y1d = y_gpu1_q8_d ? (y_gpu1_q8_d + (size_t)t * (D >> 5)) : nullptr;
+    const float* ys = y_sh + (size_t)t * D;
+    const float* pt = post + (size_t)t * HC;
+    float* st_base = streams + (size_t)t * HC * D;
+
+    float tot[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = threadIdx.x + i * 256;
+        float tval = y0[d];
+        if (y1q) tval += (float)y1q[d] * __half2float(y1d[d >> 5]);
+        else if (y1b) tval += bf16_to_f32(y1b[d]);
+        else if (y1) tval += y1[d];
+        tot[i] = fmaf(sg, ys[d], tval);
+    }
+    apply_writer_proj_regs8(tot, sh, ov_site, ov_ctrl, D);
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = threadIdx.x + i * 256;
+        for (int c = 0; c < HC; ++c) {
+            st_base[(size_t)c * D + d] = fmaf(pt[c], tot[i], st_base[(size_t)c * D + d]);
+        }
+    }
+}
+
+// Fused MoE Combine + Optional Writer-Projection Overlay + HC Residual + Next HC Grouped Norm!
 //   grid (T, HC), block 256
 extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     float* __restrict__ streams,              // [T, 4, D]
@@ -1750,7 +1802,9 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     int T,
     int D,
     int HC,
-    float eps
+    float eps,
+    const WriterSiteDesc* __restrict__ ov_site,
+    const WriterOverlayControl* __restrict__ ov_ctrl
 ) {
     __shared__ float sh[32];
     const int t = blockIdx.x;
@@ -1771,17 +1825,25 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     const __half* y1d = y_gpu1_q8_d ? (y_gpu1_q8_d + (size_t)t * (D >> 5)) : nullptr;
     const float* ys = y_sh + (size_t)t * D;
 
+    float tot[8];
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+        const int d = threadIdx.x + i * 256;
+        float tval = y0[d];
+        if (y1q) tval += (float)y1q[d] * __half2float(y1d[d >> 5]);
+        else if (y1b) tval += bf16_to_f32(y1b[d]);
+        else if (y1) tval += y1[d];
+        tot[i] = fmaf(sg, ys[d], tval);
+    }
+    if (ov_site) {
+        apply_writer_proj_regs8(tot, sh, ov_site, ov_ctrl, D);
+    }
     float vals[8];
     float ss = 0.0f;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int d = threadIdx.x + i * 256;
-        float tot = y0[d];
-        if (y1q) tot += (float)y1q[d] * __half2float(y1d[d >> 5]);
-        else if (y1b) tot += bf16_to_f32(y1b[d]);
-        else if (y1) tot += y1[d];
-        tot = fmaf(sg, ys[d], tot);
-        const float v = fmaf(p, tot, st[d]);
+        const float v = fmaf(p, tot[i], st[d]);
         st[d] = v;
         vals[i] = v;
         ss = fmaf(v, v, ss);

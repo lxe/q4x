@@ -5,6 +5,7 @@ pub mod config;
 pub mod cpu_ref;
 pub mod cvec;
 pub mod format;
+pub mod overlay;
 pub mod ple;
 pub mod q8;
 pub mod safetensors;

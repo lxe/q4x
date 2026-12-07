@@ -10,7 +10,10 @@ use crate::engine::{
 };
 use crate::sample::Sampler;
 
-pub use q4x_cuda::{CvecMode, KvMode};
+pub use q4x_cuda::{
+    CvecMode, KvMode, LmHeadOverlaySpec, WriterOverlaySpec, parse_lm_head_overlay_spec,
+    parse_writer_overlay_spec,
+};
 
 /// Configuration for constructing a CUDA-backed `CudaEngine`.
 #[derive(Debug, Clone)]
@@ -35,6 +38,8 @@ pub struct CudaEngineOptions {
     pub cvec_mode: CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    pub lm_head_overlays: Vec<LmHeadOverlaySpec>,
+    pub writer_overlays: Vec<WriterOverlaySpec>,
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
 }
 
@@ -87,6 +92,8 @@ impl CudaEngine {
             cvec_mode: opts.cvec_mode,
             cvec_layer_start: opts.cvec_layer_start,
             cvec_layer_end: opts.cvec_layer_end,
+            lm_head_overlays: opts.lm_head_overlays,
+            writer_overlays: opts.writer_overlays,
             tokenizer: opts.tokenizer,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
@@ -121,6 +128,15 @@ impl InferenceEngine for CudaEngine {
 
     fn set_cvec_scale(&mut self, scale: Option<f32>) -> Result<()> {
         self.inner.set_cvec_scale(scale)
+    }
+
+    fn set_overlays(
+        &mut self,
+        lm_head: Option<&str>,
+        writer: Option<&str>,
+        writer_scale: Option<f32>,
+    ) -> Result<()> {
+        self.inner.set_overlays(lm_head, writer, writer_scale)
     }
 
     fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {

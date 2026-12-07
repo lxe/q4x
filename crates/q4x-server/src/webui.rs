@@ -6,11 +6,14 @@
 
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
-use axum::extract::State;
+use axum::body::Body;
+use axum::extract::{Query, State};
 use axum::http::{HeaderValue, StatusCode, Uri, header};
 use axum::response::{IntoResponse, Response};
 use rust_embed::RustEmbed;
+use serde::Deserialize;
 use serde_json::json;
 
 use crate::engine::SpecMode;
@@ -128,10 +131,28 @@ fn mime_for(name: &str) -> &'static str {
     }
 }
 
+#[derive(Debug, Deserialize, Default)]
+pub struct PropsQuery {
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
 /// llama.cpp's `/props` endpoint consumed by the WebUI for model name, context, and sampling defaults.
-pub async fn props(State(st): State<Arc<AppState>>) -> Response {
+/// When overlays are loaded, advertises `"role": "router"` so llama.cpp's WebUI exposes a native
+/// Model Selector dropdown populated from `/v1/models` with all overlay combinations pre-loaded.
+pub async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>) -> Response {
     let c = &st.cfg;
     let is_spec = st.engine.spec_mode() != SpecMode::None;
+    let alias = q
+        .model
+        .as_deref()
+        .filter(|m| !m.is_empty())
+        .unwrap_or(&c.model_name);
+    let role = if c.has_overlays() && q.model.is_none() {
+        "router"
+    } else {
+        "model"
+    };
     axum::Json(json!({
         "default_generation_settings": {
             "id": 0,
@@ -159,9 +180,9 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Response {
             "prompt": ""
         },
         "total_slots": 1,
-        "model_path": c.model_name,
-        "model_alias": c.model_name,
-        "role": "model",
+        "model_path": alias,
+        "model_alias": alias,
+        "role": role,
         "modalities": {
             "vision": st.engine.supports_vision(),
             "audio": false,
@@ -174,6 +195,45 @@ pub async fn props(State(st): State<Arc<AppState>>) -> Response {
         "ui_settings": {}
     }))
     .into_response()
+}
+
+/// Router-mode no-op load/unload endpoints (all overlay combinations are permanently VRAM-resident).
+pub async fn models_load() -> Response {
+    axum::Json(json!({ "success": true })).into_response()
+}
+
+pub async fn models_unload() -> Response {
+    axum::Json(json!({ "success": true })).into_response()
+}
+
+/// Router-mode keep-alive SSE stream for llama.cpp WebUI model status subscription.
+pub async fn models_sse() -> Response {
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<axum::body::Bytes, std::convert::Infallible>>(4);
+    tokio::spawn(async move {
+        if tx
+            .send(Ok(axum::body::Bytes::from_static(b": connected\n\n")))
+            .await
+            .is_err()
+        {
+            return;
+        }
+        loop {
+            tokio::time::sleep(Duration::from_secs(30)).await;
+            if tx
+                .send(Ok(axum::body::Bytes::from_static(b": keepalive\n\n")))
+                .await
+                .is_err()
+            {
+                break;
+            }
+        }
+    });
+    let stream = tokio_stream::wrappers::ReceiverStream::new(rx);
+    let mut res = Response::new(Body::from_stream(stream));
+    let h = res.headers_mut();
+    h.insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    res
 }
 
 /// llama.cpp's `/slots` endpoint, extended with real-time `live` streaming telemetry.

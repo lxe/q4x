@@ -15,7 +15,7 @@ use base64::Engine as _;
 use serde_json::json;
 
 use crate::chat::ChatTokenizer;
-use crate::engine::{DEFAULT_KEEPALIVE, EngineHandle, ImageInput};
+use crate::engine::{DEFAULT_KEEPALIVE, EngineHandle, ImageInput, OverlaySelection};
 use crate::{anthropic, auth, openai, webui};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -43,6 +43,10 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     pub keepalive: Duration,
     pub webui_dir: Option<PathBuf>,
+    /// Loaded `lm_head` overlay names (e.g. `["styletune"]`).
+    pub lm_head_overlays: Vec<String>,
+    /// Loaded writer-projection overlay `(name, default_scale)` pairs (e.g. `[("uncensored", 1.8)]`).
+    pub writer_overlays: Vec<(String, f32)>,
 }
 
 impl Default for ServerConfig {
@@ -57,7 +61,189 @@ impl Default for ServerConfig {
             api_key: None,
             keepalive: DEFAULT_KEEPALIVE,
             webui_dir: None,
+            lm_head_overlays: Vec::new(),
+            writer_overlays: Vec::new(),
         }
+    }
+}
+
+impl ServerConfig {
+    pub fn has_overlays(&self) -> bool {
+        !self.lm_head_overlays.is_empty() || !self.writer_overlays.is_empty()
+    }
+
+    /// Enumerate virtual model IDs advertised via `/v1/models` (base + all valid single & combined overlays).
+    pub fn available_models(&self) -> Vec<String> {
+        let mut out = vec![self.model_name.clone()];
+        for lm in &self.lm_head_overlays {
+            out.push(format!("{}+{}", self.model_name, lm));
+        }
+        for (wr, _) in &self.writer_overlays {
+            out.push(format!("{}+{}", self.model_name, wr));
+        }
+        for lm in &self.lm_head_overlays {
+            for (wr, _) in &self.writer_overlays {
+                out.push(format!("{}+{}+{}", self.model_name, lm, wr));
+            }
+        }
+        out
+    }
+
+    fn find_lm_head(&self, name: &str) -> Option<&str> {
+        self.lm_head_overlays
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .map(String::as_str)
+    }
+
+    fn find_writer(&self, name: &str) -> Option<(&str, f32)> {
+        self.writer_overlays
+            .iter()
+            .find(|(n, _)| n.eq_ignore_ascii_case(name))
+            .map(|(n, s)| (n.as_str(), *s))
+    }
+
+    /// Resolve active `lm_head` + writer-projection overlays from the requested `model` name
+    /// (e.g. `Qwen4-35B-A3B+styletune+uncensored` or `+uncensored:1.4`) plus optional JSON overrides
+    /// (`"overlays": ["styletune", "uncensored"]` or `{"styletune": true, "uncensored": 1.4}`).
+    pub fn resolve_overlays(
+        &self,
+        model: &str,
+        overlays_json: Option<&serde_json::Value>,
+        lm_head_override: Option<&str>,
+        writer_override: Option<&str>,
+        writer_scale_override: Option<f32>,
+    ) -> anyhow::Result<OverlaySelection> {
+        let mut sel = OverlaySelection::default();
+
+        // 1. Parse `+`-separated overlay tokens appended to model ID (e.g. `Qwen4-35B-A3B+styletune+uncensored:1.4`).
+        let mut parts = model.split('+');
+        let _base = parts.next();
+        for raw_tok in parts {
+            let tok = raw_tok.trim();
+            if tok.is_empty() || tok.eq_ignore_ascii_case("base") {
+                continue;
+            }
+            let (name, scale_opt) = match tok.split_once(':') {
+                Some((n, sc)) => {
+                    let v: f32 = sc.parse().map_err(|_| {
+                        anyhow::anyhow!("invalid overlay scale in model token {tok:?}")
+                    })?;
+                    (n.trim(), Some(v))
+                }
+                None => (tok, None),
+            };
+            if let Some(lm) = self.find_lm_head(name) {
+                if sel.lm_head.is_some() {
+                    anyhow::bail!("cannot combine multiple lm_head overlays in {model:?}");
+                }
+                sel.lm_head = Some(lm.to_string());
+            } else if let Some((wr, _def_sc)) = self.find_writer(name) {
+                if sel.writer.is_some() {
+                    anyhow::bail!("cannot combine multiple writer overlays in {model:?}");
+                }
+                sel.writer = Some(wr.to_string());
+                if let Some(sc) = scale_opt {
+                    sel.writer_scale = Some(sc);
+                }
+            } else {
+                anyhow::bail!(
+                    "unknown overlay {name:?} in model {model:?}; available lm_head={:?}, writer={:?}",
+                    self.lm_head_overlays,
+                    self.writer_overlays.iter().map(|(n, _)| n).collect::<Vec<_>>()
+                );
+            }
+        }
+
+        // 2. Apply optional `"overlays"` JSON array or object.
+        if let Some(ov) = overlays_json {
+            match ov {
+                serde_json::Value::Array(items) => {
+                    for item in items {
+                        let Some(s) = item.as_str() else {
+                            anyhow::bail!("`overlays` array entries must be strings");
+                        };
+                        let (name, scale_opt) = match s.split_once(':') {
+                            Some((n, sc)) => (
+                                n.trim(),
+                                Some(sc.parse::<f32>().map_err(|_| {
+                                    anyhow::anyhow!("invalid scale in overlay {s:?}")
+                                })?),
+                            ),
+                            None => (s.trim(), None),
+                        };
+                        if let Some(lm) = self.find_lm_head(name) {
+                            sel.lm_head = Some(lm.to_string());
+                        } else if let Some((wr, _)) = self.find_writer(name) {
+                            sel.writer = Some(wr.to_string());
+                            if let Some(sc) = scale_opt {
+                                sel.writer_scale = Some(sc);
+                            }
+                        } else {
+                            anyhow::bail!("unknown overlay {name:?} in `overlays`");
+                        }
+                    }
+                }
+                serde_json::Value::Object(map) => {
+                    for (k, v) in map {
+                        let enabled_scale: Option<Option<f32>> = match v {
+                            serde_json::Value::Bool(true) => Some(None),
+                            serde_json::Value::Bool(false) | serde_json::Value::Null => None,
+                            serde_json::Value::Number(n) => {
+                                let sc = n.as_f64().unwrap_or(0.0) as f32;
+                                if sc == 0.0 { None } else { Some(Some(sc)) }
+                            }
+                            _ => anyhow::bail!("invalid value for overlay {k:?}: expected bool or number"),
+                        };
+                        if let Some(lm) = self.find_lm_head(k) {
+                            if enabled_scale.is_some() {
+                                sel.lm_head = Some(lm.to_string());
+                            } else if sel.lm_head.as_deref() == Some(lm) {
+                                sel.lm_head = None;
+                            }
+                        } else if let Some((wr, _)) = self.find_writer(k) {
+                            if let Some(sc_opt) = enabled_scale {
+                                sel.writer = Some(wr.to_string());
+                                sel.writer_scale = sc_opt;
+                            } else if sel.writer.as_deref() == Some(wr) {
+                                sel.writer = None;
+                                sel.writer_scale = None;
+                            }
+                        } else {
+                            anyhow::bail!("unknown overlay {k:?} in `overlays`");
+                        }
+                    }
+                }
+                serde_json::Value::Null => {}
+                _ => anyhow::bail!("`overlays` must be an array of names or an object map"),
+            }
+        }
+
+        // 3. Apply explicit single-field overrides if provided.
+        if let Some(lm) = lm_head_override {
+            if lm.is_empty() || lm.eq_ignore_ascii_case("base") || lm.eq_ignore_ascii_case("none") {
+                sel.lm_head = None;
+            } else if let Some(found) = self.find_lm_head(lm) {
+                sel.lm_head = Some(found.to_string());
+            } else {
+                anyhow::bail!("unknown `lm_head_overlay` {lm:?}");
+            }
+        }
+        if let Some(wr) = writer_override {
+            if wr.is_empty() || wr.eq_ignore_ascii_case("base") || wr.eq_ignore_ascii_case("none") {
+                sel.writer = None;
+                sel.writer_scale = None;
+            } else if let Some((found, _)) = self.find_writer(wr) {
+                sel.writer = Some(found.to_string());
+            } else {
+                anyhow::bail!("unknown `writer_overlay` {wr:?}");
+            }
+        }
+        if let Some(sc) = writer_scale_override {
+            sel.writer_scale = Some(sc);
+        }
+
+        Ok(sel)
     }
 }
 
@@ -139,6 +325,9 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/v1/messages", post(anthropic::messages))
         .route("/props", get(webui::props))
         .route("/slots", get(webui::slots))
+        .route("/models/load", post(webui::models_load))
+        .route("/models/unload", post(webui::models_unload))
+        .route("/models/sse", get(webui::models_sse))
         .route("/v1/tools", get(webui::no_tools))
         .route("/v1/streams", get(webui::no_streams))
         .route_layer(middleware::from_fn_with_state(
@@ -160,6 +349,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
         axum::Json(json!({
             "status": "ok",
             "model": st.cfg.model_name,
+            "models": st.cfg.available_models(),
             "ctx": st.cfg.ctx,
             "replicas": st.engine.replica_count(),
             "pending": st.engine.pending(),

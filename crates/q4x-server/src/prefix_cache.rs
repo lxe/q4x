@@ -75,6 +75,20 @@ impl CacheContextFingerprint {
     pub fn mock() -> Self {
         Self::build("mock-qwen4", None, false, "none")
     }
+
+    pub fn with_overlay_tag(&self, tag: &str) -> Self {
+        if tag.is_empty() {
+            return self.clone();
+        }
+        let mut h = self.numerics_hash;
+        fnv_bytes(&mut h, b"|ov:");
+        fnv_bytes(&mut h, tag.as_bytes());
+        Self {
+            model_hash: self.model_hash,
+            vision_hash: self.vision_hash,
+            numerics_hash: h,
+        }
+    }
 }
 
 fn fnv_init(seed: &[u8]) -> u64 {
@@ -278,6 +292,7 @@ pub fn classify_lineage(point: RewindPoint, raw_lcp: usize, cached_len: usize) -
 
 pub struct PrefixCacheManager {
     cfg: PrefixCacheConfig,
+    base_fingerprint: CacheContextFingerprint,
     fingerprint: CacheContextFingerprint,
     sessions: Vec<SessionEntry>,
     active_id: Option<SessionId>,
@@ -291,6 +306,7 @@ impl PrefixCacheManager {
         let budget = cfg.budget_bytes;
         Self {
             cfg,
+            base_fingerprint: fingerprint.clone(),
             fingerprint,
             sessions: Vec::new(),
             active_id: None,
@@ -301,6 +317,12 @@ impl PrefixCacheManager {
                 ..Default::default()
             },
         }
+    }
+
+    /// Scope subsequent lookups/inserts to the active overlay combination so different overlays
+    /// retain independent warm prefix caches without ever cross-contaminating KV/GDN states.
+    pub fn set_overlay_tag(&mut self, tag: &str) {
+        self.fingerprint = self.base_fingerprint.with_overlay_tag(tag);
     }
 
     pub fn enabled(&self) -> bool {

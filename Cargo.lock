@@ -704,7 +704,7 @@ dependencies = [
 
 [[package]]
 name = "q4x-core"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -718,7 +718,7 @@ dependencies = [
 
 [[package]]
 name = "q4x-cuda"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -733,7 +733,7 @@ dependencies = [
 
 [[package]]
 name = "q4x-server"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "axum",

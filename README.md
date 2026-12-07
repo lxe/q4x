@@ -45,9 +45,9 @@ Prefer modular files? Pair **`qwen4-best.q4x`** (`24.51 GB`, `trellis_backhalf_i
 
 ---
 
-## Choosing a Checkpoint & Serving Mode (`v0.2.2`)
+## Choosing a Checkpoint & Serving Mode (`v0.2.3`)
 
-`v0.2.2` pairs our proven **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, `5.20 bpw` back-half `down_proj`-weighted EXL3 Trellis) with all verified `v0.2.x` engine speedups: **`SuffixDrafter v5`** (raw + JSON-escaped + unified-diff shadow SAMs, polynomial numeric progression, and confidence-gated wide `M<=64` verify hitting **`855 tok/s`** live Pi edits / **`1,006–1,142 tok/s`** synthetic edits & progressions), **`W4-Sel4` INT4 Tensor Core DFlash-2** (`0.22 GB`), and **`--device` / `--replicas`** multi-replica serving.
+`v0.2.3` pairs our proven **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, `5.20 bpw` back-half `down_proj`-weighted EXL3 Trellis) with **composable zero-reload Runtime Overlays** (`--lm-head-overlay` + `--writer-overlay` with native WebUI Router Mode model selector), **`SuffixDrafter v5`** (raw + JSON-escaped + unified-diff shadow SAMs, polynomial numeric progression, and confidence-gated wide `M<=64` verify hitting **`855 tok/s`** live Pi edits / **`1,006–1,142 tok/s`** synthetic edits & progressions), **`W4-Sel4` INT4 Tensor Core DFlash-2** (`0.22 GB`), and **`--device` / `--replicas`** multi-replica serving.
 
 > **Why not the GSQ / Trellis-RCO quants?** Despite lower offline teacher-forced KL, our `qwen4-rco-*` checkpoints regressed real-world sampled (`T=0.7`) agentic coding and geometry compared to `qwen4-best.q4x`. We archived those experiments to branch [`exp/gsq-rco-quant`](https://github.com/lxe/q4x/tree/exp/gsq-rco-quant) and documented the full A/B failure analysis in **[docs/RCO_POSTMORTEM.md](docs/RCO_POSTMORTEM.md)**.
 
@@ -57,6 +57,36 @@ Prefer modular files? Pair **`qwen4-best.q4x`** (`24.51 GB`, `trellis_backhalf_i
 | **Single-file zero-flag setup (128 GB+ RAM)** | **`qwen4-35b-a3b-amalgam.q4x`** (`67.9 GB`, bundles `qwen4-best` + BF16 PLE + DFlash2-Q8) `--ctx 131072` | 2× 3090 (`~22.8 / 10.6 GiB` @ 1M NVFP4) | Identical `qwen4-best` quality (`0.0194` KL / `95.9%` Top-1) · auto-enables `expert-split` + DFlash2 |
 | **Single-file setup for 64 GB RAM machines** | **`qwen4-35b-a3b-amalgam-pleq8.q4x`** (`48.7 GB`, bundles `Q8_0` PLE) `--ctx 131072` | 2× 3090 (`~22.8 / 10.6 GiB` @ 1M NVFP4) | Near-lossless `Q8_0` PLE (`0.0204` Prose+Long KL / `95.3%` Top-1) · fits comfortably in 64 GB host RAM |
 | **Multi-replica serving (when using smaller single-GPU quants)** | `--replicas 2 --gpus 0,1 --kv-mode int8 --ctx 262144` (or `--topology single --device 0`) | 2× 3090 (or 1× 3090) | Independent per-GPU replicas with round-robin / least-busy scheduling across GPUs |
+
+### Runtime Overlays (`--lm-head-overlay` & `--writer-overlay`)
+
+Load style tunes and abliteration/writer-projection overlays **directly on top of `qwen4-best.q4x`** without re-quantizing or reloading the 24.5 GB backbone — switch between base, one overlay, or both in **0 ms** from the embedded WebUI's model selector dropdown or any OpenAI/Anthropic client:
+
+| Overlay | Type & VRAM | Hugging Face Repo | Upstream Source |
+|---|---|---|---|
+| **`styletune`** | `Q80P` 42/58 `lm_head` + 40K draft head (`+240 / +292 MiB`) | [`lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay) | [`Gryphe/Qwen4-35B-A3B-StyleTune`](https://huggingface.co/Gryphe/Qwen4-35B-A3B-StyleTune) |
+| **`uncensored`** | Rank-1 exact writer projection (`8 KB` VRAM, 82 sites, default `1.8`) | [`lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay) | [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) |
+| **`openuncensored`** | Rank-2 per-layer writer projection (`< 1 MiB` VRAM, 52 sites, `s=1.5`) | [`lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay) | [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) |
+
+```bash
+# Download overlays (or build locally with `python3 quant/extract_overlays.py --out-dir ./overlays`)
+hf download lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay styletune-lm-head.q4x --local-dir ./overlays
+hf download lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay Qwen4-35B-A3B-Uncensored-LoRA.gguf --local-dir ./overlays
+hf download lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay openuncensored-edit.safetensors --local-dir ./overlays
+
+# Serve all combinations simultaneously (auto-enables WebUI Router Mode model picker + isolated prefix caches)
+./target/release/q4x serve \
+  --model /path/to/qwen4-best.q4x \
+  --ple /path/to/Qwen4-35B-A3B \
+  --dflash2 /path/to/qwen4-dflash2-w4-sel4.q4x \
+  --lm-head-overlay styletune=./overlays/styletune-lm-head.q4x \
+  --writer-overlay uncensored=./overlays/Qwen4-35B-A3B-Uncensored-LoRA.gguf:1.8 \
+  --writer-overlay openuncensored=./overlays/openuncensored-edit.safetensors:1.0 \
+  --kv-mode nvfp4 --ctx 1048576 --port 8090
+```
+
+- **Select via model name** (advertised in `/v1/models` and the WebUI dropdown): `Qwen4-35B-A3B`, `Qwen4-35B-A3B+styletune`, `Qwen4-35B-A3B+uncensored`, `Qwen4-35B-A3B+openuncensored`, `Qwen4-35B-A3B+styletune+uncensored`, `Qwen4-35B-A3B+styletune+openuncensored` (inline scale override supported, e.g. `+uncensored:1.4`).
+- **Or select per-request via JSON:** pass `"overlays": ["styletune", "uncensored"]` or `"overlays": {"styletune": true, "uncensored": 1.4}` on `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`.
 
 ### Runtime Steering / Control Vectors (`--control-vector`, Opt-In)
 

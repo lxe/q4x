@@ -171,6 +171,12 @@ enum Cmd {
         /// Last layer (inclusive) to apply control vector (default 39).
         #[arg(long, default_value_t = 39)]
         cvec_layer_end: usize,
+        /// Optional runtime `lm_head` overlay `<name>=<path.q4x>` (repeatable, e.g. `styletune=/path/to/styletune-lm-head.q4x`).
+        #[arg(long = "lm-head-overlay")]
+        lm_head_overlay: Vec<String>,
+        /// Optional runtime writer-projection overlay `<name>=<path>[:<scale>]` (repeatable; supports GGUF rank-1 LoRA & safetensors edit).
+        #[arg(long = "writer-overlay")]
+        writer_overlay: Vec<String>,
         /// Context window length (tokens).
         #[arg(long, default_value_t = 262_144)]
         ctx: usize,
@@ -471,6 +477,8 @@ async fn main() -> Result<()> {
             cvec_mode,
             cvec_layer_start,
             cvec_layer_end,
+            lm_head_overlay,
+            writer_overlay,
             ctx,
             host,
             port,
@@ -501,6 +509,21 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            let parsed_lm_overlays: Vec<q4x_core::overlay::LmHeadOverlaySpec> = lm_head_overlay
+                .iter()
+                .map(|s| q4x_core::overlay::parse_lm_head_overlay_spec(s))
+                .collect::<Result<Vec<_>>>()?;
+            let parsed_writer_overlays: Vec<q4x_core::overlay::WriterOverlaySpec> = writer_overlay
+                .iter()
+                .map(|s| q4x_core::overlay::parse_writer_overlay_spec(s))
+                .collect::<Result<Vec<_>>>()?;
+            let cfg_lm_names: Vec<String> =
+                parsed_lm_overlays.iter().map(|s| s.name.clone()).collect();
+            let cfg_writer_specs: Vec<(String, f32)> = parsed_writer_overlays
+                .iter()
+                .map(|s| (s.name.clone(), s.default_scale))
+                .collect();
+
             let budget_bytes = ((session_cache_gb.max(0.0)) * (1024.0 * 1024.0 * 1024.0)) as usize;
             let cache_cfg = PrefixCacheConfig {
                 max_sessions: cache_sessions,
@@ -603,6 +626,8 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        lm_head_overlays: parsed_lm_overlays,
+                        writer_overlays: parsed_writer_overlays,
                         tokenizer: Some(tokenizer.clone()),
                     };
                     tracing::info!(
@@ -626,7 +651,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end);
+                    let _ = (model, ple, dflash2, dflash2_config, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -648,6 +673,8 @@ async fn main() -> Result<()> {
                     ctx,
                     api_key,
                     webui_dir: resolved_webui,
+                    lm_head_overlays: cfg_lm_names,
+                    writer_overlays: cfg_writer_specs,
                     ..Default::default()
                 },
             );
@@ -743,6 +770,8 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        lm_head_overlays: Vec::new(),
+                        writer_overlays: Vec::new(),
                         tokenizer: None,
                     };
                     let mut eng = CudaEngine::load(opts)?;
@@ -852,6 +881,8 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        lm_head_overlays: Vec::new(),
+                        writer_overlays: Vec::new(),
                         tokenizer: bench_tok,
                     };
                     let mut eng = CudaEngine::load(opts)?;

@@ -233,8 +233,40 @@ pub trait InferenceEngine: Send {
         Ok(())
     }
 
+    /// Select active `lm_head` and/or writer-projection overlays for subsequent steps.
+    fn set_overlays(
+        &mut self,
+        _lm_head: Option<&str>,
+        _writer: Option<&str>,
+        _writer_scale: Option<f32>,
+    ) -> Result<()> {
+        Ok(())
+    }
+
     /// Current engine telemetry & timing breakdown.
     fn stats(&self) -> EngineStats;
+}
+
+/// Active per-request overlay selection (`lm_head` overlay + writer-projection overlay).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct OverlaySelection {
+    pub lm_head: Option<String>,
+    pub writer: Option<String>,
+    pub writer_scale: Option<f32>,
+}
+
+impl OverlaySelection {
+    pub fn cache_tag(&self) -> String {
+        if self.lm_head.is_none() && self.writer.is_none() {
+            return String::new();
+        }
+        let lm = self.lm_head.as_deref().unwrap_or("");
+        let wr = self.writer.as_deref().unwrap_or("");
+        match self.writer_scale {
+            Some(sc) => format!("lm={lm};wr={wr}:{sc:.4}"),
+            None => format!("lm={lm};wr={wr}"),
+        }
+    }
 }
 
 /// Parameters for one generation request submitted to `EngineHandle`.
@@ -250,6 +282,8 @@ pub struct GenParams {
     pub max_draft: usize,
     /// Optional per-request runtime control-vector scale override (`None` = server default, `Some(0.0)` = off).
     pub cvec_scale: Option<f32>,
+    /// Optional per-request `lm_head` + writer-projection overlays.
+    pub overlays: OverlaySelection,
 }
 
 impl Default for GenParams {
@@ -261,6 +295,7 @@ impl Default for GenParams {
             images: Arc::new(Vec::new()),
             max_draft: 63,
             cvec_scale: None,
+            overlays: OverlaySelection::default(),
         }
     }
 }
@@ -573,6 +608,12 @@ fn execute_job<E: InferenceEngine>(
 
     let t_prefill = Instant::now();
     engine.set_cvec_scale(job.params.cvec_scale)?;
+    engine.set_overlays(
+        job.params.overlays.lm_head.as_deref(),
+        job.params.overlays.writer.as_deref(),
+        job.params.overlays.writer_scale,
+    )?;
+    cache.set_overlay_tag(&job.params.overlays.cache_tag());
     // Vision requests or per-request control-vector overrides bypass prefix caching so KV states are never aliased.
     let use_cache =
         cache.enabled() && job.params.images.is_empty() && job.params.cvec_scale.is_none();
