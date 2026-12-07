@@ -328,8 +328,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/models/load", post(webui::models_load))
         .route("/models/unload", post(webui::models_unload))
         .route("/models/sse", get(webui::models_sse))
+        .route("/tools", get(webui::no_tools))
         .route("/v1/tools", get(webui::no_tools))
         .route("/v1/streams", get(webui::no_streams))
+        .route("/v1/streams/lookup", post(webui::no_streams))
         .route_layer(middleware::from_fn_with_state(
             state.clone(),
             auth::require_key,
