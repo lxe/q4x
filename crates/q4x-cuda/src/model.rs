@@ -16,8 +16,8 @@ use crate::handoff::{
     MAX_TOPK, MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS,
 };
 use crate::spec::{
-    lossless_verify, lossless_verify_topk, BurstDrafter, BurstSource, SamplerParams, SpecMode,
-    SpecStepOut, SuffixDrafter,
+    lossless_verify, lossless_verify_topk_stochastic, next_uniform, BurstDrafter, BurstSource,
+    SamplerParams, SpecMode, SpecStepOut, SuffixDrafter,
 };
 use crate::state::{
     EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
@@ -2065,6 +2065,7 @@ impl Q4xEngine {
         //      wide bursts up to 127 drafts + hybrid MTP/lookup M<=8 CUDA-graph extension), OR
         //    - Legacy SuffixDrafter v5 (Raw SAM + JSON/Diff Shadow SAM + Polynomial Numeric).
         let mut draft = Vec::new();
+        let mut draft_dists: Vec<Option<Vec<(u32, f32)>>> = Vec::new();
         let mut verify_len_opt: Option<usize> = None;
         let mut used_suffix_drafter = false;
         let mut burst_plan_meta: Option<(BurstSource, usize, usize)> = None;
@@ -2117,7 +2118,10 @@ impl Q4xEngine {
                                 .and_then(|s| s.parse().ok())
                                 .unwrap_or(5)
                                 .clamp(1, 7);
-                            draft = self.draft_mtp(last_token, max_k.min(mtp_cap))?;
+                            let (mtp_toks, mtp_dists) =
+                                self.draft_mtp(last_token, max_k.min(mtp_cap), params, rng_state)?;
+                            draft = mtp_toks;
+                            draft_dists = mtp_dists;
                             // Hybrid edit-end handoff: if MTP finished a short edit hunk and
                             // re-entered the prediction buffer / warm forward window, fill
                             // remaining slots up to 7 right inside the same M<=8 CUDA graph!
@@ -2132,6 +2136,8 @@ impl Q4xEngine {
                                         k_inline,
                                     )
                                 {
+                                    // Lookup-appended positions are deterministic delta drafts (None).
+                                    draft_dists.resize(draft.len(), None);
                                     normal_lookup_meta = Some((src, pos, mlen, off));
                                 }
                             }
@@ -2272,7 +2278,10 @@ impl Q4xEngine {
                             .and_then(|s| s.parse().ok())
                             .unwrap_or(5)
                             .clamp(1, 7);
-                        draft = self.draft_mtp(last_token, max_k.min(mtp_cap))?;
+                        let (mtp_toks, mtp_dists) =
+                            self.draft_mtp(last_token, max_k.min(mtp_cap), params, rng_state)?;
+                        draft = mtp_toks;
+                        draft_dists = mtp_dists;
                     }
                 }
                 SpecMode::None => {}
@@ -2402,7 +2411,19 @@ impl Q4xEngine {
             }
             let top_probs: Vec<f32> = self.gpu0.download(self.s0.samp_top_p.ptr, eff_m * k_val)?;
             let top_ids: Vec<i32> = self.gpu0.download(self.s0.samp_top_i.ptr, eff_m * k_val)?;
-            let (em, acc) = lossless_verify_topk(eff_draft, &top_ids, &top_probs, k_val, rng_state);
+            let dd_opt = if draft_dists.is_empty() {
+                None
+            } else {
+                Some(&draft_dists[..eff_draft.len().min(draft_dists.len())])
+            };
+            let (em, acc) = lossless_verify_topk_stochastic(
+                eff_draft,
+                dd_opt,
+                &top_ids,
+                &top_probs,
+                k_val,
+                rng_state,
+            );
             self.last_logits = None;
             (em, acc)
         } else {
@@ -9221,10 +9242,20 @@ impl Q4xEngine {
         Ok(())
     }
 
-    /// Native Qwen4 MTP autoregressive drafter (`k_draft <= 7`) with cumulative confidence early-stop.
-    fn draft_mtp(&mut self, anchor_token: u32, k_draft: usize) -> Result<Vec<u32>> {
+    /// Native Qwen4 MTP autoregressive drafter (`k_draft <= 7`):
+    /// - When `T <= 1e-6` (greedy): single-pass online-softmax argmax + cumulative confidence early-stop.
+    /// - When `T > 1e-6` (stochastic, e.g. `thinking: medium` at `T=1.0`): exact temperature-matched
+    ///   top-K/top-P stochastic drafting (`d_i ~ q_T`, returning `q_i` for lossless Leviathan et al.
+    ///   `min(1, p_T/q_T)` verification — eliminates the 35–55% greedy-delta rejection wall!).
+    fn draft_mtp(
+        &mut self,
+        anchor_token: u32,
+        k_draft: usize,
+        params: &SamplerParams,
+        rng_state: &mut u64,
+    ) -> Result<(Vec<u32>, Vec<Option<Vec<(u32, f32)>>>)> {
         if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || k_draft == 0 {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), Vec::new()));
         }
         self.mtp_pending_streams = None;
         let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
@@ -9233,7 +9264,18 @@ impl Q4xEngine {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(0.25);
+        let force_greedy_draft =
+            std::env::var("Q4X_MTP_GREEDY_DRAFT").ok().as_deref() == Some("1");
+        let use_stochastic = !force_greedy_draft
+            && params.temperature > 1e-6
+            && (params.top_k == 0 || params.top_k <= 64);
+        let k_val = if params.top_k == 0 {
+            64usize
+        } else {
+            params.top_k.min(64)
+        };
         let mut drafts = Vec::with_capacity(k_draft);
+        let mut draft_dists: Vec<Option<Vec<(u32, f32)>>> = Vec::with_capacity(k_draft);
         let mut cur_tok = anchor_token;
         let mut cum_p = 1.0f32;
 
@@ -9433,52 +9475,114 @@ impl Q4xEngine {
                     )?;
                     (self.vocab_size(), None)
                 };
-            let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
-            self.gpu0.launch(
-                self.k0.sampler_argmax_conf_p1,
-                (128, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.df2_draft_logits.ptr),
-                    Arg::P(self.s0.samp_bv.ptr),
-                    Arg::P(self.s0.samp_bi.ptr),
-                    Arg::P(block_sum_ptr),
-                    Arg::I(n_vocab as i32),
-                ],
-            )?;
-            self.gpu0.launch(
-                self.k0.sampler_argmax_conf_p2,
-                (1, 1, 1),
-                128,
-                0,
-                &[
-                    Arg::P(self.s0.samp_bv.ptr),
-                    Arg::P(self.s0.samp_bi.ptr),
-                    Arg::P(block_sum_ptr),
-                    Arg::P(self.s0.samp_tok.ptr),
-                    Arg::I(128),
-                ],
-            )?;
             if step == 0 {
                 // Step 0 wrote exact KV for `(target_streams[pos-1], anchor_token)` at `pos - 1`.
                 self.state.mtp_kv_pos = self.state.pos;
             }
-            let tp = self.gpu0.download::<u32>(self.s0.samp_tok.ptr, 2)?;
-            let raw_id = tp[0] as usize;
-            let p_max = f32::from_bits(tp[1]);
-            let next_tok = match sub_map {
-                Some(m) => m[raw_id],
-                None => raw_id as u32,
-            };
-            drafts.push(next_tok);
-            cur_tok = next_tok;
-            cum_p *= p_max;
-            if conf_tau > 0.0 && cum_p < conf_tau {
-                break;
+            if use_stochastic {
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p1,
+                    (64, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::I(n_vocab as i32),
+                        Arg::I(k_val as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p2,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(self.s0.samp_top_p.ptr),
+                        Arg::P(self.s0.samp_top_i.ptr),
+                        Arg::I(k_val as i32),
+                        Arg::F(1.0 / params.temperature),
+                        Arg::F(params.top_p),
+                    ],
+                )?;
+                let probs: Vec<f32> = self.gpu0.download(self.s0.samp_top_p.ptr, k_val)?;
+                let ids: Vec<i32> = self.gpu0.download(self.s0.samp_top_i.ptr, k_val)?;
+                let mut dist: Vec<(u32, f32)> = Vec::with_capacity(k_val);
+                for j in 0..k_val {
+                    let p = probs[j];
+                    if p <= 0.0 {
+                        break;
+                    }
+                    let raw = ids[j].max(0) as usize;
+                    let tid = match sub_map {
+                        Some(m) => m[raw],
+                        None => raw as u32,
+                    };
+                    dist.push((tid, p));
+                }
+                let u = next_uniform(rng_state);
+                let mut acc = 0.0f32;
+                let mut next_tok = dist.first().map(|&(id, _)| id).unwrap_or(0);
+                for &(id, p) in &dist {
+                    acc += p;
+                    if u <= acc {
+                        next_tok = id;
+                        break;
+                    }
+                }
+                drafts.push(next_tok);
+                draft_dists.push(Some(dist));
+                cur_tok = next_tok;
+            } else {
+                let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
+                self.gpu0.launch(
+                    self.k0.sampler_argmax_conf_p1,
+                    (128, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.df2_draft_logits.ptr),
+                        Arg::P(self.s0.samp_bv.ptr),
+                        Arg::P(self.s0.samp_bi.ptr),
+                        Arg::P(block_sum_ptr),
+                        Arg::I(n_vocab as i32),
+                    ],
+                )?;
+                self.gpu0.launch(
+                    self.k0.sampler_argmax_conf_p2,
+                    (1, 1, 1),
+                    128,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_bv.ptr),
+                        Arg::P(self.s0.samp_bi.ptr),
+                        Arg::P(block_sum_ptr),
+                        Arg::P(self.s0.samp_tok.ptr),
+                        Arg::I(128),
+                    ],
+                )?;
+                let tp = self.gpu0.download::<u32>(self.s0.samp_tok.ptr, 2)?;
+                let raw_id = tp[0] as usize;
+                let p_max = f32::from_bits(tp[1]);
+                let next_tok = match sub_map {
+                    Some(m) => m[raw_id],
+                    None => raw_id as u32,
+                };
+                drafts.push(next_tok);
+                draft_dists.push(None);
+                cur_tok = next_tok;
+                cum_p *= p_max;
+                if conf_tau > 0.0 && cum_p < conf_tau {
+                    break;
+                }
             }
         }
-        Ok(drafts)
+        Ok((drafts, draft_dists))
     }
 }
 

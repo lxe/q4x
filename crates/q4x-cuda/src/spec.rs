@@ -294,6 +294,21 @@ pub fn lossless_verify_topk(
     k: usize,
     rng_state: &mut u64,
 ) -> (Vec<u32>, usize) {
+    lossless_verify_topk_stochastic(draft_tokens, None, top_ids, top_probs, k, rng_state)
+}
+
+/// Exact lossless rejection sampling supporting BOTH temperature-matched stochastic draft
+/// distributions (`draft_dists[i] = Some(q_i)`, Leviathan et al. 2023: accept with
+/// `min(1, p_target(d)/q_i(d))`, residual `norm(max(0, p_target - q_i))`) AND deterministic
+/// delta drafts (`draft_dists[i] = None`, `q_i(d) = 1.0`, e.g. lookup/burst/DFlash2).
+pub fn lossless_verify_topk_stochastic(
+    draft_tokens: &[u32],
+    draft_dists: Option<&[Option<Vec<(u32, f32)>>]>,
+    top_ids: &[i32],
+    top_probs: &[f32],
+    k: usize,
+    rng_state: &mut u64,
+) -> (Vec<u32>, usize) {
     let n_draft = draft_tokens.len();
     debug_assert!(top_ids.len() >= (n_draft + 1) * k);
     debug_assert!(top_probs.len() >= (n_draft + 1) * k);
@@ -332,18 +347,35 @@ pub fn lossless_verify_topk(
                 break;
             }
         }
-        if next_uniform(rng_state) < p_d.min(1.0) {
+
+        let q_dist = draft_dists.and_then(|dd| dd.get(i)).and_then(|o| o.as_deref());
+        let q_d = match q_dist {
+            Some(qd) => qd
+                .iter()
+                .find(|&&(id, _)| id == d_tok)
+                .map(|&(_, q)| q)
+                .unwrap_or(1.0),
+            None => 1.0,
+        };
+        let accept_prob = (p_d / q_d.max(1e-12)).min(1.0);
+        if next_uniform(rng_state) < accept_prob {
             emitted.push(d_tok);
         } else {
-            // Exact residual distribution for delta draft q(d_tok)=1: p'(x) = p(x) for x != d_tok
+            // Exact residual distribution: p'(x) proportional to max(0, p_target(x) - q_draft(x)).
             let mut res_sum = 0.0f32;
             for j in 0..k {
                 let p = probs[j];
                 if p <= 0.0 {
                     break;
                 }
-                if ids[j] as u32 != d_tok {
-                    res_sum += p;
+                let id = ids[j] as u32;
+                let qx = match q_dist {
+                    Some(qd) => qd.iter().find(|&&(qid, _)| qid == id).map(|&(_, q)| q).unwrap_or(0.0),
+                    None => if id == d_tok { 1.0 } else { 0.0 },
+                };
+                let diff = (p - qx).max(0.0);
+                if diff > 0.0 {
+                    res_sum += diff;
                 }
             }
             let fallback = if res_sum > 1e-12 {
@@ -355,9 +387,15 @@ pub fn lossless_verify_topk(
                     if p <= 0.0 {
                         break;
                     }
-                    if ids[j] as u32 != d_tok {
-                        acc += p;
-                        pick = ids[j].max(0) as u32;
+                    let id = ids[j] as u32;
+                    let qx = match q_dist {
+                        Some(qd) => qd.iter().find(|&&(qid, _)| qid == id).map(|&(_, q)| q).unwrap_or(0.0),
+                        None => if id == d_tok { 1.0 } else { 0.0 },
+                    };
+                    let diff = (p - qx).max(0.0);
+                    if diff > 0.0 {
+                        acc += diff;
+                        pick = id;
                         if u <= acc {
                             break;
                         }
@@ -2220,5 +2258,56 @@ mod tests {
         bd.on_normal_result(4, 2, 9997, None);
         // After 2 normal rounds, cooldown expires and burst can fire again.
         assert!(bd.plan_burst(&hist, 509, 127).is_some());
+    }
+
+    #[test]
+    fn lossless_verify_topk_stochastic_draft_preserves_exact_target_dist() {
+        // Target p = [0.50, 0.30, 0.20] on tokens [10, 20, 30].
+        // Draft q = [0.25, 0.55, 0.20] (mismatched + high overlap -> ~75% accept rate!).
+        // Even with mismatched stochastic q, emitted distribution MUST match p exactly!
+        let p_ids = vec![10i32, 20, 30, 10, 20, 30];
+        let p_probs = vec![0.50f32, 0.30, 0.20, 0.50, 0.30, 0.20];
+        let q_dist = vec![(10u32, 0.25f32), (20, 0.55), (30, 0.20)];
+        let q_slice = [Some(q_dist.clone())];
+
+        let mut rng = 0xfeed_face_cafe_babeu64;
+        let n = 40_000usize;
+        let mut counts = [0usize; 3];
+        let mut accepted = 0usize;
+        for _ in 0..n {
+            // Sample d ~ q
+            let u = next_uniform(&mut rng);
+            let d = if u < 0.25 {
+                10
+            } else if u < 0.80 {
+                20
+            } else {
+                30
+            };
+            let (em, acc) = lossless_verify_topk_stochastic(
+                &[d],
+                Some(&q_slice),
+                &p_ids,
+                &p_probs,
+                3,
+                &mut rng,
+            );
+            accepted += acc;
+            match em[0] {
+                10 => counts[0] += 1,
+                20 => counts[1] += 1,
+                30 => counts[2] += 1,
+                other => panic!("unexpected token {other}"),
+            }
+        }
+        let f0 = counts[0] as f64 / n as f64;
+        let f1 = counts[1] as f64 / n as f64;
+        let f2 = counts[2] as f64 / n as f64;
+        let acc_rate = accepted as f64 / n as f64;
+        assert!((f0 - 0.50).abs() < 0.012, "f0={f0:.4}");
+        assert!((f1 - 0.30).abs() < 0.012, "f1={f1:.4}");
+        assert!((f2 - 0.20).abs() < 0.012, "f2={f2:.4}");
+        // Expected acceptance = sum min(p, q) = 0.25 + 0.30 + 0.20 = 0.75 (vs only 0.50 with greedy delta!)
+        assert!((acc_rate - 0.75).abs() < 0.012, "acc_rate={acc_rate:.4}");
     }
 }
