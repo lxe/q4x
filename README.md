@@ -67,12 +67,14 @@ Load style tunes and abliteration/writer-projection overlays **directly on top o
 | **`styletune`** | `Q80P` 42/58 `lm_head` + 40K draft head (`+240 / +292 MiB`) | [`lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay) | [`Gryphe/Qwen4-35B-A3B-StyleTune`](https://huggingface.co/Gryphe/Qwen4-35B-A3B-StyleTune) |
 | **`uncensored`** | Rank-1 exact writer projection (`8 KB` VRAM, 82 sites, default `1.8`) | [`lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay) | [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) |
 | **`openuncensored`** | Rank-2 per-layer writer projection (`< 1 MiB` VRAM, 52 sites, `s=1.5`) | [`lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay) | [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) |
+| **`orcarouter`** | Rank-3 global writer projection (`2 MiB` VRAM, 82 sites, `s=1.0`) | [`lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay) | [`orcarouter/Qwen4-35B-A3B-abliterated-GGUF`](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) |
 
 ```bash
-# Download overlays (or build locally with `python3 quant/extract_overlays.py --out-dir ./overlays`)
+# Download overlays (or build locally with `python3 quant/extract_overlays.py --out-dir ./overlays --with-orcarouter`)
 hf download lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay styletune-lm-head.q4x --local-dir ./overlays
 hf download lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay Qwen4-35B-A3B-Uncensored-LoRA.gguf --local-dir ./overlays
 hf download lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay openuncensored-edit.safetensors --local-dir ./overlays
+hf download lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay orcarouter-edit.safetensors --local-dir ./overlays
 
 # Serve all combinations simultaneously (auto-enables WebUI Router Mode model picker + isolated prefix caches)
 ./target/release/q4x serve \
@@ -82,10 +84,11 @@ hf download lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay openuncensored-edit.saf
   --lm-head-overlay styletune=./overlays/styletune-lm-head.q4x \
   --writer-overlay uncensored=./overlays/Qwen4-35B-A3B-Uncensored-LoRA.gguf:1.8 \
   --writer-overlay openuncensored=./overlays/openuncensored-edit.safetensors:1.0 \
+  --writer-overlay orcarouter=./overlays/orcarouter-edit.safetensors:1.0 \
   --kv-mode nvfp4 --ctx 1048576 --port 8090
 ```
 
-- **Select via model name** (advertised in `/v1/models` and the WebUI dropdown): `Qwen4-35B-A3B`, `Qwen4-35B-A3B+styletune`, `Qwen4-35B-A3B+uncensored`, `Qwen4-35B-A3B+openuncensored`, `Qwen4-35B-A3B+styletune+uncensored`, `Qwen4-35B-A3B+styletune+openuncensored` (inline scale override supported, e.g. `+uncensored:1.4`).
+- **Select via model name** (advertised in `/v1/models` and the WebUI dropdown): `Qwen4-35B-A3B`, `Qwen4-35B-A3B:styletune`, `Qwen4-35B-A3B:uncensored`, `Qwen4-35B-A3B:openuncensored`, `Qwen4-35B-A3B:orcarouter`, `Qwen4-35B-A3B:styletune+uncensored`, `Qwen4-35B-A3B:styletune+openuncensored`, `Qwen4-35B-A3B:styletune+orcarouter` (inline scale override supported, e.g. `:orcarouter=1.2`; legacy `+` syntax also accepted).
 - **Or select per-request via JSON:** pass `"overlays": ["styletune", "uncensored"]` or `"overlays": {"styletune": true, "uncensored": 1.4}` on `/v1/chat/completions`, `/v1/responses`, or `/v1/messages`.
 
 ### Runtime Steering / Control Vectors (`--control-vector`, Opt-In)
