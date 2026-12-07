@@ -133,6 +133,11 @@ pub async fn messages(
     }
 
     let mut sampling = effort.default_sampling();
+    if overlays.lm_head.as_deref().is_some_and(|n| n.eq_ignore_ascii_case("styletune")) {
+        sampling.temperature = 1.0;
+        sampling.top_p = 0.95;
+        sampling.presence_penalty = 0.25;
+    }
     if let Some(t) = req.temperature {
         sampling.temperature = t;
     }

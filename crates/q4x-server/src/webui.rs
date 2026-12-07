@@ -153,6 +153,9 @@ pub async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>)
     } else {
         "model"
     };
+    let is_styletune = alias.to_ascii_lowercase().contains("styletune");
+    let def_temp = if is_styletune { 1.0 } else { c.default_thinking_temperature };
+    let def_pp = if is_styletune { 0.25 } else { 0.0 };
     axum::Json(json!({
         "default_generation_settings": {
             "id": 0,
@@ -163,10 +166,11 @@ pub async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>)
             "params": {
                 "n_predict": -1,
                 "seed": -1,
-                "temperature": c.default_thinking_temperature,
+                "temperature": def_temp,
                 "top_k": c.default_top_k,
                 "top_p": c.default_thinking_top_p,
                 "min_p": 0.0,
+                "presence_penalty": def_pp,
                 "max_tokens": c.default_max_tokens,
                 "stream": true,
                 "stop": [],
@@ -194,6 +198,7 @@ pub async fn props(State(st): State<Arc<AppState>>, Query(q): Query<PropsQuery>)
         "build_info": concat!("q4x ", env!("CARGO_PKG_VERSION")),
         "ui_settings": if c.has_overlays() {
             json!({
+                "showRawModelNames": true,
                 "showModelQuantization": true,
                 "groupModelsByFamily": false
             })
