@@ -126,6 +126,9 @@ enum Cmd {
         /// Optional standalone Qwen4 MTP weights override (.q4x, e.g. updated 1207 MTP head).
         #[arg(long)]
         mtp: Option<PathBuf>,
+        /// Optional standalone BF16 Vision Tower (.q4x) for native multimodal image understanding.
+        #[arg(long)]
+        vision_tower: Option<PathBuf>,
         /// Calibrated 40K draft vocabulary JSON (`draft_vocab_ids.json`).
         #[arg(long)]
         draft_vocab: Option<PathBuf>,
@@ -480,6 +483,7 @@ async fn main() -> Result<()> {
             dflash2,
             dflash2_config,
             mtp,
+            vision_tower,
             draft_vocab,
             rank,
             topology,
@@ -653,6 +657,7 @@ async fn main() -> Result<()> {
                         writer_overlays: parsed_writer_overlays,
                         tokenizer: Some(tokenizer.clone()),
                         burst_edit,
+                        vision_tower_path: vision_tower,
                     };
                     tracing::info!(
                         model = %base_opts.model_path.display(),
@@ -676,7 +681,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -813,6 +818,7 @@ async fn main() -> Result<()> {
                             .collect(),
                         tokenizer: None,
                         burst_edit: false,
+                        vision_tower_path: None,
                     };
                     let act_lm = opts.lm_head_overlays.first().map(|s| s.name.clone());
                     let act_wr = opts.writer_overlays.first().map(|s| (s.name.clone(), s.default_scale));
@@ -940,6 +946,7 @@ async fn main() -> Result<()> {
                         writer_overlays: Vec::new(),
                         tokenizer: bench_tok,
                         burst_edit,
+                        vision_tower_path: None,
                     };
                     let mut eng = CudaEngine::load(opts)?;
                     let report = run_bench(&mut eng, &bcfg)?;

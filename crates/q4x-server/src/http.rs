@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Router;
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::middleware;
 use axum::response::{IntoResponse, Response};
@@ -357,6 +357,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/health", get(health))
         .route("/v1/health", get(health))
         .fallback(get(webui::asset))
+        .layer(DefaultBodyLimit::max(64 * 1024 * 1024))
         .with_state(state)
 }
 
@@ -555,24 +556,85 @@ pub fn unix_timestamp() -> u64 {
         .unwrap_or(0)
 }
 
-/// Decode a `data:<mime>;base64,<data>` URL into an `ImageInput`.
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        "image/png"
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        "image/jpeg"
+    } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        "image/webp"
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        "image/gif"
+    } else if bytes.starts_with(b"BM") {
+        "image/bmp"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+/// Decode a vLLM/OpenAI-compatible image URL (`data:<mime>;base64,<data>` or `http://`/`https://`)
+/// into an `ImageInput`.
 pub fn decode_data_url(url: &str) -> anyhow::Result<ImageInput> {
-    let rest = url
+    let trimmed = url.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        let fetch = || -> anyhow::Result<Vec<u8>> {
+            let out = std::process::Command::new("curl")
+                .args([
+                    "-fsSL",
+                    "--max-time",
+                    "20",
+                    "--max-filesize",
+                    "26214400",
+                    "--proto",
+                    "=http,https",
+                    "--",
+                    trimmed,
+                ])
+                .output()
+                .map_err(|e| anyhow::anyhow!("failed to invoke curl for image URL: {e}"))?;
+            if !out.status.success() {
+                let err = String::from_utf8_lossy(&out.stderr);
+                anyhow::bail!("failed to fetch image URL {trimmed}: {}", err.trim());
+            }
+            if out.stdout.is_empty() {
+                anyhow::bail!("fetched empty image body from {trimmed}");
+            }
+            Ok(out.stdout)
+        };
+        let bytes = if tokio::runtime::Handle::try_current().is_ok() {
+            tokio::task::block_in_place(fetch)?
+        } else {
+            fetch()?
+        };
+        let mime_type = sniff_image_mime(&bytes).to_string();
+        return Ok(ImageInput {
+            bytes,
+            mime_type,
+            token_offset: None,
+        });
+    }
+
+    let rest = trimmed
         .strip_prefix("data:")
-        .ok_or_else(|| anyhow::anyhow!("only base64 data: URLs are supported for inline images"))?;
+        .ok_or_else(|| anyhow::anyhow!("image URL must be a base64 data: URL or http(s):// URL"))?;
     let (meta, data) = rest
         .split_once(',')
         .ok_or_else(|| anyhow::anyhow!("malformed data URL"))?;
-    if !meta.ends_with(";base64") {
+    let meta_parts: Vec<&str> = meta.split(';').collect();
+    if !meta_parts.iter().any(|p| p.eq_ignore_ascii_case("base64")) {
         anyhow::bail!("data URL must be base64-encoded");
     }
-    let mime_type = meta
-        .strip_suffix(";base64")
-        .unwrap_or("application/octet-stream")
-        .to_string();
+    let cleaned: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
     let bytes = base64::engine::general_purpose::STANDARD
-        .decode(data.trim())
+        .decode(&cleaned)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(&cleaned))
         .map_err(|e| anyhow::anyhow!("invalid base64 image payload: {e}"))?;
+    let mime_type = meta_parts
+        .first()
+        .copied()
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("base64"))
+        .map(str::to_string)
+        .unwrap_or_else(|| sniff_image_mime(&bytes).to_string());
     Ok(ImageInput {
         bytes,
         mime_type,

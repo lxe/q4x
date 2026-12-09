@@ -17,7 +17,7 @@ use crate::chat::{
     ReasoningEffort,
 };
 use crate::engine::{EngineEvent, FinishReason, GenParams, ImageInput, request_id};
-use crate::http::{AppState, RequestTiming, anthropic_error};
+use crate::http::{AppState, RequestTiming, anthropic_error, decode_data_url};
 use crate::openai::sse_response;
 use base64::Engine as _;
 
@@ -769,23 +769,38 @@ fn parse_anthropic_messages(
                             let src = b
                                 .get("source")
                                 .ok_or_else(|| anyhow::anyhow!("image block missing source"))?;
-                            let media_type = src
-                                .get("media_type")
-                                .and_then(Value::as_str)
-                                .unwrap_or("image/png")
-                                .to_string();
-                            let data = src
-                                .get("data")
-                                .and_then(Value::as_str)
-                                .ok_or_else(|| anyhow::anyhow!("image source missing base64 data"))?;
-                            let bytes = base64::engine::general_purpose::STANDARD
-                                .decode(data.trim())
-                                .map_err(|e| anyhow::anyhow!("invalid base64 image: {e}"))?;
-                            images.push(ImageInput {
-                                bytes,
-                                mime_type: media_type,
-                                token_offset: None,
-                            });
+                            let stype = src.get("type").and_then(Value::as_str).unwrap_or("base64");
+                            if stype == "url" {
+                                let url = src
+                                    .get("url")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| anyhow::anyhow!("image url source missing url"))?;
+                                images.push(decode_data_url(url)?);
+                            } else {
+                                let media_type = src
+                                    .get("media_type")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("image/png")
+                                    .to_string();
+                                let data = src
+                                    .get("data")
+                                    .and_then(Value::as_str)
+                                    .ok_or_else(|| anyhow::anyhow!("image source missing base64 data"))?;
+                                let cleaned: String =
+                                    data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                                let bytes = base64::engine::general_purpose::STANDARD
+                                    .decode(&cleaned)
+                                    .or_else(|_| {
+                                        base64::engine::general_purpose::STANDARD_NO_PAD
+                                            .decode(&cleaned)
+                                    })
+                                    .map_err(|e| anyhow::anyhow!("invalid base64 image: {e}"))?;
+                                images.push(ImageInput {
+                                    bytes,
+                                    mime_type: media_type,
+                                    token_offset: None,
+                                });
+                            }
                             image_count += 1;
                         }
                         _ => {}

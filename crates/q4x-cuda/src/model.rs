@@ -23,11 +23,12 @@ use crate::state::{
     EngineSnapshot, KvMode, ModelState, GDN_CONV_CH, GDN_HD, GDN_NV, QSA_HD, QSA_IDX_HD, QSA_NH,
     QSA_NKV, QSA_POOL,
 };
+use crate::vision::{EncodedImage, VisionTower};
 use crate::weights::{
     AttnWeights, GdnWeights, HcWeights, LayerExpertPool, LayerWeights, LmHeadMat, LoadOptions,
     ModelWeights, QsaWeights, WeightMat,
 };
-use anyhow::{bail, Result};
+use anyhow::{bail, Context, Result};
 use half::bf16;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -107,6 +108,8 @@ pub struct Q4xEngineConfig {
     /// Enable Burst Speculative Editing (`--burst-edit`: warm forward-cursor re-locking,
     /// AIMD burst sizing up to 128 rows, hybrid MTP/lookup blending, OpenAI `prediction` buffers).
     pub burst_edit: bool,
+    /// Optional standalone BF16 Vision Tower `.q4x` path (`--vision-tower`).
+    pub vision_tower_path: Option<PathBuf>,
 }
 
 impl Default for Q4xEngineConfig {
@@ -137,6 +140,7 @@ impl Default for Q4xEngineConfig {
             writer_overlays: Vec::new(),
             tokenizer: None,
             burst_edit: false,
+            vision_tower_path: None,
         }
     }
 }
@@ -541,7 +545,8 @@ struct Scratch {
     /// Owning shared arena backing all aliased `ArenaSlice` views below.
     _work_arena: Buf,
     // Always-live / dedicated buffers
-    pos_dev: Buf,          // [2] i32: [0] = pos0, [1] = active_t (VL1 dynamic verify length <= T)
+    pos_dev: Buf,          // [3] i32: [0] = pos0, [1] = active_t (VL1 dynamic verify <= T), [2] = rope_delta
+    mrope_pos_dev: Buf,    // [C, 3] i32: per-token 3D M-RoPE (T, H, W) positions for vision prefill
     embed_bf16: Buf,       // [C, 2048] bf16
     ple_emb_bf16: Buf,     // [C, 2048] bf16 (kept dedicated for CUDA Graph pre-upload)
     streams: Buf,          // [C, 8192] f32
@@ -761,7 +766,8 @@ impl Scratch {
 
         Ok(Self {
             _work_arena: work_arena,
-            pos_dev: g.alloc_zeroed(8)?,
+            pos_dev: g.alloc_zeroed(12)?,
+            mrope_pos_dev: g.alloc_zeroed(c * 3 * 4)?,
             embed_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
             ple_emb_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
             streams: g.alloc(c * HC_DIM * 4)?,
@@ -1002,6 +1008,8 @@ pub struct Q4xEngine {
     q80p_g0: Q80pScratch,
     q80p_g1: Option<Q80pScratch>,
     loop_sc: Option<LoopScratch>,
+    vision: Option<VisionTower>,
+    vision_on_gpu1: bool,
     /// Pinned host staging buffers for zero-sync async H2D of embed_tokens, PLE, and pos0!
     embed_stage: HostBuf,
     ple_stage: HostBuf,
@@ -1454,14 +1462,32 @@ impl Q4xEngine {
             _ => None,
         };
 
+        let vision_on_gpu1 = gpu1.is_some();
+        let vision = match &cfg.vision_tower_path {
+            Some(vpath) => {
+                let vgpu = gpu1.as_ref().unwrap_or(&gpu0);
+                Some(VisionTower::load(vgpu, vpath)?)
+            }
+            None => None,
+        };
+        let mut gpu0_weight_mb = weights.gpu0_weight_bytes as f64 / (1024.0 * 1024.0);
+        let mut gpu1_weight_mb = weights.gpu1_weight_bytes as f64 / (1024.0 * 1024.0);
+        if let Some(vt) = &vision {
+            let vmb = vt.total_vram_bytes as f64 / (1024.0 * 1024.0);
+            if vision_on_gpu1 {
+                gpu1_weight_mb += vmb;
+            } else {
+                gpu0_weight_mb += vmb;
+            }
+        }
         let stats = EngineStats {
             kv_pos: 0,
             max_ctx: cfg.max_ctx,
             topology,
             spec_mode: cfg.spec_mode,
             kv_mode: cfg.kv_mode,
-            gpu0_weight_mb: weights.gpu0_weight_bytes as f64 / (1024.0 * 1024.0),
-            gpu1_weight_mb: weights.gpu1_weight_bytes as f64 / (1024.0 * 1024.0),
+            gpu0_weight_mb,
+            gpu1_weight_mb,
             kv_vram_mb: state.kv_vram_bytes as f64 / (1024.0 * 1024.0),
             ..Default::default()
         };
@@ -1477,7 +1503,7 @@ impl Q4xEngine {
 
         let embed_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
         let ple_stage = HostBuf::new(PREFILL_CHUNK * HIDDEN_DIM * 2, false)?;
-        let pos_stage = HostBuf::new(64, false)?;
+        let pos_stage = HostBuf::new(128, false)?;
         let samp_stage = HostBuf::new(verify_cap.max(128) * 64 * 8, false)?;
         let ple_ready_flag = HostBuf::new(64, true)?;
         let rb_done_evt = gpu0.event()?;
@@ -1525,6 +1551,8 @@ impl Q4xEngine {
             q80p_g0,
             q80p_g1,
             loop_sc,
+            vision,
+            vision_on_gpu1,
             embed_stage,
             ple_stage,
             pos_stage,
@@ -1861,8 +1889,28 @@ impl Q4xEngine {
         s
     }
 
+    pub fn supports_vision(&self) -> bool {
+        self.vision.is_some()
+    }
+
+    pub fn encode_image_raw(&self, raw_bytes: &[u8]) -> Result<EncodedImage> {
+        let vt = self
+            .vision
+            .as_ref()
+            .context("vision tower is not loaded (pass --vision-tower <path>)")?;
+        let vgpu = if self.vision_on_gpu1 {
+            self.gpu1.as_ref().unwrap_or(&self.gpu0)
+        } else {
+            &self.gpu0
+        };
+        vt.encode_image(vgpu, raw_bytes)
+    }
+
     pub fn encode_image(&mut self, image: &ImageInput) -> Result<Vec<u8>> {
-        // Lazy CPU-resident vision hook (0 VRAM used on text turns).
+        if self.vision.is_some() {
+            let enc = self.encode_image_raw(&image.bytes)?;
+            return Ok(bytemuck::cast_slice(&enc.embeds_bf16).to_vec());
+        }
         Ok(image.bytes.clone())
     }
 
@@ -1906,10 +1954,14 @@ impl Q4xEngine {
         Ok(self.last_logits.clone())
     }
 
-    /// Prefill `tokens` in `PREFILL_CHUNK` chunks and return the final position's logits `[V]`.
-    pub fn prefill(&mut self, tokens: &[u32], _images: &[ImageInput]) -> Result<Vec<f32>> {
+    /// Prefill `tokens` (with optional attached images via native BF16 Vision Tower + 3D M-RoPE)
+    /// in `PREFILL_CHUNK` chunks and return the final position's logits `[V]`.
+    pub fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {
         if tokens.is_empty() {
             bail!("prefill called with empty token slice");
+        }
+        if !images.is_empty() {
+            return self.prefill_multimodal(tokens, images);
         }
         let t0 = Instant::now();
         let mtp_active = self.cfg.spec_mode == SpecMode::Mtp
@@ -1949,6 +2001,154 @@ impl Q4xEngine {
         self.last_logits = Some(last_logits.clone());
         self.stats.kv_pos = self.state.pos;
         self.stats.total_prefill_tokens += tokens.len() as u64;
+        self.stats.total_prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
+        Ok(last_logits)
+    }
+
+    /// Multimodal prefill with native BF16 Vision Tower + exact 3D interleaved M-RoPE (`[11, 11, 10]`).
+    ///
+    /// Expands each `<|image_pad|>` (`248056`) placeholder into `enc.n_tokens` visual tokens,
+    /// substitutes the Vision Tower's `[n_tokens, 2048]` BF16 embeddings directly into the residual
+    /// stream (while feeding expanded `IMAGE_PAD` IDs to PLE exactly like HF `Qwen4MoeModel`),
+    /// warms the MTP QSA KV cache with fused embeddings & 3D M-RoPE, and sets `self.state.rope_delta`
+    /// so all subsequent CUDA-graphed decode & MTP steps continue seamlessly from the exact 1D RoPE pos.
+    fn prefill_multimodal(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {
+        const IMAGE_PAD_ID: u32 = 248_056;
+        let t0 = Instant::now();
+        self.sync_pending_rollback()?;
+
+        let mut encoded = Vec::with_capacity(images.len());
+        for (idx, img) in images.iter().enumerate() {
+            let enc = self
+                .encode_image_raw(&img.bytes)
+                .with_context(|| format!("encode attached image #{idx}"))?;
+            encoded.push(enc);
+        }
+
+        let est_cap = tokens.len() + encoded.iter().map(|e| e.n_tokens).sum::<usize>();
+        let mut expanded_tokens: Vec<u32> = Vec::with_capacity(est_cap);
+        let mut mrope_pos: Vec<[i32; 3]> = Vec::with_capacity(est_cap);
+        let mut embed_override: Vec<Option<(usize, usize)>> = Vec::with_capacity(est_cap);
+
+        let mut cur_pos: i32 = self.state.pos as i32 + self.state.rope_delta;
+        let mut img_idx = 0usize;
+        for &tok in tokens {
+            if tok == IMAGE_PAD_ID {
+                if img_idx >= encoded.len() {
+                    bail!(
+                        "prompt contains more <|image_pad|> placeholders than attached images ({})",
+                        encoded.len()
+                    );
+                }
+                let enc = &encoded[img_idx];
+                let hm = enc.grid_h / 2;
+                let wm = enc.grid_w / 2;
+                for r in 0..hm {
+                    for c in 0..wm {
+                        expanded_tokens.push(IMAGE_PAD_ID);
+                        mrope_pos.push([cur_pos, cur_pos + r as i32, cur_pos + c as i32]);
+                        embed_override.push(Some((img_idx, r * wm + c)));
+                    }
+                }
+                cur_pos += hm.max(wm) as i32;
+                img_idx += 1;
+            } else {
+                expanded_tokens.push(tok);
+                mrope_pos.push([cur_pos, cur_pos, cur_pos]);
+                embed_override.push(None);
+                cur_pos += 1;
+            }
+        }
+        if img_idx != encoded.len() {
+            bail!(
+                "attached {} image(s) but prompt only contained {} <|image_pad|> placeholder(s)",
+                encoded.len(),
+                img_idx
+            );
+        }
+
+        let total = expanded_tokens.len();
+        if self.state.pos + total > self.state.max_ctx {
+            bail!(
+                "multimodal prompt length {} + {} exceeds max_ctx {}",
+                self.state.pos,
+                total,
+                self.state.max_ctx
+            );
+        }
+        let new_rope_delta = cur_pos - (self.state.pos + total) as i32;
+
+        let gather_fused = |host: &crate::weights::HostEmbedPle, start: usize, len: usize| -> Result<Vec<u16>> {
+            let mut out = Vec::with_capacity(len * HIDDEN_DIM);
+            host.gather_embed_bf16(&expanded_tokens[start..start + len], &mut out)?;
+            for i in 0..len {
+                if let Some((ii, vi)) = embed_override[start + i] {
+                    out[i * HIDDEN_DIM..(i + 1) * HIDDEN_DIM]
+                        .copy_from_slice(&encoded[ii].embeds_bf16[vi * HIDDEN_DIM..(vi + 1) * HIDDEN_DIM]);
+                }
+            }
+            Ok(out)
+        };
+
+        let mtp_active = self.cfg.spec_mode == SpecMode::Mtp
+            && self.weights.mtp.is_some()
+            && self.state.mtp_qsa.is_some();
+        if mtp_active && self.state.pos > 0 && self.state.mtp_kv_pos < self.state.pos {
+            if let Some(prev_streams) = self.mtp_pending_streams.take() {
+                if prev_streams.len() == HC_DIM * 4 {
+                    self.gpu0.htod_sync(self.s0.streams.ptr, &prev_streams)?;
+                    let first_emb = gather_fused(&self.weights.host, 0, 1)?;
+                    self.mtp_ingest_kv_preloaded(&first_emb, self.s0.streams.ptr, self.state.pos - 1, false)?;
+                }
+            }
+        } else {
+            self.mtp_pending_streams = None;
+        }
+
+        let mut mrope_flat: Vec<i32> = Vec::with_capacity(PREFILL_CHUNK * 3);
+        let mut done = 0usize;
+        while done < total {
+            let chunk_len = (total - done).min(PREFILL_CHUNK);
+            let is_last = done + chunk_len == total;
+            let pos_before = self.state.pos;
+
+            let emb_u16 = gather_fused(&self.weights.host, done, chunk_len)?;
+            mrope_flat.clear();
+            for p in &mrope_pos[done..done + chunk_len] {
+                mrope_flat.extend_from_slice(p);
+            }
+            self.gpu0
+                .htod_sync(self.s0.mrope_pos_dev.ptr, &mrope_flat)?;
+            if let (Some(g1), Some(s1)) = (&self.gpu1, &self.s1_full) {
+                g1.htod_sync(s1.mrope_pos_dev.ptr, &mrope_flat)?;
+            }
+
+            self.forward_chunk_impl(
+                &expanded_tokens[done..done + chunk_len],
+                Some(&emb_u16),
+                true,
+                false,
+                is_last,
+                None,
+            )?;
+
+            if mtp_active && done + 1 < total {
+                let n_ing = chunk_len.min(total - 1 - done);
+                let next_emb = gather_fused(&self.weights.host, done + 1, n_ing)?;
+                self.mtp_ingest_kv_preloaded(&next_emb, self.s0.streams.ptr, pos_before, true)?;
+            }
+            done += chunk_len;
+        }
+
+        self.state.rope_delta = new_rope_delta;
+
+        let vocab = self.vocab_size();
+        let last_logits: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, vocab)?;
+        self.suffix_drafter.on_prefill(self.state.token_history.len());
+        self.burst_drafter.on_prefill(self.state.token_history.len());
+        self.last_logits = Some(last_logits.clone());
+        self.stats.kv_pos = self.state.pos;
+        self.stats.total_prefill_tokens += total as u64;
         self.stats.total_prefill_ms += t0.elapsed().as_secs_f64() * 1e3;
         Ok(last_logits)
     }
@@ -2795,6 +2995,9 @@ impl Q4xEngine {
                             st,
                             0,
                             self.s0.pos_dev.ptr,
+                            0,
+                            0,
+                            self.state.idx_block_mrope_ptr(0),
                             Some(use_sparse),
                             t_len,
                             theta,
@@ -2859,6 +3062,9 @@ impl Q4xEngine {
                             st,
                             0,
                             s1.pos_dev.ptr,
+                            0,
+                            0,
+                            self.state.idx_block_mrope_ptr(1),
                             Some(use_sparse),
                             t_len,
                             theta,
@@ -3418,6 +3624,7 @@ impl Q4xEngine {
         let ps = self.pos_stage.as_mut_slice::<i32>();
         ps[0] = pos0 as i32;
         ps[1] = active_t.clamp(1, t_len) as i32;
+        ps[2] = self.state.rope_delta;
 
         self.gpu0.htod_async(
             self.s0.embed_bf16.ptr,
@@ -3445,9 +3652,9 @@ impl Q4xEngine {
             )?;
         }
         self.gpu0
-            .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..2])?;
+            .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..3])?;
         if let (Some(g1), Some(s1)) = (&self.gpu1, &self.s1_full) {
-            g1.htod_async(s1.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..2])?;
+            g1.htod_async(s1.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[..3])?;
         }
 
         // 3. Replay GPU1 graph (if not already pre-launched during DFlash2!) and GPU0 graph!
@@ -3483,19 +3690,39 @@ impl Q4xEngine {
         tokens: &[u32],
         save_spec_snap: bool,
         compute_last_logits: bool,
+        debug: Option<&mut DebugLayerDump>,
+    ) -> Result<()> {
+        self.forward_chunk_impl(tokens, None, false, save_spec_snap, compute_last_logits, debug)
+    }
+
+    fn forward_chunk_impl(
+        &mut self,
+        tokens: &[u32],
+        preloaded_emb_u16: Option<&[u16]>,
+        use_mrope: bool,
+        save_spec_snap: bool,
+        compute_last_logits: bool,
         mut debug: Option<&mut DebugLayerDump>,
     ) -> Result<()> {
         let t_len = tokens.len();
         debug_assert!(t_len >= 1 && t_len <= PREFILL_CHUNK);
         self.sync_pending_rollback()?;
         let pos0 = self.state.pos;
+        let rope_delta = self.state.rope_delta;
         let tc = &self.weights.cfg.text_config;
         let eps = tc.rms_norm_eps as f32;
         let theta = tc.rope_parameters.rope_theta as f32;
 
-        // 1. Gather embeddings in host RAM + kick off background Layer-1 PLE prefetch IMMEDIATELY!
-        let mut emb_u16 = Vec::with_capacity(t_len * HIDDEN_DIM);
-        self.weights.host.gather_embed_bf16(tokens, &mut emb_u16)?;
+        // 1. Gather embeddings in host RAM (or use pre-fused vision+text embeddings) + kick off Layer-1 PLE prefetch!
+        let mut owned_emb: Vec<u16> = Vec::new();
+        let emb_u16: &[u16] = if let Some(pre) = preloaded_emb_u16 {
+            debug_assert_eq!(pre.len(), t_len * HIDDEN_DIM);
+            pre
+        } else {
+            owned_emb.reserve(t_len * HIDDEN_DIM);
+            self.weights.host.gather_embed_bf16(tokens, &mut owned_emb)?;
+            &owned_emb
+        };
         let ple_ids = self
             .weights
             .host
@@ -3512,7 +3739,7 @@ impl Q4xEngine {
         // Upload embed_bf16 via pinned staging buffer (zero-sync async H2D!) -> expand into [T, 4, 2048] streams!
         {
             let dst = &mut self.embed_stage.as_mut_slice::<u16>()[..emb_u16.len()];
-            dst.copy_from_slice(&emb_u16);
+            dst.copy_from_slice(emb_u16);
         }
         self.gpu0.htod_async(
             self.s0.embed_bf16.ptr,
@@ -3705,6 +3932,7 @@ impl Q4xEngine {
                     }
                     AttnWeights::Qsa(qw) => {
                         let st = self.state.qsa_for(step.pass_idx, l);
+                        let mrope_ptr = if use_mrope { self.s0.mrope_pos_dev.ptr } else { 0 };
                         Self::run_qsa(
                             &self.gpu0,
                             &self.k0,
@@ -3713,6 +3941,9 @@ impl Q4xEngine {
                             st,
                             pos0,
                             0,
+                            rope_delta,
+                            mrope_ptr,
+                            self.state.idx_block_mrope_ptr(0),
                             None,
                             t_len,
                             theta,
@@ -3796,7 +4027,24 @@ impl Q4xEngine {
                     }
                     AttnWeights::Qsa(qw) => {
                         let st = self.state.qsa_for(step.pass_idx, l);
-                        Self::run_qsa(g1, k1, s1, qw, st, pos0, 0, None, t_len, theta, eps, attn_preq8)?;
+                        let mrope_ptr = if use_mrope { s1.mrope_pos_dev.ptr } else { 0 };
+                        Self::run_qsa(
+                            g1,
+                            k1,
+                            s1,
+                            qw,
+                            st,
+                            pos0,
+                            0,
+                            rope_delta,
+                            mrope_ptr,
+                            self.state.idx_block_mrope_ptr(1),
+                            None,
+                            t_len,
+                            theta,
+                            eps,
+                            attn_preq8,
+                        )?;
                     }
                 }
                 self.apply_writer_proj_attn(1, l, t_len)?;
@@ -6035,6 +6283,9 @@ impl Q4xEngine {
         st: &crate::state::QsaLayerState,
         pos0: usize,
         pos_ptr: u64,
+        rope_delta: i32,
+        mrope_ptr: u64,
+        block_mrope_ptr: u64,
         force_sparse: Option<bool>,
         t_len: usize,
         theta: f32,
@@ -6159,7 +6410,7 @@ impl Q4xEngine {
             t_len,
         )?;
 
-        // 2. Norm + partial RoPE on Q, append K/V to cache
+        // 2. Norm + partial RoPE/M-RoPE on Q, append K/V to cache
         gpu.launch(
             k.qsa_prep_q,
             (t_len as u32, QSA_NH as u32, 1),
@@ -6171,6 +6422,8 @@ impl Q4xEngine {
                 Arg::P(sc.qsa_q.ptr),
                 Arg::I(pos0 as i32),
                 Arg::P(pos_ptr),
+                Arg::I(rope_delta),
+                Arg::P(mrope_ptr),
                 Arg::F(theta),
                 Arg::F(eps),
             ],
@@ -6190,6 +6443,8 @@ impl Q4xEngine {
                 Arg::P(st.v_scales.ptr),
                 Arg::I(pos0 as i32),
                 Arg::P(pos_ptr),
+                Arg::I(rope_delta),
+                Arg::P(mrope_ptr),
                 Arg::I(max_ctx as i32),
                 Arg::I(st.kv_mode.as_i32()),
                 Arg::F(theta),
@@ -6197,7 +6452,7 @@ impl Q4xEngine {
             ],
         )?;
 
-        // 3. 4-head MQA Indexer: prep Q + store raw K + pool newly completed 4-token blocks
+        // 3. 4-head MQA Indexer: prep Q + store raw K + record group-start M-RoPE + pool newly completed 4-token blocks
         gpu.launch(
             k.qsa_indexer_prep_qk,
             (t_len as u32, 5, 1),
@@ -6208,8 +6463,11 @@ impl Q4xEngine {
                 Arg::P(w.idx_q_ln.ptr),
                 Arg::P(sc.qsa_idx_q.ptr),
                 Arg::P(st.idx_raw_k.ptr),
+                Arg::P(block_mrope_ptr),
                 Arg::I(pos0 as i32),
                 Arg::P(pos_ptr),
+                Arg::I(rope_delta),
+                Arg::P(mrope_ptr),
                 Arg::I(max_ctx as i32),
                 Arg::F(theta),
                 Arg::F(eps),
@@ -6227,8 +6485,10 @@ impl Q4xEngine {
                     Arg::P(st.idx_raw_k.ptr),
                     Arg::P(w.idx_k_ln.ptr),
                     Arg::P(st.idx_pooled_k.ptr),
+                    Arg::P(block_mrope_ptr),
                     Arg::I(0),
                     Arg::P(pos_ptr),
+                    Arg::I(rope_delta),
                     Arg::I(t_len as i32),
                     Arg::F(theta),
                     Arg::F(eps),
@@ -6247,8 +6507,10 @@ impl Q4xEngine {
                         Arg::P(st.idx_raw_k.ptr),
                         Arg::P(w.idx_k_ln.ptr),
                         Arg::P(st.idx_pooled_k.ptr),
+                        Arg::P(block_mrope_ptr),
                         Arg::I(b_start as i32),
                         Arg::P(0),
+                        Arg::I(rope_delta),
                         Arg::I(t_len as i32),
                         Arg::F(theta),
                         Arg::F(eps),
@@ -9109,6 +9371,8 @@ impl Q4xEngine {
         st_in_ptr: u64,
         pos0: usize,
         pos_ptr: u64,
+        rope_delta: i32,
+        mrope_ptr: u64,
     ) -> Result<()> {
         let mtp = self.weights.mtp.as_ref().unwrap();
         let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
@@ -9250,6 +9514,7 @@ impl Q4xEngine {
             self.s0.qsa_idx_qk.ptr,
             sub,
         )?;
+        let block_mrope_ptr = self.state.idx_block_mrope_ptr(0);
         self.gpu0.launch(
             self.k0.qsa_append_kv,
             (sub as u32, QSA_NKV as u32, 1),
@@ -9265,6 +9530,8 @@ impl Q4xEngine {
                 Arg::P(mtp_st.v_scales.ptr),
                 Arg::I(pos0 as i32),
                 Arg::P(pos_ptr),
+                Arg::I(rope_delta),
+                Arg::P(mrope_ptr),
                 Arg::I(max_ctx as i32),
                 Arg::I(mtp_st.kv_mode.as_i32()),
                 Arg::F(theta),
@@ -9281,8 +9548,11 @@ impl Q4xEngine {
                 Arg::P(qw.idx_q_ln.ptr),
                 Arg::P(self.s0.qsa_idx_q.ptr),
                 Arg::P(mtp_st.idx_raw_k.ptr),
+                Arg::P(block_mrope_ptr),
                 Arg::I(pos0 as i32),
                 Arg::P(pos_ptr),
+                Arg::I(rope_delta),
+                Arg::P(mrope_ptr),
                 Arg::I(max_ctx as i32),
                 Arg::F(theta),
                 Arg::F(eps),
@@ -9299,8 +9569,10 @@ impl Q4xEngine {
                     Arg::P(mtp_st.idx_raw_k.ptr),
                     Arg::P(qw.idx_k_ln.ptr),
                     Arg::P(mtp_st.idx_pooled_k.ptr),
+                    Arg::P(block_mrope_ptr),
                     Arg::I(0),
                     Arg::P(pos_ptr),
+                    Arg::I(rope_delta),
                     Arg::I(sub as i32),
                     Arg::F(theta),
                     Arg::F(eps),
@@ -9319,8 +9591,10 @@ impl Q4xEngine {
                         Arg::P(mtp_st.idx_raw_k.ptr),
                         Arg::P(qw.idx_k_ln.ptr),
                         Arg::P(mtp_st.idx_pooled_k.ptr),
+                        Arg::P(block_mrope_ptr),
                         Arg::I(b_start as i32),
                         Arg::P(0),
+                        Arg::I(rope_delta),
                         Arg::I(sub as i32),
                         Arg::F(theta),
                         Arg::F(eps),
@@ -9357,6 +9631,8 @@ impl Q4xEngine {
                         self.s0.streams.ptr,
                         0,
                         self.s0.pos_dev.ptr,
+                        0,
+                        0,
                     )?;
                     self.gpu0.end_capture()
                 })();
@@ -9374,7 +9650,7 @@ impl Q4xEngine {
                 }
             }
             if let Some(g) = self.mtp_ingest_graphs.get(&sub_dec) {
-                // Use disjoint pinned slices (`embed_stage[9..16]`, `pos_stage[10..12]`) so an
+                // Use disjoint pinned slices (`embed_stage[9..16]`, `pos_stage[12..15]`) so an
                 // asynchronous `mtp_ingest_kv` at the end of `spec_step` can never race with the
                 // immediately following `draft_mtp` or `try_run_graph_step` H2D staging!
                 let emb_off = 9 * HIDDEN_DIM;
@@ -9388,16 +9664,18 @@ impl Q4xEngine {
                     &self.embed_stage.as_slice::<u16>()[emb_off..emb_off + emb_elems],
                 )?;
                 let ps = self.pos_stage.as_mut_slice::<i32>();
-                ps[10] = pos0 as i32;
-                ps[11] = sub_dec as i32;
+                ps[12] = pos0 as i32;
+                ps[13] = sub_dec as i32;
+                ps[14] = self.state.rope_delta;
                 self.gpu0
-                    .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[10..12])?;
+                    .htod_async(self.s0.pos_dev.ptr, &self.pos_stage.as_slice::<i32>()[12..15])?;
                 self.gpu0.launch_graph(g)?;
                 self.state.mtp_kv_pos = (pos0 + sub_dec).max(self.state.mtp_kv_pos);
                 return Ok(());
             }
         }
 
+        let rope_delta = self.state.rope_delta;
         let mut off = 0usize;
         while off < next_tokens.len() {
             // Sub-batch at 512 so `4 * sub <= 2048 == PREFILL_CHUNK` fits in `Scratch` (8x fewer launches)!
@@ -9414,10 +9692,54 @@ impl Q4xEngine {
                 self.s0.embed_bf16.ptr,
                 &self.embed_stage.as_slice::<u16>()[..emb_elems],
             )?;
-            self.enqueue_mtp_ingest_kv_sub(sub, st_in_ptr, p0, 0)?;
+            self.enqueue_mtp_ingest_kv_sub(sub, st_in_ptr, p0, 0, rope_delta, 0)?;
             off += sub;
         }
         self.state.mtp_kv_pos = (pos0 + next_tokens.len()).max(self.state.mtp_kv_pos);
+        Ok(())
+    }
+
+    /// Multimodal MTP KV-only ingestion using pre-fused `[N, HIDDEN_DIM]` BF16 next-token embeddings
+    /// and optional 3D M-RoPE coordinates already uploaded in `s0.mrope_pos_dev`.
+    fn mtp_ingest_kv_preloaded(
+        &mut self,
+        next_emb_bf16: &[u16],
+        streams_ptr: u64,
+        pos0: usize,
+        use_mrope: bool,
+    ) -> Result<()> {
+        let total = next_emb_bf16.len() / HIDDEN_DIM;
+        if self.weights.mtp.is_none() || self.state.mtp_qsa.is_none() || total == 0 {
+            return Ok(());
+        }
+        if !matches!(
+            self.weights.mtp.as_ref().unwrap().layer.attn,
+            AttnWeights::Qsa(_)
+        ) {
+            return Ok(());
+        }
+        let rope_delta = self.state.rope_delta;
+        let mut off = 0usize;
+        while off < total {
+            let sub = (total - off).min(512);
+            let st_in_ptr = streams_ptr + (off * HC_DIM * 4) as u64;
+            let p0 = pos0 + off;
+            let emb_elems = sub * HIDDEN_DIM;
+            self.embed_stage.as_mut_slice::<u16>()[..emb_elems]
+                .copy_from_slice(&next_emb_bf16[off * HIDDEN_DIM..(off + sub) * HIDDEN_DIM]);
+            self.gpu0.htod_async(
+                self.s0.embed_bf16.ptr,
+                &self.embed_stage.as_slice::<u16>()[..emb_elems],
+            )?;
+            let mrope_ptr = if use_mrope {
+                self.s0.mrope_pos_dev.ptr + (off * 3 * 4) as u64
+            } else {
+                0
+            };
+            self.enqueue_mtp_ingest_kv_sub(sub, st_in_ptr, p0, 0, rope_delta, mrope_ptr)?;
+            off += sub;
+        }
+        self.state.mtp_kv_pos = (pos0 + total).max(self.state.mtp_kv_pos);
         Ok(())
     }
 
@@ -9538,6 +9860,9 @@ impl Q4xEngine {
                 mtp_st,
                 pos0,
                 pos_ptr,
+                self.state.rope_delta,
+                0,
+                self.state.idx_block_mrope_ptr(0),
                 force_sparse,
                 1,
                 theta,
@@ -9826,9 +10151,10 @@ impl Q4xEngine {
                     let ps = self.pos_stage.as_mut_slice::<i32>();
                     ps[8] = mtp_pos as i32;
                     ps[9] = 1;
+                    ps[10] = self.state.rope_delta;
                     self.gpu0.htod_async(
                         self.s0.pos_dev.ptr,
-                        &self.pos_stage.as_slice::<i32>()[8..10],
+                        &self.pos_stage.as_slice::<i32>()[8..11],
                     )?;
                     self.gpu0.launch_graph(g)?;
                     ran_graph = true;

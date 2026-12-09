@@ -11,3 +11,4 @@
 #include "q80p.cuh"
 #include "dflash2.cuh"
 #include "loop.cuh"
+#include "vision_q4x.cuh"

@@ -1064,17 +1064,36 @@ fn parse_openai_messages(
                                 content.push_str(t);
                             }
                         }
-                        "image_url" | "input_image" => {
+                        "image_url" | "input_image" | "image" => {
                             if !vision_enabled {
                                 anyhow::bail!("image inputs are not supported when vision encoder is not loaded");
                             }
-                            let url = p
+                            if let Some(url) = p
                                 .get("image_url")
                                 .and_then(|v| v.as_str().or_else(|| v.get("url").and_then(Value::as_str)))
                                 .or_else(|| p.get("url").and_then(Value::as_str))
-                                .ok_or_else(|| anyhow::anyhow!("image_url missing url field"))?;
-                            images.push(decode_data_url(url)?);
-                            image_count += 1;
+                                .or_else(|| p.get("image").and_then(Value::as_str))
+                            {
+                                images.push(decode_data_url(url)?);
+                                image_count += 1;
+                            } else if let Some(src) = p.get("source") {
+                                if let Some(url) = src.get("url").and_then(Value::as_str) {
+                                    images.push(decode_data_url(url)?);
+                                    image_count += 1;
+                                } else if let Some(data) = src.get("data").and_then(Value::as_str) {
+                                    let media = src
+                                        .get("media_type")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("image/png");
+                                    let data_url = format!("data:{media};base64,{data}");
+                                    images.push(decode_data_url(&data_url)?);
+                                    image_count += 1;
+                                } else {
+                                    anyhow::bail!("image source missing url or base64 data");
+                                }
+                            } else {
+                                anyhow::bail!("image_url missing url field");
+                            }
                         }
                         _ => {}
                     }

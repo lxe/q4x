@@ -43,6 +43,7 @@ pub struct CudaEngineOptions {
     pub writer_overlays: Vec<WriterOverlaySpec>,
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
     pub burst_edit: bool,
+    pub vision_tower_path: Option<PathBuf>,
 }
 
 /// Thin adapter implementing `InferenceEngine` over `q4x_cuda::Q4xEngine`.
@@ -99,6 +100,7 @@ impl CudaEngine {
             writer_overlays: opts.writer_overlays,
             tokenizer: opts.tokenizer,
             burst_edit: opts.burst_edit,
+            vision_tower_path: opts.vision_tower_path,
         };
         let inner = q4x_cuda::Q4xEngine::load(cfg)?;
         Ok(Self {
@@ -119,7 +121,7 @@ impl InferenceEngine for CudaEngine {
     }
 
     fn supports_vision(&self) -> bool {
-        false
+        self.inner.supports_vision()
     }
 
     fn spec_mode(&self) -> SpecMode {

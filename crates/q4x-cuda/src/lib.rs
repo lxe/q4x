@@ -11,6 +11,8 @@ pub mod model;
 #[cfg(feature = "cuda")]
 pub mod state;
 #[cfg(feature = "cuda")]
+pub mod vision;
+#[cfg(feature = "cuda")]
 pub mod weights;
 
 pub use handoff::{Topology, MAX_BURST_VERIFY_TOKENS, MAX_EXCHANGE_TOKENS, MAX_VERIFY_TOKENS};

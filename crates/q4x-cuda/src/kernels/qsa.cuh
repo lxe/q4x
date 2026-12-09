@@ -196,20 +196,42 @@ __device__ __forceinline__ void qsa_rope_sincos(int pos, int i, float theta, flo
     sincosf((float)ang, &s, &c);
 }
 
-// Prepare Q: extract Q_h from interleaved [T, 16, 2, 256], apply RMSNorm(1+w) + 64-dim split-half RoPE,
+// Exact Qwen4 interleaved 3D M-RoPE (`mrope_section = [11, 11, 10]`):
+//   H (axis 1): pair % 3 == 1 (11 pairs: 1, 4, ..., 31)
+//   W (axis 2): pair % 3 == 2 && pair < 30 (10 pairs: 2, 5, ..., 29)
+//   T (axis 0): remaining 11 pairs (0, 3, ..., 30)
+__device__ __forceinline__ int qsa_mrope_pos(
+    int t, int pair, int rope_pos0, const int* __restrict__ mrope_pos
+) {
+    if (!mrope_pos) return rope_pos0 + t;
+    const int rem = pair % 3;
+    const int axis = (rem == 1) ? 1 : ((rem == 2 && pair < 30) ? 2 : 0);
+    return mrope_pos[(size_t)t * 3 + axis];
+}
+
+// Prepare Q: extract Q_h from interleaved [T, 16, 2, 256], apply RMSNorm(1+w) + 64-dim split-half RoPE/M-RoPE,
 // and write contiguous `q_out [T, 16, 256]` (f32). Gate stays in `q_full` for fused output gating!
+// When `pos_ptr != nullptr`, reads `pos0 = pos_ptr[0]` and `rope_delta = pos_ptr[2]`.
+// When `mrope_pos != nullptr`, uses per-token `[T, 3]` (T, H, W) positions directly!
 // grid (T, QSA_NH = 16), block 256
 extern "C" __global__ void qsa_prep_q(
     const float* __restrict__ q_full,   // [T, 8192] f32 (interleaved Q_h, gate_h)
     const uint16_t* __restrict__ q_nw,  // [256] bf16
     float* __restrict__ q_out,          // [T, 16, 256] f32
     int pos0,
-    const int* __restrict__ pos_ptr,    // optional device pos0 for CUDA Graph capture
+    const int* __restrict__ pos_ptr,    // optional device [pos0, active_t, rope_delta] for CUDA Graph capture
+    int rope_delta,
+    const int* __restrict__ mrope_pos,  // optional [T, 3] i32 (T, H, W)
     float theta,
     float eps
 ) {
-    if (pos_ptr) pos0 = *pos_ptr;
+    if (pos_ptr) {
+        pos0 = pos_ptr[0];
+        rope_delta = pos_ptr[2];
+    }
+    const int rope_pos0 = pos0 + rope_delta;
     __shared__ float sh[8];
+    volatile float* vsh = sh;
     __shared__ float q_rot[QSA_ROT];
     const int t = blockIdx.x;
     const int h = blockIdx.y;
@@ -218,16 +240,16 @@ extern "C" __global__ void qsa_prep_q(
 
     const float v = q_in[d];
     float ss = warp_sum(v * v);
-    if ((d & 31) == 0) sh[d >> 5] = ss;
+    if ((d & 31) == 0) vsh[d >> 5] = ss;
     __syncthreads();
     float tot = 0.0f;
-    if (d < 8) tot = sh[d];
+    if (d < 8) tot = vsh[d];
     if (d < 32) {
         tot = warp_sum(tot);
-        if (d == 0) sh[0] = tot;
+        if (d == 0) vsh[0] = tot;
     }
     __syncthreads();
-    const float inv = rsqrtf(sh[0] / (float)QSA_HD + eps);
+    const float inv = rsqrtf(vsh[0] / (float)QSA_HD + eps);
     float y = v * inv * (1.0f + bf16_to_f32(q_nw[d]));
 
     if (d < QSA_ROT) q_rot[d] = y;
@@ -235,8 +257,9 @@ extern "C" __global__ void qsa_prep_q(
 
     if (d < QSA_ROT) {
         const int pair = d & (QSA_ROT_HALF - 1);
+        const int rpos = qsa_mrope_pos(t, pair, rope_pos0, mrope_pos);
         float c, s;
-        qsa_rope_sincos(pos0 + t, pair, theta, c, s);
+        qsa_rope_sincos(rpos, pair, theta, c, s);
         y = (d < QSA_ROT_HALF)
             ? (q_rot[pair] * c - q_rot[pair + QSA_ROT_HALF] * s)
             : (q_rot[pair + QSA_ROT_HALF] * c + q_rot[pair] * s);
@@ -244,26 +267,33 @@ extern "C" __global__ void qsa_prep_q(
     q_out[((size_t)t * QSA_NH + h) * QSA_HD + d] = y;
 }
 
-// Prepare K & V and append to KV cache at positions `pos0 .. pos0 + T - 1`.
-// Supports both FP16 (`kv_mode == 0`) and INT8 symmetric (`kv_mode == 1`).
+// Prepare K & V and append to KV cache at positions `pos0 .. pos0 + T - 1` (with optional 3D M-RoPE!).
+// Supports FP16 (`kv_mode == 0`), INT8 (`kv_mode == 1`), and NVFP4 (`kv_mode == 2`).
 // grid (T, QSA_NKV = 2), block 256
 extern "C" __global__ void qsa_append_kv(
     const float* __restrict__ k_in,      // [T, 512] f32
     const float* __restrict__ v_in,      // [T, 512] f32
     const uint16_t* __restrict__ k_nw,   // [256] bf16
-    void* __restrict__ k_cache,          // [max_ctx, 2, 256] f16 or i8
-    void* __restrict__ v_cache,          // [max_ctx, 2, 256] f16 or i8
-    __half* __restrict__ k_scales,       // [max_ctx, 2] f16 (used when kv_mode == 1)
-    __half* __restrict__ v_scales,       // [max_ctx, 2] f16 (used when kv_mode == 1)
+    void* __restrict__ k_cache,          // [max_ctx, 2, 256] f16, i8, or nvfp4
+    void* __restrict__ v_cache,          // [max_ctx, 2, 256] f16, i8, or nvfp4
+    __half* __restrict__ k_scales,       // [max_ctx, 2] or [max_ctx, 2, 16] f16
+    __half* __restrict__ v_scales,       // [max_ctx, 2] or [max_ctx, 2, 16] f16
     int pos0,
-    const int* __restrict__ pos_ptr,     // optional device pos0 for CUDA Graph capture
+    const int* __restrict__ pos_ptr,     // optional device [pos0, active_t, rope_delta]
+    int rope_delta,
+    const int* __restrict__ mrope_pos,   // optional [T, 3] i32 (T, H, W)
     int max_ctx,
-    int kv_mode,                         // 0 = FP16, 1 = INT8
+    int kv_mode,                         // 0 = FP16, 1 = INT8, 2 = NVFP4
     float theta,
     float eps
 ) {
-    if (pos_ptr) pos0 = *pos_ptr;
+    if (pos_ptr) {
+        pos0 = pos_ptr[0];
+        rope_delta = pos_ptr[2];
+    }
+    const int rope_pos0 = pos0 + rope_delta;
     __shared__ float sh[8];
+    volatile float* vsh = sh;
     __shared__ float k_rot[QSA_ROT];
     const int t = blockIdx.x;
     const int h = blockIdx.y; // 0..1
@@ -277,23 +307,24 @@ extern "C" __global__ void qsa_append_kv(
 
     // RMSNorm(1+w) on K
     float ss = warp_sum(kv * kv);
-    if ((d & 31) == 0) sh[d >> 5] = ss;
+    if ((d & 31) == 0) vsh[d >> 5] = ss;
     __syncthreads();
-    float tot = (d < 8) ? sh[d] : 0.0f;
+    float tot = (d < 8) ? vsh[d] : 0.0f;
     if (d < 32) {
         tot = warp_sum(tot);
-        if (d == 0) sh[0] = tot;
+        if (d == 0) vsh[0] = tot;
     }
     __syncthreads();
-    const float inv = rsqrtf(sh[0] / (float)QSA_HD + eps);
+    const float inv = rsqrtf(vsh[0] / (float)QSA_HD + eps);
     float ky = kv * inv * (1.0f + bf16_to_f32(k_nw[d]));
 
     if (d < QSA_ROT) k_rot[d] = ky;
     __syncthreads();
     if (d < QSA_ROT) {
         const int pair = d & (QSA_ROT_HALF - 1);
+        const int rpos = qsa_mrope_pos(t, pair, rope_pos0, mrope_pos);
         float c, s;
-        qsa_rope_sincos(pos, pair, theta, c, s);
+        qsa_rope_sincos(rpos, pair, theta, c, s);
         ky = (d < QSA_ROT_HALF)
             ? (k_rot[pair] * c - k_rot[pair + QSA_ROT_HALF] * s)
             : (k_rot[pair + QSA_ROT_HALF] * c + k_rot[pair] * s);
@@ -369,21 +400,29 @@ extern "C" __global__ void qsa_append_kv(
     }
 }
 
-// Indexer Step 1: Norm+RoPE the 4 indexer Q heads -> `iq_out [T, 4, 128]` (f32),
-// AND store raw K [T, 128] into `idx_raw_k[pos0..pos0+T]` (f16).
+// Indexer Step 1: Norm+RoPE/M-RoPE the 4 indexer Q heads -> `iq_out [T, 4, 128]` (f32),
+// store raw K [T, 128] into `idx_raw_k[pos0..pos0+T]` (f16), and record group-start 3D M-RoPE
+// coordinates into `block_mrope[pos/4]` whenever `(pos & 3) == 0`.
 // grid (T, 5), block 128 (y=0..3 are Q heads, y=4 is raw K store)
 extern "C" __global__ void qsa_indexer_prep_qk(
     const float* __restrict__ qk_in,     // [T, 640] f32 (4*128 Q, 1*128 K)
     const uint16_t* __restrict__ q_lnw,  // [128] bf16
     float* __restrict__ iq_out,          // [T, 4, 128] f32
     __half* __restrict__ idx_raw_k,      // [max_ctx, 128] f16
+    int* __restrict__ block_mrope,       // optional [max_blocks, 3] i32
     int pos0,
-    const int* __restrict__ pos_ptr,     // optional device pos0 for CUDA Graph capture
+    const int* __restrict__ pos_ptr,     // optional device [pos0, active_t, rope_delta]
+    int rope_delta,
+    const int* __restrict__ mrope_pos,   // optional [T, 3] i32 (T, H, W)
     int max_ctx,
     float theta,
     float eps
 ) {
-    if (pos_ptr) pos0 = *pos_ptr;
+    if (pos_ptr) {
+        pos0 = pos_ptr[0];
+        rope_delta = pos_ptr[2];
+    }
+    const int rope_pos0 = pos0 + rope_delta;
     __shared__ float sh[4];
     __shared__ float rot_sh[QSA_ROT];
     const int t = blockIdx.x;
@@ -395,6 +434,10 @@ extern "C" __global__ void qsa_indexer_prep_qk(
     if (h == 4) {
         if (pos < max_ctx) {
             idx_raw_k[(size_t)pos * QSA_IDX_HD + d] = __float2half_rn(src[d]);
+            if (block_mrope && (pos & 3) == 0 && d < 3) {
+                block_mrope[(size_t)(pos >> 2) * 3 + d] =
+                    mrope_pos ? mrope_pos[(size_t)t * 3 + d] : (rope_pos0 + t);
+            }
         }
         return;
     }
@@ -410,8 +453,9 @@ extern "C" __global__ void qsa_indexer_prep_qk(
     __syncthreads();
     if (d < QSA_ROT) {
         const int pair = d & (QSA_ROT_HALF - 1);
+        const int rpos = qsa_mrope_pos(t, pair, rope_pos0, mrope_pos);
         float c, s;
-        qsa_rope_sincos(pos, pair, theta, c, s);
+        qsa_rope_sincos(rpos, pair, theta, c, s);
         y = (d < QSA_ROT_HALF)
             ? (rot_sh[pair] * c - rot_sh[pair + QSA_ROT_HALF] * s)
             : (rot_sh[pair + QSA_ROT_HALF] * c + rot_sh[pair] * s);
@@ -420,14 +464,16 @@ extern "C" __global__ void qsa_indexer_prep_qk(
 }
 
 // Indexer Step 2: Pool every newly completed 4-token block `b in [b_start .. b_end)`:
-//   mean(idx_raw_k[4b..4b+3]) -> RMSNorm(1+k_lnw) -> 64-dim RoPE at `4*b` -> `idx_pooled_k[b]` (f16).
+//   mean(idx_raw_k[4b..4b+3]) -> RMSNorm(1+k_lnw) -> 64-dim RoPE/M-RoPE at block start `4*b` -> `idx_pooled_k[b]` (f16).
 // grid (b_end - b_start), block 128
 extern "C" __global__ void qsa_indexer_pool_blocks(
     const __half* __restrict__ idx_raw_k, // [max_ctx, 128] f16
     const uint16_t* __restrict__ k_lnw,   // [128] bf16
     __half* __restrict__ idx_pooled_k,    // [max_blocks, 128] f16
+    const int* __restrict__ block_mrope,  // optional [max_blocks, 3] i32
     int b_start,
-    const int* __restrict__ pos_ptr,      // optional device pos0 for CUDA Graph capture
+    const int* __restrict__ pos_ptr,      // optional device [pos0, active_t, rope_delta]
+    int rope_delta,
     int T_graph,                          // used only when pos_ptr != nullptr
     float theta,
     float eps
@@ -436,7 +482,8 @@ extern "C" __global__ void qsa_indexer_pool_blocks(
     __shared__ float rot_sh[QSA_ROT];
     int b;
     if (pos_ptr) {
-        const int gp0 = *pos_ptr;
+        const int gp0 = pos_ptr[0];
+        rope_delta = pos_ptr[2];
         const int bs = gp0 / QSA_POOL;
         const int be = (gp0 + T_graph) / QSA_POOL;
         b = bs + (int)blockIdx.x;
@@ -464,8 +511,11 @@ extern "C" __global__ void qsa_indexer_pool_blocks(
     __syncthreads();
     if (d < QSA_ROT) {
         const int pair = d & (QSA_ROT_HALF - 1);
+        const int rpos = block_mrope
+            ? qsa_mrope_pos(b, pair, 0, block_mrope)
+            : (p0 + rope_delta);
         float c, s;
-        qsa_rope_sincos(p0, pair, theta, c, s);
+        qsa_rope_sincos(rpos, pair, theta, c, s);
         y = (d < QSA_ROT_HALF)
             ? (rot_sh[pair] * c - rot_sh[pair + QSA_ROT_HALF] * s)
             : (rot_sh[pair + QSA_ROT_HALF] * c + rot_sh[pair] * s);

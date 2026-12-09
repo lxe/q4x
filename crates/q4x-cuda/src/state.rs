@@ -131,9 +131,14 @@ pub struct RollbackTable {
 
 pub struct ModelState {
     pub pos: usize,
+    /// Post-image 3D M-RoPE offset (`rope_pos = pos + rope_delta`) for 1D text decode/prefill.
+    pub rope_delta: i32,
     pub max_ctx: usize,
     pub kv_mode: KvMode,
     pub token_history: Vec<u32>,
+    /// Per-4-token-block group-start 3D M-RoPE `(T, H, W)` coords `[max_ctx / 4, 3]` i32 for QSA Indexer.
+    pub idx_block_mrope_g0: Buf,
+    pub idx_block_mrope_g1: Option<Buf>,
     /// Layer-1 PLE dilated conv history `[8192, 9]` FP32 + spec snapshot `[MAXT, 8192, 9]`
     pub ple_hist: Buf,
     pub ple_hsnap: Buf,
@@ -192,6 +197,19 @@ impl ModelState {
         let sc_bytes = kv_mode.scale_bytes_for(max_ctx).max(16);
         let raw_k_bytes = max_ctx * QSA_IDX_HD * 2;
         let pool_k_bytes = (max_ctx / QSA_POOL).max(1) * QSA_IDX_HD * 2;
+        let block_mrope_bytes = (max_ctx / QSA_POOL).max(1) * 3 * 4;
+        let idx_block_mrope_g0 = gpu0.alloc_zeroed(block_mrope_bytes)?;
+        let has_g1_qsa = layer_dense_gpu
+            .iter()
+            .zip(is_full_attn.iter())
+            .any(|(&gidx, &full)| gidx == 1 && full);
+        let idx_block_mrope_g1 = if has_g1_qsa {
+            Some(gpu1.expect("gpu1 required for pp2 state").alloc_zeroed(block_mrope_bytes)?)
+        } else {
+            None
+        };
+        kv_vram_bytes += idx_block_mrope_g0.bytes
+            + idx_block_mrope_g1.as_ref().map_or(0, |b| b.bytes);
 
         for (l, (&gidx, &full)) in layer_dense_gpu.iter().zip(is_full_attn.iter()).enumerate() {
             let g = pick_gpu(gidx);
@@ -361,9 +379,12 @@ impl ModelState {
 
         Ok(Self {
             pos: 0,
+            rope_delta: 0,
             max_ctx,
             kv_mode,
             token_history: Vec::with_capacity(4096),
+            idx_block_mrope_g0,
+            idx_block_mrope_g1,
             ple_hist,
             ple_hsnap,
             gdn,
@@ -377,6 +398,15 @@ impl ModelState {
             rb_g1,
             kv_vram_bytes,
         })
+    }
+
+    #[inline]
+    pub fn idx_block_mrope_ptr(&self, gpu_idx: usize) -> u64 {
+        if gpu_idx == 1 {
+            self.idx_block_mrope_g1.as_ref().map_or(0, |b| b.ptr)
+        } else {
+            self.idx_block_mrope_g0.ptr
+        }
     }
 
     #[inline]
@@ -399,6 +429,7 @@ impl ModelState {
 
     pub fn reset(&mut self, gpu0: &Gpu, gpu1: Option<&Gpu>) -> Result<()> {
         self.pos = 0;
+        self.rope_delta = 0;
         self.mtp_kv_pos = 0;
         self.token_history.clear();
         gpu0.memset(self.ple_hist.ptr, self.ple_hist.bytes)?;
@@ -651,6 +682,17 @@ impl ModelState {
             }
         }
 
+        // 5. Append post-image M-RoPE delta + block M-RoPE table when non-zero.
+        if self.rope_delta != 0 {
+            let m_blk_bytes = (pos / QSA_POOL) * 3 * 4;
+            qsa_buf.extend_from_slice(b"MRPD");
+            qsa_buf.extend_from_slice(&self.rope_delta.to_le_bytes());
+            qsa_buf.extend_from_slice(&(m_blk_bytes as u64).to_le_bytes());
+            if m_blk_bytes > 0 {
+                qsa_buf.extend_from_slice(&gpu0.download::<u8>(self.idx_block_mrope_g0.ptr, m_blk_bytes)?);
+            }
+        }
+
         Ok(EngineSnapshot {
             pos,
             gdn_state: gdn_buf,
@@ -825,8 +867,23 @@ impl ModelState {
                     }
                     if has_ls != 0 && ls_bytes > 0 {
                         restored_mtp_streams = Some(q[qc..qc + ls_bytes].to_vec());
+                        qc += ls_bytes;
                     }
                     self.mtp_kv_pos = mpos.min(pos);
+                }
+            }
+        }
+        self.rope_delta = 0;
+        if qc + 16 <= q.len() && &q[qc..qc + 4] == b"MRPD" {
+            qc += 4;
+            self.rope_delta = i32::from_le_bytes(q[qc..qc + 4].try_into().unwrap());
+            qc += 4;
+            let m_blk_bytes = u64::from_le_bytes(q[qc..qc + 8].try_into().unwrap()) as usize;
+            qc += 8;
+            if m_blk_bytes > 0 && qc + m_blk_bytes <= q.len() {
+                gpu0.htod_sync(self.idx_block_mrope_g0.ptr, &q[qc..qc + m_blk_bytes])?;
+                if let (Some(g1), Some(b1)) = (gpu1, &self.idx_block_mrope_g1) {
+                    g1.htod_sync(b1.ptr, &q[qc..qc + m_blk_bytes])?;
                 }
             }
         }
