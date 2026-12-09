@@ -271,6 +271,12 @@ enum Cmd {
         /// Limit evaluation to first N sequences.
         #[arg(long)]
         max_seqs: Option<usize>,
+        /// Optional runtime `lm_head` overlay (`<name>=<path>`).
+        #[arg(long = "lm-head-overlay")]
+        eval_lm_head_overlay: Option<String>,
+        /// Optional runtime writer-projection overlay (`<name>=<path>[:<scale>]`).
+        #[arg(long = "writer-overlay")]
+        eval_writer_overlay: Option<String>,
         /// Run with deterministic MockEngine (for local verification).
         #[arg(long)]
         mock: bool,
@@ -728,6 +734,8 @@ async fn main() -> Result<()> {
             teacher,
             per_pos,
             max_seqs,
+            eval_lm_head_overlay,
+            eval_writer_overlay,
             mock,
         } => {
             if mock {
@@ -791,18 +799,38 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
-                        lm_head_overlays: Vec::new(),
-                        writer_overlays: Vec::new(),
+                        lm_head_overlays: eval_lm_head_overlay
+                            .as_deref()
+                            .map(q4x_server::cuda_adapter::parse_lm_head_overlay_spec)
+                            .transpose()?
+                            .into_iter()
+                            .collect(),
+                        writer_overlays: eval_writer_overlay
+                            .as_deref()
+                            .map(q4x_server::cuda_adapter::parse_writer_overlay_spec)
+                            .transpose()?
+                            .into_iter()
+                            .collect(),
                         tokenizer: None,
                         burst_edit: false,
                     };
+                    let act_lm = opts.lm_head_overlays.first().map(|s| s.name.clone());
+                    let act_wr = opts.writer_overlays.first().map(|s| (s.name.clone(), s.default_scale));
                     let mut eng = CudaEngine::load(opts)?;
+                    if act_lm.is_some() || act_wr.is_some() {
+                        use q4x_server::engine::InferenceEngine;
+                        eng.set_overlays(
+                            act_lm.as_deref(),
+                            act_wr.as_ref().map(|(n, _)| n.as_str()),
+                            act_wr.as_ref().map(|(_, s)| *s),
+                        )?;
+                    }
                     let report = run_eval(&mut eng, &eval_set, per_pos.as_deref(), max_seqs)?;
                     println!("{}", serde_json::to_string_pretty(&report)?);
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs);
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_lm_head_overlay, eval_writer_overlay);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );

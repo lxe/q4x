@@ -42,17 +42,22 @@ __device__ __forceinline__ void q8_emit_warp(float v, int8_t* __restrict__ xq, f
 }
 
 __device__ __forceinline__ float block_sum(float v, float* sh) {
+    // Use `volatile` shared accesses to work around an NVCC 13.5 / PTXAS codegen bug where
+    // store-to-load forwarding splits `if (tid == 0) sh[0] = v; __syncthreads(); out = sh[0];`
+    // into `@P0 LDS [RZ]` hoisted BEFORE `@!P0 STS [RZ]` and BEFORE `BAR.SYNC` inside loops
+    // (which corrupted writer-projection overlays for threads 1..255).
+    volatile float* vsh = sh;
     const int lane = threadIdx.x & 31;
     const int warp = threadIdx.x >> 5;
     const int nwarps = (blockDim.x + 31) >> 5;
     v = warp_sum(v);
-    if (lane == 0) sh[warp] = v;
+    if (lane == 0) vsh[warp] = v;
     __syncthreads();
-    v = (threadIdx.x < nwarps) ? sh[threadIdx.x] : 0.0f;
+    v = (threadIdx.x < nwarps) ? vsh[threadIdx.x] : 0.0f;
     if (warp == 0) v = warp_sum(v);
-    if (threadIdx.x == 0) sh[0] = v;
+    if (threadIdx.x == 0) vsh[0] = v;
     __syncthreads();
-    const float out = sh[0];
+    const float out = vsh[0];
     __syncthreads();
     return out;
 }
