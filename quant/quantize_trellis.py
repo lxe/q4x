@@ -144,7 +144,7 @@ def avg_plan_bpw(plan: List[Tuple[float, float]]) -> float:
 
 def load_layer_hessians(
     hess_path: str,
-    alpha_shrink: float = 32.0,
+    alpha_shrink: float = 256.0,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Load per-layer Hessians with empirical-Bayes shrinkage toward layer-shared covariance.
 
@@ -243,7 +243,7 @@ def quantize_experts_trellis(
     H_3d: Optional[torch.Tensor],
     bpw: float,
     devices: List[torch.device],
-    sigma_reg: float = 0.025,
+    sigma_reg: float = 0.5,
     batch_size: int = 32,
     codebook: str = "mul1",
     return_dequant: bool = False,
@@ -264,6 +264,17 @@ def quantize_experts_trellis(
     k2 = int(round(bpw * 2))
     assert abs(k2 / 2.0 - bpw) < 1e-6
     dev0 = devices[0]
+    # IMPORTANT: Passing multiple devices into a single exllamav3 `quantize_exl3_batch`
+    # call triggers a nondeterministic race in `ldlq_batched` (corrupting experts to
+    # 0.31-1.29 rel-L2). Always pin each call to a single GPU; for multi-GPU throughput,
+    # run independent processes with CUDA_VISIBLE_DEVICES=0/1 and `--layer-range`.
+    if len(devices) > 1:
+        print(
+            f"[quant_trellis] WARNING: pinning quantize_exl3_batch to single device {dev0} "
+            f"(multi-GPU ldlq_batched race guard; use --layer-range across processes for 2-GPU)",
+            flush=True,
+        )
+    single_dev = [dev0]
 
     trellis_all = torch.empty((E, K // 16, N // 16, 8 * k2), dtype=torch.int16)
     suh_all = torch.empty((E, K), dtype=torch.float16)
@@ -310,7 +321,7 @@ def quantize_experts_trellis(
                 "K": k_val,
                 "seed": 1000 + i,
                 "apply_out_scales": None,
-                "devices": devices,
+                "devices": single_dev,
                 "mcg": use_mcg,
                 "mul1": use_mul1,
                 "sigma_reg": sigma_reg,
@@ -477,9 +488,10 @@ def quantize_and_pack_model(
     lm_head_bf16: bool = False,
     hc_q8: bool = False,
     mtp_bpw: float = 5.0,
-    sigma_reg: float = 0.025,
-    alpha_shrink: float = 32.0,
+    sigma_reg: float = 0.5,
+    alpha_shrink: float = 256.0,
     codebook: str = "mul1",
+    layer_range: Optional[Tuple[int, int]] = None,
 ) -> Dict[str, Any]:
     """Quantize all 40 layers + MTP experts to EXL3/Trellis and assemble final Q4X v1 checkpoint."""
     t0 = time.time()
@@ -493,18 +505,20 @@ def quantize_and_pack_model(
     num_layers = int(config["text_config"]["num_hidden_layers"])
     plan = get_bit_plan(plan_name, num_layers)
     avg_bpw = avg_plan_bpw(plan)
+    l_start, l_end = layer_range if layer_range is not None else (0, num_layers)
     print(
         f"[quant_trellis] plan={plan_name} (avg_expert_bpw={avg_bpw:.3f}, codebook={codebook}, "
-        f"sigma_reg={sigma_reg}, devices={[str(d) for d in devices]})",
+        f"alpha_shrink={alpha_shrink}, sigma_reg={sigma_reg}, layers={l_start}..{l_end}, "
+        f"devices={[str(d) for d in devices]})",
         flush=True,
     )
 
     name_to_shard, shapes = discover_source_tensors(src_dir)
 
-    # Step 1: Quantize all 40 layers' routed experts (+ MTP experts) into per-(layer,role,k2) cached safetensors
+    # Step 1: Quantize routed experts (+ MTP experts) into per-(layer,role,k2) cached safetensors
     # (shared with ablate.py so ANY plan reuses already-quantized layer tiles with ZERO duplicate work!)
     layer_stats: List[Dict[str, Any]] = []
-    for l in range(num_layers):
+    for l in range(l_start, l_end):
         k_gu, k_dn = plan[l]
         k2_gu, k2_dn = int(round(k_gu * 2)), int(round(k_dn * 2))
         gu_path = os.path.join(cache_dir, f"L{l:02d}_gu_k2_{k2_gu}.safetensors")
@@ -528,6 +542,7 @@ def quantize_and_pack_model(
             tr_gu, su_gu, sv_gu, st_gu, _ = quantize_experts_trellis(
                 W_gu, H1_eff, bpw=k_gu, devices=devices, sigma_reg=sigma_reg, batch_size=32, codebook=codebook
             )
+            assert st_gu["mean_proxy"] < 0.005 and st_gu["max_proxy"] < 0.03, f"Corrupt L{l:02d} gu tiles: {st_gu}"
             save_file(
                 {"trellis": tr_gu.contiguous(), "suh": su_gu.contiguous(), "svh": sv_gu.contiguous()},
                 gu_path + ".tmp",
@@ -545,6 +560,7 @@ def quantize_and_pack_model(
             tr_dn, su_dn, sv_dn, st_dn, _ = quantize_experts_trellis(
                 W_dn, H2_eff, bpw=k_dn, devices=devices, sigma_reg=sigma_reg, batch_size=64, codebook=codebook
             )
+            assert st_dn["mean_proxy"] < 0.005 and st_dn["max_proxy"] < 0.03, f"Corrupt L{l:02d} dn tiles: {st_dn}"
             save_file(
                 {"trellis": tr_dn.contiguous(), "suh": su_dn.contiguous(), "svh": sv_dn.contiguous()},
                 dn_path + ".tmp",
@@ -562,6 +578,10 @@ def quantize_and_pack_model(
             f"dn={k_dn:.1f}bpw (proxy={st_dn.get('mean_proxy', -1):.5f}) in {st_l['total_s']}s",
             flush=True,
         )
+
+    if layer_range is not None:
+        print(f"[quant_trellis] Layer range {l_start}..{l_end} cached in {time.time()-t0:.1f}s (skipping pack).", flush=True)
+        return {"layers": layer_stats, "elapsed_s": round(time.time() - t0, 2)}
 
     # Quantize MTP routed experts (1 layer, H=I fallback since optional speculative head)
     k2_mtp = int(round(mtp_bpw * 2))
@@ -669,6 +689,7 @@ def quantize_and_pack_model(
             "avg_expert_bpw": round(avg_bpw, 4),
             "codebook": codebook,
             "sigma_reg": sigma_reg,
+            "alpha_shrink": alpha_shrink,
             "dense_bf16": dense_bf16,
             "lm_head_bf16": lm_head_bf16,
             "packer": "quant/quantize_trellis.py",
@@ -724,18 +745,20 @@ def main() -> None:
     ap.add_argument("--hess-dir", default="~/ai/qwen4/quants/hessians")
     ap.add_argument("--cache-dir", default="~/ai/qwen4/quants/trellis_tiles")
     ap.add_argument("--out", default="~/ai/qwen4/quants/qwen4-best.q4x")
-    ap.add_argument("--plan", default="trellis_backhalf_5.1")
-    ap.add_argument("--devices", default="cuda:0,cuda:1")
+    ap.add_argument("--plan", default="trellis_backhalf_int5.2")
+    ap.add_argument("--devices", default="cuda:0")
     ap.add_argument("--dense-bf16", action="store_true")
     ap.add_argument("--lm-head-bf16", action="store_true")
     ap.add_argument("--hc-q8", action="store_true")
     ap.add_argument("--mtp-bpw", type=float, default=5.0)
-    ap.add_argument("--sigma-reg", type=float, default=0.025)
-    ap.add_argument("--alpha-shrink", type=float, default=32.0)
+    ap.add_argument("--sigma-reg", type=float, default=0.5)
+    ap.add_argument("--alpha-shrink", type=float, default=256.0)
     ap.add_argument("--codebook", default="mul1", choices=["mul1", "mcg"])
+    ap.add_argument("--layer-range", default=None, help="Optional START,END (e.g. 0,20) to quantize tiles only without packing")
     args = ap.parse_args()
 
     devs = [torch.device(d.strip()) for d in args.devices.split(",") if d.strip()]
+    lrange = tuple(int(x) for x in args.layer_range.split(",")) if args.layer_range else None
     quantize_and_pack_model(
         src_dir=args.src,
         hess_dir=args.hess_dir,
@@ -750,6 +773,7 @@ def main() -> None:
         sigma_reg=args.sigma_reg,
         alpha_shrink=args.alpha_shrink,
         codebook=args.codebook,
+        layer_range=lrange,
     )
 
 

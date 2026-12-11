@@ -17,7 +17,7 @@ Cross-referencing official `Qwen/Qwen4-35B-A3B-FP8`, `RadixArk/Qwen4-35B-A3B-NVF
    - Unsloth's Dynamic 3.1 GGUF headers and our own Hessian proxy-error measurements both revealed two strong structural gradients in Qwen4-35B-A3B:
      - **`down_proj` has ~4× higher quantization error than `gate_up_proj`** at equal bit-width.
      - **Back-half layers (L16–39) are monotonically more sensitive than front-half layers (L0–15).**
-   - **Per-Expert Hessians (`H1[e]`):** Collecting per-expert Hessians with shrinkage (`α=32` toward layer-shared `H1_shared`) over 65,536 diverse calibration tokens cut H-weighted quantization error by **2.50×** compared to layer-shared Hessians.
+   - **Per-Expert Hessians (`H1[e]`):** Collecting per-expert Hessians with empirical-Bayes shrinkage (`α=256` toward layer-shared `H1_shared`, `sigma_reg=0.5` diagonal damping — upgraded in `qwen4-best-v2.q4x` from `α=32, sigma_reg=0.025` to eliminate Marchenko-Pastur `N≈D=2048` overfitting on ~2,048 hits/expert, cutting out-of-domain layer error by `9.4–18.2%` and closing 61% of the Prose+Long KL gap to `Q8_0` at zero speed cost). Always run `exllamav3` `quantize_exl3_batch` pinned to a single GPU per process (`--layer-range` across independent `CUDA_VISIBLE_DEVICES=0/1` workers for 2-GPU speed) to avoid an `exllamav3` multi-GPU `ldlq_batched` race.
    - **Winning `trellis_backhalf_int5.2` plan (`qwen4-best.q4x`):**
      - `gate_up_proj`: `5.0 bpw` (`k2=10`) across L0–39
      - `down_proj`: `5.0 bpw` (`k2=10`) on L0–15, **`6.0 bpw` (`k2=12`) on L16–39**
@@ -34,9 +34,10 @@ Evaluated against exact BF16 teacher top-256 log-probs (`teacher_eval.bin`, **7,
 |---|---:|---:|---:|---:|---:|---:|---:|---:|
 | BF16 Teacher (`Qwen/Qwen4-35B-A3B`) | 16.00 | 70.78 GB | — | — | `0.00000` | 100.00% | `0.00000` | 100.00% |
 | `qwen4-q8.q4x` (Profile A, Q8_0, PyTorch ref) | 8.50 | 38.03 GB | 8.37 GB | ~727K | `0.01637` | 96.66% | `0.13258` | 92.42% |
-| `qwen4-q8.q4x` (**live `q4x-cuda`**, `kv=int8`) | 8.50 | 38.03 GB | 8.37 GB | ~727K | **`0.01680`** | — | `0.13997` | 91.67% |
-| **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, PyTorch ref) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.01941`** | **95.91%** | **`0.14785`** | **91.56%** |
-| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`, BF16 PLE) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02049`** | **95.88%** | **`0.14987`** | **91.13%** |
+| `qwen4-q8.q4x` (**live `q4x-cuda`**, `kv=int8`, FP32 GDN) | 8.50 | 38.03 GB | 8.37 GB | ~727K | **`0.01780`** | **96.18%** | `0.12579` | 91.47% |
+| **`qwen4-best-v2.q4x`** (`trellis_backhalf_int5.2`, `α=256, σ=0.5`, **live `q4x-cuda`**, `kv=int8`, FP32 GDN) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.01892`** | **95.52%** | **`0.12779`** | **91.05%** |
+| **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, `α=32, σ=0.025`, PyTorch ref) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | `0.01941` | `95.91%` | `0.14785` | `91.56%` |
+| **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`, FP32 GDN) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | `0.02064` | `95.79%` | `0.12854` | `91.01%` |
 | **`amalgam-pleq8.q4x`** (**live `q4x-cuda`**, `kv=int8`, **`Q8_0` PLE**, `48.7 GB` total) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.02044`** | **95.34%** | **`0.15680`** | **90.91%** |
 | **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=nvfp4`) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+ (`~6.4 GB` KV)** | **`0.02431`** | **95.40%** | `0.19481` | `89.77%` |
 | `trellis_5.0` (uniform 5.0 bpw) | 5.00 | 23.69 GB | 22.71 GB | 1M+ | `0.02017` | 96.03% | `0.15704` | 91.35% |
