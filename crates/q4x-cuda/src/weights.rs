@@ -873,6 +873,9 @@ pub struct ModelWeights {
     /// Optional calibrated 40K draft vocabulary token IDs uploaded to GPU0 (`[n_draft] i32`)
     pub draft_vocab_ids: Option<Vec<u32>>,
     pub draft_vocab_dev: Option<Buf>,
+    /// Contiguous 40K BF16 draft-vocab embeddings on GPU0 (`[n_draft, 2048]` bf16, ~156 MiB) for
+    /// 0-sync in-graph multi-step stochastic MTP draft chaining!
+    pub draft_embed_bf16: Option<Buf>,
     pub mtp: Option<MtpWeights>,
     pub dflash2: Option<DFlash2Weights>,
     pub loop_adapter: Option<LoopAdapterWeights>,
@@ -1781,16 +1784,64 @@ impl ModelWeights {
                 let cols = tm.shape[1];
                 if tm.dtype == DType::Q8_0 && cols == 2048 {
                     let row_bytes_q8 = (cols / 32) * 34;
-                    // Build contiguous 40K draft head on GPU0 if draft_vocab_ids is present
+                    // Build contiguous 40K draft head on GPU0 if draft_vocab_ids is present.
+                    // For MTP-only serving (no DFlash2), quantize the draft head to symmetric INT4_G128
+                    // (43 MB vs 87 MB Q8_0 -> 2x less draft LM-head DRAM traffic across K=5 MTP steps,
+                    // 100% lossless target distribution via exact rejection sampling against 8-bit Q80P!).
+                    let use_int4_draft_head = opts.dflash2_path.is_none()
+                        && std::env::var("Q4X_DRAFT_HEAD_Q8")
+                            .map_or(true, |v| v != "1" && !v.eq_ignore_ascii_case("true"));
                     let draft_head = if let Some(ids) = &draft_vocab_ids {
                         let nv = ids.len();
-                        let mut sub_raw = vec![0u8; nv * row_bytes_q8];
-                        for (i, &tok) in ids.iter().enumerate() {
-                            let r = tok as usize;
-                            sub_raw[i * row_bytes_q8..(i + 1) * row_bytes_q8]
-                                .copy_from_slice(&bytes[r * row_bytes_q8..(r + 1) * row_bytes_q8]);
+                        if use_int4_draft_head && cols % 128 == 0 {
+                            let ng = cols / 128;
+                            let mut qweight = vec![0u8; nv * (cols / 2)];
+                            let mut scales = vec![0u16; nv * ng];
+                            for (i, &tok) in ids.iter().enumerate() {
+                                let row_raw = &bytes[(tok as usize) * row_bytes_q8..(tok as usize + 1) * row_bytes_q8];
+                                let qw_row = &mut qweight[i * (cols / 2)..(i + 1) * (cols / 2)];
+                                let sc_row = &mut scales[i * ng..(i + 1) * ng];
+                                for g in 0..ng {
+                                    // 128 elements = 4 consecutive Q8_0 blocks of 34 bytes (2B f16 scale + 32B i8)
+                                    let mut vals = [0.0f32; 128];
+                                    let mut amax = 0.0f32;
+                                    for b in 0..4 {
+                                        let blk = &row_raw[(g * 4 + b) * 34..(g * 4 + b + 1) * 34];
+                                        let d = half::f16::from_le_bytes([blk[0], blk[1]]).to_f32();
+                                        for k in 0..32 {
+                                            let v = (blk[2 + k] as i8 as f32) * d;
+                                            vals[b * 32 + k] = v;
+                                            amax = amax.max(v.abs());
+                                        }
+                                    }
+                                    let s = if amax > 0.0 { amax / 7.0 } else { 0.0 };
+                                    let s_f16 = half::f16::from_f32(s);
+                                    sc_row[g] = s_f16.to_bits();
+                                    let inv = if s_f16.to_f32() > 0.0 { 1.0 / s_f16.to_f32() } else { 0.0 };
+                                    let qw_grp = &mut qw_row[g * 64..(g + 1) * 64];
+                                    for j in 0..64 {
+                                        let q0 = ((vals[2 * j] * inv).round() as i32 + 8).clamp(1, 15) as u8;
+                                        let q1 = ((vals[2 * j + 1] * inv).round() as i32 + 8).clamp(1, 15) as u8;
+                                        qw_grp[j] = (q0 & 0x0f) | ((q1 & 0x0f) << 4);
+                                    }
+                                }
+                            }
+                            Some(WeightMat::Int4G128 {
+                                qweight: gpu0.upload(&qweight)?,
+                                scales: gpu0.upload(&scales)?,
+                                zeros: None,
+                                rows: nv,
+                                cols,
+                            })
+                        } else {
+                            let mut sub_raw = vec![0u8; nv * row_bytes_q8];
+                            for (i, &tok) in ids.iter().enumerate() {
+                                let r = tok as usize;
+                                sub_raw[i * row_bytes_q8..(i + 1) * row_bytes_q8]
+                                    .copy_from_slice(&bytes[r * row_bytes_q8..(r + 1) * row_bytes_q8]);
+                            }
+                            Some(upload_mat_bytes(gpu0, repack0, tm, &sub_raw, nv, cols)?)
                         }
-                        Some(upload_mat_bytes(gpu0, repack0, tm, &sub_raw, nv, cols)?)
                     } else {
                         None
                     };
@@ -1997,6 +2048,17 @@ impl ModelWeights {
         };
         HostEmbedPle::maybe_prewarm_ram(&host);
         let ple_prefetch = PlePrefetcher::spawn(Arc::clone(&host));
+        let draft_embed_bf16 = if mtp.is_some() {
+            if let Some(ids) = &draft_vocab_ids {
+                let mut emb = vec![0u16; ids.len() * 2048];
+                host.gather_embed_bf16_into(ids, &mut emb)?;
+                Some(gpu0.upload(&emb)?)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
 
         let (free0_after, _) = gpu0.mem_info()?;
         let free1_after = match gpu1 {
@@ -2015,6 +2077,7 @@ impl ModelWeights {
             lm_head_overlays,
             draft_vocab_ids,
             draft_vocab_dev,
+            draft_embed_bf16,
             mtp,
             dflash2,
             loop_adapter,

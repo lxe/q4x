@@ -276,9 +276,9 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16(
     const float* __restrict__ b_proj,     // [T, 32] f32
     const uint16_t* __restrict__ A_log,   // [32] bf16
     const uint16_t* __restrict__ dt_bias, // [32] bf16
-    __half* __restrict__ S,               // [32, 128, 128] f16 (`S[hv][dv][dk]`, in/out)
+    float* __restrict__ S,                // [32, 128, 128] f32 (`S[hv][dv][dk]`, in/out)
     float* __restrict__ o_out,            // [T, 4096] f32
-    __half* __restrict__ snap_S,          // [T, 32, 128, 128] f16 or nullptr
+    float* __restrict__ snap_S,           // [T, 32, 128, 128] f32 or nullptr
     int T
 ) {
     const int hv = blockIdx.x;               // 0..31
@@ -296,21 +296,8 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16(
     const size_t off0 = (size_t)hv * head_stride + (size_t)dv0 * GDN_HD + dk0;
     const size_t off1 = off0 + GDN_HD;
 
-    auto load_f16x4 = [](const __half* p) -> float4 {
-        const uint2 u = *reinterpret_cast<const uint2*>(p);
-        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-        return make_float4(p0.x, p0.y, p1.x, p1.y);
-    };
-    auto pack_f16x4 = [](float4 v) -> uint2 {
-        const __half2 h0 = __floats2half2_rn(v.x, v.y);
-        const __half2 h1 = __floats2half2_rn(v.z, v.w);
-        return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                          *reinterpret_cast<const uint32_t*>(&h1));
-    };
-
-    float4 s0 = load_f16x4(S + off0);
-    float4 s1 = load_f16x4(S + off1);
+    float4 s0 = *reinterpret_cast<const float4*>(S + off0);
+    float4 s1 = *reinterpret_cast<const float4*>(S + off1);
 
     for (int t = 0; t < T; ++t) {
         const float* qkv_t = qkv_conv + (size_t)t * GDN_CONV_CH;
@@ -346,14 +333,14 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16(
         }
 
         if (snap_S && t + 1 < T) {
-            __half* sn = snap_S + (size_t)t * layer_stride;
-            st_global_cs_u2(sn + off0, pack_f16x4(s0));
-            st_global_cs_u2(sn + off1, pack_f16x4(s1));
+            float* sn = snap_S + (size_t)t * layer_stride;
+            *reinterpret_cast<float4*>(sn + off0) = s0;
+            *reinterpret_cast<float4*>(sn + off1) = s1;
         }
     }
 
-    *reinterpret_cast<uint2*>(S + off0) = pack_f16x4(s0);
-    *reinterpret_cast<uint2*>(S + off1) = pack_f16x4(s1);
+    *reinterpret_cast<float4*>(S + off0) = s0;
+    *reinterpret_cast<float4*>(S + off1) = s1;
 }
 
 // ReplaySSM Verify Recurrence (`save_spec_snap == true`, 4-dv/warp + SMEM-hoisted g/beta!):
@@ -368,7 +355,7 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16_replay_ve
     const float* __restrict__ b_proj,     // [T, 32] f32
     const uint16_t* __restrict__ A_log,   // [32] bf16
     const uint16_t* __restrict__ dt_bias, // [32] bf16
-    const __half* __restrict__ S,         // [32, 128, 128] f16 (READ-ONLY!)
+    const float* __restrict__ S,          // [32, 128, 128] f32 (READ-ONLY!)
     float* __restrict__ o_out,            // [T, 4096] f32
     float* __restrict__ replay_kvgb,      // [T, 6208] f32
     const int* __restrict__ active_t_dev, // optional [1] device active token count (VL1 cutoff, <= T)
@@ -399,17 +386,10 @@ extern "C" __global__ void __launch_bounds__(128, 6) gdn_recurrent_f16_replay_ve
     const size_t head_stride = (size_t)GDN_HD * GDN_HD;
     const size_t off0 = (size_t)hv * head_stride + (size_t)dv0 * GDN_HD + dk0;
 
-    auto load_f16x4 = [](const __half* p) -> float4 {
-        const uint2 u = *reinterpret_cast<const uint2*>(p);
-        const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-        const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-        return make_float4(p0.x, p0.y, p1.x, p1.y);
-    };
-
-    float4 s0 = load_f16x4(S + off0);
-    float4 s1 = load_f16x4(S + off0 + GDN_HD);
-    float4 s2 = load_f16x4(S + off0 + 2 * GDN_HD);
-    float4 s3 = load_f16x4(S + off0 + 3 * GDN_HD);
+    float4 s0 = *reinterpret_cast<const float4*>(S + off0);
+    float4 s1 = *reinterpret_cast<const float4*>(S + off0 + GDN_HD);
+    float4 s2 = *reinterpret_cast<const float4*>(S + off0 + 2 * GDN_HD);
+    float4 s3 = *reinterpret_cast<const float4*>(S + off0 + 3 * GDN_HD);
 
     for (int t = 0; t < eff_t; ++t) {
         const float* qkv_t = qkv_conv + (size_t)t * GDN_CONV_CH;
@@ -496,28 +476,15 @@ extern "C" __global__ void __launch_bounds__(128, 6) commit_gdn_ple_replay_batch
         const int dv0 = blk_dv * 16 + warp * 4;
         const int dk0 = lane * 4;
 
-        __half* S = reinterpret_cast<__half*>(gdn_s_dst[idx]);
+        float* S = reinterpret_cast<float*>(gdn_s_dst[idx]);
         const float* replay = reinterpret_cast<const float*>(gdn_replay[idx]);
         const size_t head_stride = (size_t)GDN_HD * GDN_HD;
         const size_t off0 = (size_t)hv * head_stride + (size_t)dv0 * GDN_HD + dk0;
 
-        auto load_f16x4 = [](const __half* p) -> float4 {
-            const uint2 u = *reinterpret_cast<const uint2*>(p);
-            const float2 p0 = __half22float2(*reinterpret_cast<const __half2*>(&u.x));
-            const float2 p1 = __half22float2(*reinterpret_cast<const __half2*>(&u.y));
-            return make_float4(p0.x, p0.y, p1.x, p1.y);
-        };
-        auto pack_f16x4 = [](float4 v) -> uint2 {
-            const __half2 h0 = __floats2half2_rn(v.x, v.y);
-            const __half2 h1 = __floats2half2_rn(v.z, v.w);
-            return make_uint2(*reinterpret_cast<const uint32_t*>(&h0),
-                              *reinterpret_cast<const uint32_t*>(&h1));
-        };
-
-        float4 s0 = load_f16x4(S + off0);
-        float4 s1 = load_f16x4(S + off0 + GDN_HD);
-        float4 s2 = load_f16x4(S + off0 + 2 * GDN_HD);
-        float4 s3 = load_f16x4(S + off0 + 3 * GDN_HD);
+        float4 s0 = *reinterpret_cast<const float4*>(S + off0);
+        float4 s1 = *reinterpret_cast<const float4*>(S + off0 + GDN_HD);
+        float4 s2 = *reinterpret_cast<const float4*>(S + off0 + 2 * GDN_HD);
+        float4 s3 = *reinterpret_cast<const float4*>(S + off0 + 3 * GDN_HD);
 
         for (int t = 0; t < n_keep; ++t) {
             const float* rb = replay + (size_t)t * GDN_REPLAY_STRIDE;
@@ -547,10 +514,10 @@ extern "C" __global__ void __launch_bounds__(128, 6) commit_gdn_ple_replay_batch
             s3.x = fmaf(kv.x, d3, s3.x); s3.y = fmaf(kv.y, d3, s3.y); s3.z = fmaf(kv.z, d3, s3.z); s3.w = fmaf(kv.w, d3, s3.w);
         }
 
-        *reinterpret_cast<uint2*>(S + off0)              = pack_f16x4(s0);
-        *reinterpret_cast<uint2*>(S + off0 + GDN_HD)     = pack_f16x4(s1);
-        *reinterpret_cast<uint2*>(S + off0 + 2 * GDN_HD) = pack_f16x4(s2);
-        *reinterpret_cast<uint2*>(S + off0 + 3 * GDN_HD) = pack_f16x4(s3);
+        *reinterpret_cast<float4*>(S + off0)              = s0;
+        *reinterpret_cast<float4*>(S + off0 + GDN_HD)     = s1;
+        *reinterpret_cast<float4*>(S + off0 + 2 * GDN_HD) = s2;
+        *reinterpret_cast<float4*>(S + off0 + 3 * GDN_HD) = s3;
         return;
     }
 
@@ -866,7 +833,7 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_prefill_wy_prep(
 extern "C" __global__ void __launch_bounds__(128, 2) gdn_prefill_wy_scan(
     const float* __restrict__ qkv_conv,   // [T, 8192] f32
     const GdnChunkWy* __restrict__ wy_buf,// [32, num_chunks]
-    __half* __restrict__ S,               // [32, 128, 128] f16 (`S[hv][dv][dk]`, in/out)
+    float* __restrict__ S,                // [32, 128, 128] f32 (`S[hv][dv][dk]`, in/out)
     float* __restrict__ o_out,            // [T, 4096] f32
     int T,
     int num_chunks
@@ -917,15 +884,15 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_prefill_wy_scan(
     const int k0 = w_k * 64;
     const size_t state_head_off = (size_t)hv * GDN_HD * GDN_HD;
 
-    // Load [16 x 64] FP16 state tile into FP32 registers `s[8][4]` ONCE!
+    // Load [16 x 64] FP32 state tile into FP32 registers `s[8][4]` ONCE!
     float s[8][4];
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int c_col = k0 + 8 * j + 2 * tig;
         const size_t r0 = state_head_off + (size_t)(j0 + v0 + gid) * GDN_HD + c_col;
         const size_t r1 = state_head_off + (size_t)(j0 + v0 + gid + 8) * GDN_HD + c_col;
-        const float2 f0 = __half22float2(*reinterpret_cast<const __half2*>(S + r0));
-        const float2 f1 = __half22float2(*reinterpret_cast<const __half2*>(S + r1));
+        const float2 f0 = *reinterpret_cast<const float2*>(S + r0);
+        const float2 f1 = *reinterpret_cast<const float2*>(S + r1);
         s[j][0] = f0.x; s[j][1] = f0.y; s[j][2] = f1.x; s[j][3] = f1.y;
     }
 
@@ -1138,19 +1105,19 @@ extern "C" __global__ void __launch_bounds__(128, 2) gdn_prefill_wy_scan(
         if (c + 1 < num_chunks) __syncthreads();
     }
 
-    // Store updated FP16 state tile ONCE back to HBM!
+    // Store updated FP32 state tile ONCE back to HBM!
 #pragma unroll
     for (int j = 0; j < 8; ++j) {
         const int c_col = k0 + 8 * j + 2 * tig;
         const size_t r0 = state_head_off + (size_t)(j0 + v0 + gid) * GDN_HD + c_col;
         const size_t r1 = state_head_off + (size_t)(j0 + v0 + gid + 8) * GDN_HD + c_col;
-        *reinterpret_cast<__half2*>(S + r0) = __floats2half2_rn(s[j][0], s[j][1]);
-        *reinterpret_cast<__half2*>(S + r1) = __floats2half2_rn(s[j][2], s[j][3]);
+        *reinterpret_cast<float2*>(S + r0) = make_float2(s[j][0], s[j][1]);
+        *reinterpret_cast<float2*>(S + r1) = make_float2(s[j][2], s[j][3]);
     }
 }
 
 // Single-Launch Vectorized Batched GDN + PLE Speculative Rollback (kills 61 cuMemcpyDtoDAsync calls!).
-// Copies all `n_gdn` layers' `s_f16` (1 MB each, 8 CTAs/layer) + `conv_hist` (96 KB each, 1 CTA/layer)
+// Copies all `n_gdn` layers' `S` (2 MB FP32 each, 8 CTAs/layer) + `conv_hist` (96 KB each, 1 CTA/layer)
 // + optional `ple_hist` (128 KB, 1 CTA) in ONE kernel launch at 100% 128-bit `uint4` D2D bandwidth!
 // grid (n_gdn * 9 + (ple_dst ? 1 : 0)), block 256
 extern "C" __global__ void __launch_bounds__(256) rollback_gdn_ple_batched(
@@ -1166,8 +1133,8 @@ extern "C" __global__ void __launch_bounds__(256) rollback_gdn_ple_batched(
 ) {
     const int bx = blockIdx.x;
     const int tid = threadIdx.x;
-    constexpr int S_VEC16 = (GDN_NV * GDN_HD * GDN_HD * 2) / 16;   // 65,536
-    constexpr int S_CHUNK = S_VEC16 / 8;                           // 8,192 per CTA
+    constexpr int S_VEC16 = (GDN_NV * GDN_HD * GDN_HD * 4) / 16;   // 131,072
+    constexpr int S_CHUNK = S_VEC16 / 8;                           // 16,384 per CTA
     constexpr int C_VEC16 = (GDN_CONV_HIST * GDN_CONV_CH * 4) / 16;// 6,144
 
     if (bx < n_gdn * 8) {

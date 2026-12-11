@@ -1353,6 +1353,109 @@ __device__ __forceinline__ void hc_up_mix_q8w_impl(
 Q4X_HC_UP_Q8W_KERNEL(hc_up_mix_q8w_mma_t8, 1)
 Q4X_HC_UP_Q8W_KERNEL(hc_up_mix_q8w_mma_t16, 2)
 
+// SM86 Grid-Filled Weight-Only Q8_0 Tensor Core `hc_up_mix` for `!emit_q8` (`T in 2..=16`):
+//   - Fixes SM86 grid underfill: `D / 16 = 128` CTAs across 82 SMs (0 idle SMs vs 18 idle at 64 CTAs!),
+//     4 warps (128 threads), 17 KB SMEM (half of 34 KB -> 2+ CTAs/SM co-resident!).
+// grid (D / 16, 1, 1), block 128. Requires LR == 256, HC == 4.
+template <int NT>
+__device__ __forceinline__ void hc_up_mix_q8w_16_impl(
+    const float* __restrict__ lo, const float* __restrict__ normed, const int8_t* __restrict__ w_qs,
+    const __half* __restrict__ w_d, float* __restrict__ mixed, float* __restrict__ post,
+    int T, int D, int HC
+) {
+    __shared__ __align__(16) int8_t s_w[4][16][272];    // 17 KB (reused as `sh_mix` after MMAs!)
+    __shared__ __align__(16) __half s_x[NT * 8][272];   // 4.25-8.5 KB
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..3 == HC stream `c`!
+    const int lane = tid & 31;
+    const int gid = lane >> 2;
+    const int tig = lane & 3;
+    const int c = warp;
+    const int d0 = blockIdx.x * 16;
+    const int r_base = c * D + d0;
+    const float inv_hc = 1.0f / (float)HC;
+
+#pragma unroll
+    for (int it = 0; it < 8; ++it) {
+        const int row = it * 2 + (lane >> 4);
+        const int col = (lane & 15) * 16;
+        cp_async16_cg(&s_w[warp][row][col], w_qs + (size_t)(r_base + row) * 256 + col);
+    }
+    cp_async_commit();
+
+    const size_t stride_s = (size_t)T * (256 + HC);
+    for (int idx = tid; idx < T * 256; idx += 128) {
+        const int t = idx >> 8;
+        const int r = idx & 255;
+        float sum = 0.0f;
+#pragma unroll
+        for (int sp = 0; sp < 8; ++sp) sum += lo[(size_t)sp * stride_s + idx];
+        s_x[t][r] = __float2half_rn(siluf(sum * inv_hc));
+    }
+    if (post && blockIdx.x == 0 && tid < T * HC) {
+        float sum = 0.0f;
+#pragma unroll
+        for (int sp = 0; sp < 8; ++sp) sum += lo[(size_t)sp * stride_s + (size_t)T * 256 + tid];
+        post[tid] = 2.0f * sigmoidf(sum * inv_hc);
+    }
+    cp_async_wait<0>();
+    __syncthreads();
+
+    const __half* xrow[NT];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t = n * 8 + gid;
+        xrow[n] = (t < T) ? &s_x[t][0] : nullptr;
+    }
+    uint2 x[NT][8][2];
+    q8w_load_x<NT>(xrow, x);
+    float f[NT][4];
+#pragma unroll
+    for (int n = 0; n < NT; ++n) f[n][0] = f[n][1] = f[n][2] = f[n][3] = 0.0f;
+    q8w_tile16_k256_f16<NT>(s_w[warp], x, w_d + (size_t)(r_base + gid) * 8,
+                            w_d + (size_t)(r_base + gid + 8) * 8, f);
+    __syncthreads();
+
+    float (*sh_mix)[16][NT * 8] = reinterpret_cast<float (*)[16][NT * 8]>(&s_w[0][0][0]); // [4][16][NT*8]
+    const int dl0 = d0 + gid;
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int t = n * 8 + tig * 2 + j;
+            if (t < T) {
+                const float* nr = normed + ((size_t)t * HC + c) * D;
+                sh_mix[c][gid][t]     = sigmoidf(f[n][j]) * nr[dl0];
+                sh_mix[c][gid + 8][t] = sigmoidf(f[n][2 + j]) * nr[dl0 + 8];
+            }
+        }
+    }
+    __syncthreads();
+
+    // 128 threads = 8 tokens x 16 dims in parallel!
+    const int t_base = tid >> 4; // 0..7
+    const int rr = tid & 15;     // 0..15
+#pragma unroll
+    for (int n = 0; n < NT; ++n) {
+        const int t = n * 8 + t_base;
+        if (t < T) {
+            const float sm = sh_mix[0][rr][t] + sh_mix[1][rr][t]
+                           + sh_mix[2][rr][t] + sh_mix[3][rr][t];
+            mixed[(size_t)t * D + d0 + rr] = sm * inv_hc;
+        }
+    }
+}
+
+#define Q4X_HC_UP_Q8W_16_KERNEL(NAME, NT)                                                              \
+    extern "C" __global__ void __launch_bounds__(128, 3) NAME(                                         \
+        const float* __restrict__ lo, const float* __restrict__ normed, const int8_t* __restrict__ w_qs, \
+        const __half* __restrict__ w_d, float* __restrict__ mixed, float* __restrict__ post,           \
+        int T, int D, int LR, int HC) {                                                                \
+        hc_up_mix_q8w_16_impl<NT>(lo, normed, w_qs, w_d, mixed, post, T, D, HC);                       \
+    }
+Q4X_HC_UP_Q8W_16_KERNEL(hc_up_mix_q8w_mma_16_t8, 1)
+Q4X_HC_UP_Q8W_16_KERNEL(hc_up_mix_q8w_mma_16_t16, 2)
+
 // Fused Prefill SM86 Weight-Only Q8_0 Tensor Core `hc_up_mix` (`T > 16`):
 //   - Eliminates `dequant_q8r_f16(w_up)`, `hc_up_out [T, 8192]` FP32 (134 MB/call!),
 //     `hc_normed [T, 8192]` FP32 (134 MB/call!), and `hc_apply_up_mix`!

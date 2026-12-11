@@ -190,7 +190,7 @@ impl ModelState {
         let mut qsa = Vec::with_capacity(layer_dense_gpu.len());
         let mut kv_vram_bytes = ple_hist.bytes;
 
-        let s_bytes = GDN_NV * GDN_HD * GDN_HD * 2;
+        let s_bytes = GDN_NV * GDN_HD * GDN_HD * 4;
         let replay_bytes = verify_cap * GDN_REPLAY_STRIDE * 4;
         let conv_bytes = GDN_CONV_HIST * GDN_CONV_CH * 4;
         let kv_bytes = kv_mode.kv_bytes_for(max_ctx);

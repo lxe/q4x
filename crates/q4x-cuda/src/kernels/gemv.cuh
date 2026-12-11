@@ -463,26 +463,27 @@ __device__ __forceinline__ void gemv_int4_g128_impl(
     for (int t = 0; t < MT; ++t) acc[t] = 0.0f;
 
     for (int i = lane * 16; i < K; i += 512) {
-        const uint2 raw = *(const uint2*)(wr + (i >> 1));
+        const uint2 raw = __ldg(reinterpret_cast<const uint2*>(wr + (i >> 1)));
         const uint8_t* b = reinterpret_cast<const uint8_t*>(&raw);
         const int g = i >> 7;
-        const float sc = __half2float(sr[g]);
-        const float zp = zr ? __half2float(zr[g]) : 8.0f;
+        const float sc = __half2float(__ldg(&sr[g]));
+        const float zp = zr ? __half2float(__ldg(&zr[g])) : 8.0f;
         float w[16];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            w[2 * j]     = ((float)(b[j] & 0x0f) - zp) * sc;
-            w[2 * j + 1] = ((float)(b[j] >> 4)   - zp) * sc;
+            w[2 * j]     = (float)(b[j] & 0x0f) - zp;
+            w[2 * j + 1] = (float)(b[j] >> 4)   - zp;
         }
 #pragma unroll
         for (int t = 0; t < MT; ++t) {
             if (t < T) {
                 const float4* xp = reinterpret_cast<const float4*>(x + (size_t)t * ldx + i);
-                float4 a = xp[0], bv = xp[1], c = xp[2], e = xp[3];
-                acc[t] += w[0] * a.x + w[1] * a.y + w[2] * a.z + w[3] * a.w
-                        + w[4] * bv.x + w[5] * bv.y + w[6] * bv.z + w[7] * bv.w
-                        + w[8] * c.x + w[9] * c.y + w[10] * c.z + w[11] * c.w
-                        + w[12] * e.x + w[13] * e.y + w[14] * e.z + w[15] * e.w;
+                float4 a = __ldg(&xp[0]), bv = __ldg(&xp[1]), c = __ldg(&xp[2]), e = __ldg(&xp[3]);
+                float sub = fmaf(w[0], a.x, fmaf(w[1], a.y, fmaf(w[2], a.z, w[3] * a.w)))
+                          + fmaf(w[4], bv.x, fmaf(w[5], bv.y, fmaf(w[6], bv.z, w[7] * bv.w)))
+                          + fmaf(w[8], c.x, fmaf(w[9], c.y, fmaf(w[10], c.z, w[11] * c.w)))
+                          + fmaf(w[12], e.x, fmaf(w[13], e.y, fmaf(w[14], e.z, w[15] * e.w)));
+                acc[t] = fmaf(sc, sub, acc[t]);
             }
         }
     }

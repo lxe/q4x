@@ -488,3 +488,20 @@ extern "C" __global__ void sampler_topk_p2(
         }
     }
 }
+
+// In-graph GPU MTP draft chaining: copies `draft_embed_bf16[samp_tok[step]]` (4 KB) into `embed_bf16`
+// and increments `pos_dev[0] += 1` so all `K` stochastic MTP steps run in ONE CUDA graph with 0 CPU syncs!
+// grid (1, 1, 1), block 256 (each thread copies 16 B = 8 BF16 -> 256 * 8 = 2048 dims in 1 transaction!)
+extern "C" __global__ void mtp_chain_next_embed(
+    const uint16_t* __restrict__ draft_embed_bf16, // [n_draft, 2048] bf16
+    const int* __restrict__ raw_tok_ptr,           // [1] raw draft vocab index (0..n_draft-1)
+    uint16_t* __restrict__ embed_bf16_out,         // [2048] bf16
+    int* __restrict__ pos_dev                      // [>= 3] i32: increments pos_dev[0] += 1
+) {
+    const int raw_id = *raw_tok_ptr;
+    const int tid = threadIdx.x;
+    const uint4* src = reinterpret_cast<const uint4*>(draft_embed_bf16 + (size_t)raw_id * 2048);
+    uint4* dst = reinterpret_cast<uint4*>(embed_bf16_out);
+    dst[tid] = __ldg(src + tid);
+    if (tid == 0) pos_dev[0] += 1;
+}

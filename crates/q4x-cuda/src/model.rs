@@ -187,6 +187,8 @@ struct Kernels {
     hc_down_inject_q8w_t1: Kernel,
     hc_up_mix_q8w_mma_t8: Kernel,
     hc_up_mix_q8w_mma_t16: Kernel,
+    hc_up_mix_q8w_mma_16_t8: Kernel,
+    hc_up_mix_q8w_mma_16_t16: Kernel,
     hc_up_mix_q8w_t1: Kernel,
     hc_up_mix_q8w_prefill: Kernel,
     hc_silu_post_split_f16: Kernel,
@@ -223,6 +225,7 @@ struct Kernels {
     qsa_indexer_score: Kernel,
     qsa_indexer_score_tc: Kernel,
     qsa_indexer_select: Kernel,
+    qsa_indexer_append_pos: Kernel,
     qsa_attn_splitkv: Kernel,
     qsa_attn_reduce_gate: Kernel,
     qsa_attn_prefill_mma: Kernel,
@@ -297,6 +300,7 @@ struct Kernels {
     sampler_argmax_conf_p2: Kernel,
     sampler_topk_p1: Kernel,
     sampler_topk_p2: Kernel,
+    mtp_chain_next_embed: Kernel,
     q80p_publish_x: Kernel,
     q80p_unpack_x: Kernel,
     q80p_prep_xmeta: Kernel,
@@ -356,6 +360,8 @@ impl Kernels {
             hc_down_inject_q8w_t1: g.kernel("hc_down_inject_q8w_t1")?,
             hc_up_mix_q8w_mma_t8: g.kernel("hc_up_mix_q8w_mma_t8")?,
             hc_up_mix_q8w_mma_t16: g.kernel("hc_up_mix_q8w_mma_t16")?,
+            hc_up_mix_q8w_mma_16_t8: g.kernel("hc_up_mix_q8w_mma_16_t8")?,
+            hc_up_mix_q8w_mma_16_t16: g.kernel("hc_up_mix_q8w_mma_16_t16")?,
             hc_up_mix_q8w_t1: g.kernel("hc_up_mix_q8w_t1")?,
             hc_up_mix_q8w_prefill: g.kernel("hc_up_mix_q8w_prefill")?,
             hc_silu_post_split_f16: g.kernel("hc_silu_post_split_f16")?,
@@ -392,6 +398,7 @@ impl Kernels {
             qsa_indexer_score: g.kernel("qsa_indexer_score")?,
             qsa_indexer_score_tc: g.kernel("qsa_indexer_score_tc")?,
             qsa_indexer_select: g.kernel("qsa_indexer_select")?,
+            qsa_indexer_append_pos: g.kernel("qsa_indexer_append_pos")?,
             qsa_attn_splitkv: g.kernel("qsa_attn_splitkv")?,
             qsa_attn_reduce_gate: g.kernel("qsa_attn_reduce_gate")?,
             qsa_attn_prefill_mma: g.kernel("qsa_attn_prefill_mma")?,
@@ -466,6 +473,7 @@ impl Kernels {
             sampler_argmax_conf_p2: g.kernel("sampler_argmax_conf_p2")?,
             sampler_topk_p1: g.kernel("sampler_topk_p1")?,
             sampler_topk_p2: g.kernel("sampler_topk_p2")?,
+            mtp_chain_next_embed: g.kernel("mtp_chain_next_embed")?,
             q80p_publish_x: g.kernel("q80p_publish_x")?,
             q80p_unpack_x: g.kernel("q80p_unpack_x")?,
             q80p_prep_xmeta: g.kernel("q80p_prep_xmeta")?,
@@ -780,7 +788,7 @@ impl Scratch {
 
         Ok(Self {
             _work_arena: work_arena,
-            pos_dev: g.alloc_zeroed(12)?,
+            pos_dev: g.alloc_zeroed(48)?,
             mrope_pos_dev: g.alloc_zeroed(c * 3 * 4)?,
             embed_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
             ple_emb_bf16: g.alloc(c * HIDDEN_DIM * 2)?,
@@ -1080,6 +1088,11 @@ pub struct Q4xEngine {
     df2_graphs: HashMap<(usize, usize, usize), GraphExec>,
     /// 1-step Native MTP CUDA graphs keyed by `(use_sparse, lm_head_idx, mode, k_val, inv_temp_bits, top_p_bits)`.
     mtp_graphs: HashMap<(bool, usize, u8, usize, u32, u32), GraphExec>,
+    /// Multi-step chained stochastic MTP draft graphs (0 CPU syncs across all K draft steps!).
+    /// Key: `(k_draft, sparse, lm_head_idx, k_val, inv_temp_bits, top_p_bits)`.
+    mtp_chain_graphs: HashMap<(usize, bool, usize, usize, u32, u32), GraphExec>,
+    /// Tokens generated in the current turn (for exact OpenAI `presence_penalty` inside fast Q80P top-64 verify).
+    gen_seen: std::collections::HashSet<u32>,
     /// Decode-path MTP KV-ingest CUDA graphs keyed by `sub` (`1..=7`, `streams_ptr == s0.streams.ptr`).
     mtp_ingest_graphs: HashMap<usize, GraphExec>,
     /// Active LM head index: `0` = base checkpoint `lm_head`, `1..=N` = `weights.lm_head_overlays[i-1]`.
@@ -1612,6 +1625,8 @@ impl Q4xEngine {
             graphs: HashMap::new(),
             df2_graphs: HashMap::new(),
             mtp_graphs: HashMap::new(),
+            mtp_chain_graphs: HashMap::new(),
+            gen_seen: std::collections::HashSet::new(),
             mtp_ingest_graphs: HashMap::new(),
             active_lm_head_idx: 0,
             active_writer_idx: -1,
@@ -1640,6 +1655,7 @@ impl Q4xEngine {
     pub fn reset(&mut self) -> Result<()> {
         self.sync_pending_rollback()?;
         self.state.reset(&self.gpu0, self.gpu1.as_ref())?;
+        self.gen_seen.clear();
         self.suffix_drafter.reset();
         self.burst_drafter.reset();
         self.last_logits = None;
@@ -1995,6 +2011,7 @@ impl Q4xEngine {
         self.suffix_drafter.on_prefill(self.state.token_history.len());
         self.burst_drafter.on_prefill(self.state.token_history.len());
         self.last_logits = snap.logits.clone();
+        self.gen_seen.clear();
         self.stats.kv_pos = self.state.pos;
         Ok(self.last_logits.clone())
     }
@@ -2002,6 +2019,7 @@ impl Q4xEngine {
     /// Prefill `tokens` (with optional attached images via native BF16 Vision Tower + 3D M-RoPE)
     /// in `PREFILL_CHUNK` chunks and return the final position's logits `[V]`.
     pub fn prefill(&mut self, tokens: &[u32], images: &[ImageInput]) -> Result<Vec<f32>> {
+        self.gen_seen.clear();
         if tokens.is_empty() {
             bail!("prefill called with empty token slice");
         }
@@ -2417,12 +2435,16 @@ impl Q4xEngine {
                             draft = ip.draft;
                         } else {
                             let k_mtp = max_k.min(self.mtp_cap);
-                            // Only pre-launch GPU1's target graph when `draft.len()` cannot be
-                            // extended post-MTP by `extend_neural_draft` (guaranteed M = k_mtp + 1).
+                            // Pre-launch GPU1's M = k_mtp + 1 target graph whenever fixed-length MTP
+                            // drafting is active (no prediction buffer & no stoch early-stop) — hides
+                            // ~250-400 us of GPU1 launch latency behind MTP drafting on EVERY step!
                             let exp_m = k_mtp + 1;
                             let exp_sparse = (self.state.pos + exp_m) / QSA_POOL > 512;
+                            let allow_prelaunch = no_suffix
+                                || k_mtp >= k_inline
+                                || (!self.burst_drafter.has_prediction() && self.mtp_stoch_tau == 0.0);
                             let prelaunch_key = if self.use_graphs
-                                && (no_suffix || k_mtp >= k_inline)
+                                && allow_prelaunch
                                 && (1..=8).contains(&exp_m)
                                 && (graph_lm_mode <= 1 || !has_q80p)
                             {
@@ -2444,10 +2466,13 @@ impl Q4xEngine {
                             )?;
                             draft = mtp_toks;
                             draft_dists = mtp_dists;
-                            // Hybrid edit-end handoff: if MTP finished a short edit hunk and
-                            // re-entered the prediction buffer / warm forward window, fill
-                            // remaining slots up to 7 right inside the same M<=8 CUDA graph!
-                            if !no_suffix && !draft.is_empty() && draft.len() < k_inline {
+                            // Hybrid edit-end handoff: only extend if GPU1 target graph wasn't pre-launched
+                            // for `exp_m`, so pre-launched GPU1 graphs always match `M` exactly!
+                            if self.prelaunched_g1.is_none()
+                                && !no_suffix
+                                && !draft.is_empty()
+                                && draft.len() < k_inline
+                            {
                                 let off = draft.len();
                                 if let Some((src, pos, mlen)) = self
                                     .burst_drafter
@@ -2696,82 +2721,166 @@ impl Q4xEngine {
             } else {
                 params.top_k.min(64)
             };
-            if ran_graph && graph_lm_mode == 1 {
-                // Q80P hi6 2-GPU screen already produced exact sorted global top-64 raw logits!
-                self.gpu0.launch(
-                    self.k0.sampler_topk_from_top64,
-                    (eff_m as u32, 1, 1),
-                    64,
-                    0,
-                    &[
-                        Arg::P(self.q80p_g0.merged_v.ptr),
-                        Arg::P(self.q80p_g0.merged_i.ptr),
-                        Arg::P(self.s0.samp_top_p.ptr),
-                        Arg::P(self.s0.samp_top_i.ptr),
-                        Arg::I(k_val as i32),
-                        Arg::F(1.0 / params.temperature),
-                        Arg::F(params.top_p),
-                    ],
-                )?;
-            } else if !ran_graph {
-                self.run_final_head_topk_wide(m, k_val, params)?;
+            if ran_graph && graph_lm_mode == 1 && params.presence_penalty.abs() > 1e-6 {
+                // Fast in-graph Q80P top-64 with exact OpenAI `presence_penalty` (0 extra GPU kernels, ~3 KB D2H!):
+                // prevents Qwen4 non-thinking repetition loops without falling off Q80P onto an 8 MB logits copy!
+                let n64 = eff_m * 64;
+                {
+                    let stage_f32 = self.samp_stage.as_mut_slice::<f32>();
+                    self.gpu0
+                        .dtoh_async(&mut stage_f32[..n64], self.q80p_g0.merged_v.ptr)?;
+                }
+                {
+                    let stage_i32 = self.samp_stage.as_mut_slice::<i32>();
+                    self.gpu0
+                        .dtoh_async(&mut stage_i32[n64..2 * n64], self.q80p_g0.merged_i.ptr)?;
+                }
+                self.gpu0.sync()?;
+                let raw_v = &self.samp_stage.as_slice::<f32>()[..n64];
+                let raw_i = &self.samp_stage.as_slice::<i32>()[n64..2 * n64];
+                let inv_t = 1.0 / params.temperature;
+                let pen = params.presence_penalty;
+                let mut pen_probs = vec![0.0f32; eff_m * k_val];
+                let mut pen_ids = vec![0i32; eff_m * k_val];
+                let mut cands: Vec<(i32, f32)> = Vec::with_capacity(64);
+                for t in 0..eff_m {
+                    cands.clear();
+                    for j in 0..64 {
+                        let id = raw_i[t * 64 + j];
+                        let mut v = raw_v[t * 64 + j];
+                        if id < 0 || !v.is_finite() {
+                            continue;
+                        }
+                        let uid = id as u32;
+                        let seen = self.gen_seen.contains(&uid)
+                            || (t > 0 && verify_toks[1..=t].contains(&uid));
+                        if seen {
+                            v -= pen;
+                        }
+                        cands.push((id, v));
+                    }
+                    cands.sort_unstable_by(|a, b| b.1.total_cmp(&a.1));
+                    let take = k_val.min(cands.len());
+                    if take > 0 {
+                        let max_v = cands[0].1;
+                        let mut sum = 0.0f32;
+                        let mut exps = [0.0f32; 64];
+                        for j in 0..take {
+                            let e = ((cands[j].1 - max_v) * inv_t).exp();
+                            exps[j] = e;
+                            sum += e;
+                        }
+                        let inv_s = 1.0 / sum.max(1e-30);
+                        let mut cum = 0.0f32;
+                        let mut cut = take;
+                        for j in 0..take {
+                            exps[j] *= inv_s;
+                            cum += exps[j];
+                            if cum >= params.top_p {
+                                cut = j + 1;
+                                break;
+                            }
+                        }
+                        let renorm = 1.0 / cum.max(1e-30);
+                        for j in 0..take {
+                            pen_ids[t * k_val + j] = cands[j].0;
+                            pen_probs[t * k_val + j] = if j < cut { exps[j] * renorm } else { 0.0 };
+                        }
+                    }
+                }
+                let dd_opt = if draft_dists.is_empty() {
+                    None
+                } else {
+                    Some(&draft_dists[..eff_draft.len().min(draft_dists.len())])
+                };
+                let (em, acc) = lossless_verify_topk_stochastic(
+                    eff_draft,
+                    dd_opt,
+                    &pen_ids,
+                    &pen_probs,
+                    k_val,
+                    rng_state,
+                );
+                self.last_logits = None;
+                (em, acc)
             } else {
-                self.gpu0.launch(
-                    self.k0.sampler_topk_p1,
-                    (64, m as u32, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.logits.ptr),
-                        Arg::P(self.s0.samp_part_v.ptr),
-                        Arg::P(self.s0.samp_part_i.ptr),
-                        Arg::I(vocab as i32),
-                        Arg::I(k_val as i32),
-                    ],
-                )?;
-                self.gpu0.launch(
-                    self.k0.sampler_topk_p2,
-                    (m as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(self.s0.samp_part_v.ptr),
-                        Arg::P(self.s0.samp_part_i.ptr),
-                        Arg::P(0),
-                        Arg::P(0),
-                        Arg::P(self.s0.samp_top_p.ptr),
-                        Arg::P(self.s0.samp_top_i.ptr),
-                        Arg::I(k_val as i32),
-                        Arg::F(1.0 / params.temperature),
-                        Arg::F(params.top_p),
-                    ],
-                )?;
+                if ran_graph && graph_lm_mode == 1 {
+                    // Q80P hi6 2-GPU screen already produced exact sorted global top-64 raw logits!
+                    self.gpu0.launch(
+                        self.k0.sampler_topk_from_top64,
+                        (eff_m as u32, 1, 1),
+                        64,
+                        0,
+                        &[
+                            Arg::P(self.q80p_g0.merged_v.ptr),
+                            Arg::P(self.q80p_g0.merged_i.ptr),
+                            Arg::P(self.s0.samp_top_p.ptr),
+                            Arg::P(self.s0.samp_top_i.ptr),
+                            Arg::I(k_val as i32),
+                            Arg::F(1.0 / params.temperature),
+                            Arg::F(params.top_p),
+                        ],
+                    )?;
+                } else if !ran_graph {
+                    self.run_final_head_topk_wide(m, k_val, params)?;
+                } else {
+                    self.gpu0.launch(
+                        self.k0.sampler_topk_p1,
+                        (64, m as u32, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(self.s0.logits.ptr),
+                            Arg::P(self.s0.samp_part_v.ptr),
+                            Arg::P(self.s0.samp_part_i.ptr),
+                            Arg::I(vocab as i32),
+                            Arg::I(k_val as i32),
+                        ],
+                    )?;
+                    self.gpu0.launch(
+                        self.k0.sampler_topk_p2,
+                        (m as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(self.s0.samp_part_v.ptr),
+                            Arg::P(self.s0.samp_part_i.ptr),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::P(self.s0.samp_top_p.ptr),
+                            Arg::P(self.s0.samp_top_i.ptr),
+                            Arg::I(k_val as i32),
+                            Arg::F(1.0 / params.temperature),
+                            Arg::F(params.top_p),
+                        ],
+                    )?;
+                }
+                let n_samp = eff_m * k_val;
+                let stage_f32 = self.samp_stage.as_mut_slice::<f32>();
+                self.gpu0
+                    .dtoh_async(&mut stage_f32[..n_samp], self.s0.samp_top_p.ptr)?;
+                let stage_i32 = self.samp_stage.as_mut_slice::<i32>();
+                self.gpu0
+                    .dtoh_async(&mut stage_i32[n_samp..2 * n_samp], self.s0.samp_top_i.ptr)?;
+                self.gpu0.sync()?;
+                let top_probs = &self.samp_stage.as_slice::<f32>()[..n_samp];
+                let top_ids = &self.samp_stage.as_slice::<i32>()[n_samp..2 * n_samp];
+                let dd_opt = if draft_dists.is_empty() {
+                    None
+                } else {
+                    Some(&draft_dists[..eff_draft.len().min(draft_dists.len())])
+                };
+                let (em, acc) = lossless_verify_topk_stochastic(
+                    eff_draft,
+                    dd_opt,
+                    top_ids,
+                    top_probs,
+                    k_val,
+                    rng_state,
+                );
+                self.last_logits = None;
+                (em, acc)
             }
-            let n_samp = eff_m * k_val;
-            let stage_f32 = self.samp_stage.as_mut_slice::<f32>();
-            self.gpu0
-                .dtoh_async(&mut stage_f32[..n_samp], self.s0.samp_top_p.ptr)?;
-            let stage_i32 = self.samp_stage.as_mut_slice::<i32>();
-            self.gpu0
-                .dtoh_async(&mut stage_i32[n_samp..2 * n_samp], self.s0.samp_top_i.ptr)?;
-            self.gpu0.sync()?;
-            let top_probs = &self.samp_stage.as_slice::<f32>()[..n_samp];
-            let top_ids = &self.samp_stage.as_slice::<i32>()[n_samp..2 * n_samp];
-            let dd_opt = if draft_dists.is_empty() {
-                None
-            } else {
-                Some(&draft_dists[..eff_draft.len().min(draft_dists.len())])
-            };
-            let (em, acc) = lossless_verify_topk_stochastic(
-                eff_draft,
-                dd_opt,
-                top_ids,
-                top_probs,
-                k_val,
-                rng_state,
-            );
-            self.last_logits = None;
-            (em, acc)
         } else {
             if !ran_graph {
                 self.run_final_head_all(m)?;
@@ -2855,6 +2964,10 @@ impl Q4xEngine {
             );
         }
 
+        self.gen_seen.insert(last_token);
+        for &tok in &emitted {
+            self.gen_seen.insert(tok);
+        }
         self.stats.kv_pos = self.state.pos;
         self.stats.spec_steps += 1;
         self.stats.spec_drafted += eff_draft.len() as u64;
@@ -3064,6 +3177,7 @@ impl Q4xEngine {
                             theta,
                             eps,
                             attn_preq8,
+                            false,
                         )?;
                     }
                 }
@@ -3131,6 +3245,7 @@ impl Q4xEngine {
                             theta,
                             eps,
                             attn_preq8,
+                            false,
                         )?;
                     }
                 }
@@ -4010,6 +4125,7 @@ impl Q4xEngine {
                             theta,
                             eps,
                             attn_preq8,
+                            false,
                         )?;
                         if do_prof {
                             self.gpu0.sync()?;
@@ -4105,6 +4221,7 @@ impl Q4xEngine {
                             theta,
                             eps,
                             attn_preq8,
+                            false,
                         )?;
                     }
                 }
@@ -5599,26 +5716,48 @@ impl Q4xEngine {
                         Arg::I(4),
                     ],
                 )?;
-                gpu.launch(
-                    if t8 { k.hc_up_mix_q8w_mma_t8 } else { k.hc_up_mix_q8w_mma_t16 },
-                    ((HIDDEN_DIM / 32) as u32, 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(sc.hc_lo.ptr),
-                        Arg::P(sc.hc_normed.ptr),
-                        Arg::P(uq.ptr),
-                        Arg::P(ud.ptr),
-                        Arg::P(sc.mixed.ptr),
-                        Arg::P(if emit_q8 { sc.act_q8.ptr } else { 0 }),
-                        Arg::P(if emit_q8 { sc.act_d8.ptr } else { 0 }),
-                        Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
-                        Arg::I(t_len as i32),
-                        Arg::I(HIDDEN_DIM as i32),
-                        Arg::I(256),
-                        Arg::I(4),
-                    ],
-                )?;
+                if !emit_q8 {
+                    // Grid-filled 128-CTA (16 dims/CTA, 17 KB SMEM) path: covers all 82 SMs on SM86!
+                    gpu.launch(
+                        if t8 { k.hc_up_mix_q8w_mma_16_t8 } else { k.hc_up_mix_q8w_mma_16_t16 },
+                        ((HIDDEN_DIM / 16) as u32, 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(uq.ptr),
+                            Arg::P(ud.ptr),
+                            Arg::P(sc.mixed.ptr),
+                            Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                            Arg::I(t_len as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(256),
+                            Arg::I(4),
+                        ],
+                    )?;
+                } else {
+                    gpu.launch(
+                        if t8 { k.hc_up_mix_q8w_mma_t8 } else { k.hc_up_mix_q8w_mma_t16 },
+                        ((HIDDEN_DIM / 32) as u32, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(uq.ptr),
+                            Arg::P(ud.ptr),
+                            Arg::P(sc.mixed.ptr),
+                            Arg::P(sc.act_q8.ptr),
+                            Arg::P(sc.act_d8.ptr),
+                            Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                            Arg::I(t_len as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(256),
+                            Arg::I(4),
+                        ],
+                    )?;
+                }
                 return Ok(emit_q8);
             }
         }
@@ -6446,6 +6585,7 @@ impl Q4xEngine {
         theta: f32,
         eps: f32,
         mixed_preq8: bool,
+        reuse_sel: bool,
     ) -> Result<()> {
         let max_ctx = st.idx_raw_k.bytes / (QSA_IDX_HD * 2);
         let max_blocks = (max_ctx / QSA_POOL).max(1);
@@ -6678,7 +6818,22 @@ impl Q4xEngine {
         // Sub-batch in slices of `QSA_SCORE_BATCH = 64` so `qsa_scores` stays capped at 64 MB at 1M ctx!
         let max_vis_blocks = (pos0 + t_len) / QSA_POOL;
         let use_sparse = force_sparse.unwrap_or(max_vis_blocks > 512);
-        if use_sparse {
+        if use_sparse && reuse_sel && t_len == 1 {
+            // Indexer selection reuse across MTP draft steps (`index_share_for_mtp_iteration`):
+            // reuse Step 0's top-512 selected block list and append only the newly drafted token pos!
+            gpu.launch(
+                k.qsa_indexer_append_pos,
+                (1, 1, 1),
+                1,
+                0,
+                &[
+                    Arg::P(sc.qsa_sel_pos.ptr),
+                    Arg::P(sc.qsa_n_sel.ptr),
+                    Arg::I(pos0 as i32),
+                    Arg::P(pos_ptr),
+                ],
+            )?;
+        } else if use_sparse {
             let mut off = 0usize;
             while off < t_len {
                 let sub = (t_len - off).min(QSA_SCORE_BATCH);
@@ -10040,6 +10195,8 @@ impl Q4xEngine {
         k_val: usize,
         inv_temp: f32,
         top_p: f32,
+        reuse_sel: bool,
+        chain_slot: Option<(usize, u64)>,
     ) -> Result<()> {
         let mtp = self.weights.mtp.as_ref().unwrap();
         let mtp_st = self.state.mtp_qsa.as_ref().unwrap();
@@ -10143,6 +10300,7 @@ impl Q4xEngine {
                 theta,
                 eps,
                 mtp_attn_q8,
+                reuse_sel,
             )?;
         }
         let mtp_mlp_q8 = Self::run_hc_combine_and_mix_opt(
@@ -10270,26 +10428,51 @@ impl Q4xEngine {
                     Arg::I(k_val as i32),
                 ],
             )?;
-            // Pack `probs[0..k_val]` and `ids[0..k_val]` contiguously in `samp_top_p[0..2*k_val]`
-            // for ONE single pinned D2H round-trip per MTP step!
-            let packed_ids_ptr = self.s0.samp_top_p.ptr + (k_val * 4) as u64;
-            self.gpu0.launch(
-                self.k0.sampler_topk_p2,
-                (1, 1, 1),
-                256,
-                0,
-                &[
-                    Arg::P(self.s0.samp_part_v.ptr),
-                    Arg::P(self.s0.samp_part_i.ptr),
-                    Arg::P(0),
-                    Arg::P(0),
-                    Arg::P(self.s0.samp_top_p.ptr),
-                    Arg::P(packed_ids_ptr),
-                    Arg::I(k_val as i32),
-                    Arg::F(inv_temp),
-                    Arg::F(top_p),
-                ],
-            )?;
+            if let Some((slot_step, rand_u_ptr)) = chain_slot {
+                // Chained multi-step MTP graph slot: draw `next_raw` on GPU and store `(probs, ids)`
+                // at contiguous per-step offsets so all K draft steps run with ZERO CPU syncs!
+                let out_tok_ptr = self.s0.samp_tok.ptr + (slot_step * 4) as u64;
+                let out_p_ptr = self.s0.samp_top_p.ptr + (slot_step * k_val * 4) as u64;
+                let out_i_ptr = self.s0.samp_top_i.ptr + (slot_step * k_val * 4) as u64;
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p2,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(rand_u_ptr),
+                        Arg::P(out_tok_ptr),
+                        Arg::P(out_p_ptr),
+                        Arg::P(out_i_ptr),
+                        Arg::I(k_val as i32),
+                        Arg::F(inv_temp),
+                        Arg::F(top_p),
+                    ],
+                )?;
+            } else {
+                // Pack `probs[0..k_val]` and `ids[0..k_val]` contiguously in `samp_top_p[0..2*k_val]`
+                // for ONE single pinned D2H round-trip per MTP step!
+                let packed_ids_ptr = self.s0.samp_top_p.ptr + (k_val * 4) as u64;
+                self.gpu0.launch(
+                    self.k0.sampler_topk_p2,
+                    (1, 1, 1),
+                    256,
+                    0,
+                    &[
+                        Arg::P(self.s0.samp_part_v.ptr),
+                        Arg::P(self.s0.samp_part_i.ptr),
+                        Arg::P(0),
+                        Arg::P(0),
+                        Arg::P(self.s0.samp_top_p.ptr),
+                        Arg::P(packed_ids_ptr),
+                        Arg::I(k_val as i32),
+                        Arg::F(inv_temp),
+                        Arg::F(top_p),
+                    ],
+                )?;
+            }
         } else {
             let block_sum_ptr = self.s0.samp_bv.ptr + (128 * 4) as u64;
             self.gpu0.launch(
@@ -10365,6 +10548,158 @@ impl Q4xEngine {
         self.gpu0
             .dtod(self.s0.ple_key.ptr, src_streams_ptr, HC_DIM * 4)?;
 
+        // Fast 0-sync chained multi-step CUDA Graph path for fixed-length stochastic MTP (`T > 0`):
+        // runs all `k_draft` steps back-to-back on GPU0 using `draft_embed_bf16` + `index_share_for_mtp_iteration`,
+        // pre-launches GPU1's target graph BEFORE `gpu0.sync()`, and downloads all K tokens+dists in 1 sync!
+        let base_pos = self.state.pos.saturating_sub(1);
+        let step0_sparse = (base_pos + 1) / QSA_POOL > 512;
+        let step_last_sparse = (base_pos + k_draft) / QSA_POOL > 512;
+        if use_stochastic
+            && self.mtp_stoch_tau == 0.0
+            && uses_sub_map
+            && self.use_mtp_graphs
+            && k_draft <= 7
+            && step0_sparse == step_last_sparse
+        {
+            if let Some(draft_emb_ptr) = self.weights.draft_embed_bf16.as_ref().map(|b| b.ptr) {
+                let chain_key = (
+                    k_draft,
+                    step0_sparse,
+                    self.active_lm_head_idx,
+                    k_val,
+                    inv_temp.to_bits(),
+                    top_p.to_bits(),
+                );
+                if !self.mtp_chain_graphs.contains_key(&chain_key) {
+                    if self.mtp_chain_graphs.len() >= 32 {
+                        self.mtp_chain_graphs.clear();
+                    }
+                    self.sync_pending_rollback()?;
+                    self.gpu0.sync()?;
+                    let cap_res: Result<GraphExec> = (|| {
+                        self.gpu0.begin_capture()?;
+                        for step in 0..k_draft {
+                            let rand_u_ptr = self.s0.pos_dev.ptr + 12 + (step * 4) as u64;
+                            self.enqueue_draft_mtp_step(
+                                0,
+                                self.s0.pos_dev.ptr,
+                                Some(step0_sparse),
+                                true,
+                                k_val,
+                                inv_temp,
+                                top_p,
+                                step > 0 && step0_sparse,
+                                Some((step, rand_u_ptr)),
+                            )?;
+                            if step + 1 < k_draft {
+                                self.gpu0.launch(
+                                    self.k0.mtp_chain_next_embed,
+                                    (1, 1, 1),
+                                    256,
+                                    0,
+                                    &[
+                                        Arg::P(draft_emb_ptr),
+                                        Arg::P(self.s0.samp_tok.ptr + (step * 4) as u64),
+                                        Arg::P(self.s0.embed_bf16.ptr),
+                                        Arg::P(self.s0.pos_dev.ptr),
+                                    ],
+                                )?;
+                            }
+                        }
+                        self.gpu0.end_capture()
+                    })();
+                    match cap_res {
+                        Ok(g) => {
+                            self.mtp_chain_graphs.insert(chain_key, g);
+                        }
+                        Err(e) => {
+                            self.gpu0.abort_capture();
+                            eprintln!(
+                                "[q4x-cuda] Chained MTP CUDA graph capture unavailable ({e}); falling back"
+                            );
+                        }
+                    }
+                }
+                if let Some(g) = self.mtp_chain_graphs.get(&chain_key) {
+                    let emb_off = 8 * HIDDEN_DIM;
+                    self.weights.host.gather_embed_bf16_into(
+                        &[anchor_token],
+                        &mut self.embed_stage.as_mut_slice::<u16>()[emb_off..emb_off + HIDDEN_DIM],
+                    )?;
+                    self.gpu0.htod_async(
+                        self.s0.embed_bf16.ptr,
+                        &self.embed_stage.as_slice::<u16>()[emb_off..emb_off + HIDDEN_DIM],
+                    )?;
+                    let ps = self.pos_stage.as_mut_slice::<i32>();
+                    ps[16] = base_pos as i32;
+                    ps[17] = 1;
+                    ps[18] = self.state.rope_delta;
+                    for step in 0..k_draft {
+                        ps[19 + step] = next_uniform(rng_state).to_bits() as i32;
+                    }
+                    self.gpu0.htod_async(
+                        self.s0.pos_dev.ptr,
+                        &self.pos_stage.as_slice::<i32>()[16..19 + k_draft],
+                    )?;
+                    self.gpu0.launch_graph(g)?;
+
+                    // Pre-launch GPU1's target verify graph right now so its ~250-400 us launch latency
+                    // overlaps 100% with GPU0 executing the entire K-step MTP draft chain!
+                    if let Some(g1_key) = prelaunch_g1_key {
+                        if self.s1_full.is_none() && self.prelaunched_g1.is_none() {
+                            if let (Some(g1), Some(dg)) = (&self.gpu1, self.graphs.get(&g1_key)) {
+                                if let Some(ge1) = &dg.g1 {
+                                    g1.launch_graph(ge1)?;
+                                    self.prelaunched_g1 = Some(g1_key);
+                                }
+                            }
+                        }
+                    }
+
+                    // Single batched D2H + 1 sync for all K drafted tokens and top-K distributions!
+                    let n_kv = k_draft * k_val;
+                    {
+                        let stage = self.samp_stage.as_mut_slice::<u32>();
+                        self.gpu0.dtoh_async(&mut stage[..k_draft], self.s0.samp_tok.ptr)?;
+                    }
+                    {
+                        let stage = self.samp_stage.as_mut_slice::<u32>();
+                        self.gpu0
+                            .dtoh_async(&mut stage[k_draft..k_draft + n_kv], self.s0.samp_top_p.ptr)?;
+                    }
+                    {
+                        let stage = self.samp_stage.as_mut_slice::<u32>();
+                        self.gpu0.dtoh_async(
+                            &mut stage[k_draft + n_kv..k_draft + 2 * n_kv],
+                            self.s0.samp_top_i.ptr,
+                        )?;
+                    }
+                    self.gpu0.sync()?;
+                    self.state.mtp_kv_pos = self.state.pos;
+
+                    let stage = self.samp_stage.as_slice::<u32>();
+                    let sub_map = self.weights.draft_vocab_ids.as_ref().unwrap();
+                    for step in 0..k_draft {
+                        let raw_tok = (stage[step] as i32).max(0) as usize;
+                        drafts.push(sub_map[raw_tok]);
+                        let mut dist = Vec::with_capacity(k_val);
+                        let p_base = k_draft + step * k_val;
+                        let i_base = k_draft + n_kv + step * k_val;
+                        for j in 0..k_val {
+                            let p = f32::from_bits(stage[p_base + j]);
+                            if p <= 0.0 {
+                                break;
+                            }
+                            let raw = (stage[i_base + j] as i32).max(0) as usize;
+                            dist.push((sub_map[raw], p));
+                        }
+                        draft_dists.push(Some(dist));
+                    }
+                    return Ok((drafts, draft_dists));
+                }
+            }
+        }
+
         for step in 0..k_draft {
             let mtp_pos = self.state.pos.saturating_sub(1) + step;
             let step_sparse = (mtp_pos + 1) / QSA_POOL > 512;
@@ -10406,6 +10741,8 @@ impl Q4xEngine {
                             k_val,
                             inv_temp,
                             top_p,
+                            false,
+                            None,
                         )?;
                         self.gpu0.end_capture()
                     })();
@@ -10460,6 +10797,8 @@ impl Q4xEngine {
                     k_val,
                     inv_temp,
                     top_p,
+                    step > 0 && step_sparse,
+                    None,
                 )?;
             }
 
