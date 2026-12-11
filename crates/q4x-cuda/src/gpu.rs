@@ -171,6 +171,7 @@ pub struct Gpu {
     pub ctx: cu::CUcontext,
     pub stream: cu::CUstream,
     pub side: cu::CUstream,
+    pub d2h: cu::CUstream,
     module: cu::CUmodule,
     blas: Cell<cb::cublasHandle_t>,
 }
@@ -242,6 +243,14 @@ impl Gpu {
                 ),
                 "cuStreamCreate(side)",
             )?;
+            let mut d2h = std::ptr::null_mut();
+            check(
+                cu::cuStreamCreate(
+                    &mut d2h,
+                    cu::CUstream_flags::CU_STREAM_NON_BLOCKING as u32,
+                ),
+                "cuStreamCreate(d2h)",
+            )?;
 
             // Ensure 8-byte alignment for cuModuleLoadData
             let mut aligned = vec![0u64; KERNEL_IMAGE.len().div_ceil(8)];
@@ -277,6 +286,7 @@ impl Gpu {
                 ctx,
                 stream,
                 side,
+                d2h,
                 module,
                 blas: Cell::new(blas_h),
             })
@@ -409,6 +419,32 @@ impl Gpu {
         }
     }
 
+    pub fn htod_ptr_side(&self, dst: u64, src: *const u8, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind();
+        unsafe {
+            check(
+                cu::cuMemcpyHtoDAsync_v2(dst, src as *const c_void, bytes, self.side),
+                "cuMemcpyHtoDAsync_v2(side)",
+            )
+        }
+    }
+
+    pub fn dtoh_ptr_d2h(&self, dst: *mut u8, src: u64, bytes: usize) -> Result<()> {
+        if bytes == 0 {
+            return Ok(());
+        }
+        self.bind();
+        unsafe {
+            check(
+                cu::cuMemcpyDtoHAsync_v2(dst as *mut c_void, src, bytes, self.d2h),
+                "cuMemcpyDtoHAsync_v2(d2h)",
+            )
+        }
+    }
+
     pub fn dtoh_async<T: Copy>(&self, dst: &mut [T], src: u64) -> Result<()> {
         let bytes = std::mem::size_of_val(dst);
         if bytes == 0 {
@@ -496,6 +532,41 @@ impl Gpu {
         self.bind();
         let s = if side { self.side } else { self.stream };
         unsafe { check(cu::cuStreamWaitEvent(s, e.0, 0), "cuStreamWaitEvent") }
+    }
+
+    pub fn record_on(&self, e: Event, stream: cu::CUstream) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuEventRecord(e.0, stream), "cuEventRecord") }
+    }
+
+    pub fn wait_event_on(&self, e: Event, stream: cu::CUstream) -> Result<()> {
+        self.bind();
+        unsafe { check(cu::cuStreamWaitEvent(stream, e.0, 0), "cuStreamWaitEvent") }
+    }
+
+    pub fn wait_value_side(&self, dev_addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamWaitValue32_v2(
+                    self.side,
+                    dev_addr,
+                    value,
+                    cu::CUstreamWaitValue_flags::CU_STREAM_WAIT_VALUE_GEQ as u32,
+                ),
+                "cuStreamWaitValue32_v2(side)",
+            )
+        }
+    }
+
+    pub fn write_value_d2h(&self, dev_addr: u64, value: u32) -> Result<()> {
+        self.bind();
+        unsafe {
+            check(
+                cu::cuStreamWriteValue32_v2(self.d2h, dev_addr, value, 0),
+                "cuStreamWriteValue32_v2(d2h)",
+            )
+        }
     }
 
     pub fn elapsed_ms(&self, a: Event, b: Event) -> Result<f32> {
@@ -833,6 +904,7 @@ impl Drop for Gpu {
                 let _ = cb::cublasDestroy_v2(h);
             }
             let _ = cu::cuModuleUnload(self.module);
+            let _ = cu::cuStreamDestroy_v2(self.d2h);
             let _ = cu::cuStreamDestroy_v2(self.side);
             let _ = cu::cuStreamDestroy_v2(self.stream);
         }

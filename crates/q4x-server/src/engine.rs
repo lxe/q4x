@@ -231,6 +231,16 @@ pub trait InferenceEngine: Send {
         anyhow::bail!("vision encoder is not loaded")
     }
 
+    /// Return the expanded visual token count for each attached image (warming any vision cache).
+    fn image_token_counts(&mut self, images: &[ImageInput]) -> Result<Vec<usize>> {
+        Ok(vec![1; images.len()])
+    }
+
+    /// Token ID used as `<|image_pad|>` placeholder in prompts (248_056 for Qwen4).
+    fn image_pad_token_id(&self) -> u32 {
+        248_056
+    }
+
     /// Update active runtime control-vector scale (`None` = server default, `Some(0.0)` = disabled).
     fn set_cvec_scale(&mut self, _scale: Option<f32>) -> Result<()> {
         Ok(())
@@ -634,26 +644,99 @@ fn execute_job<E: InferenceEngine>(
         job.params.overlays.writer_scale,
     )?;
     cache.set_overlay_tag(&job.params.overlays.cache_tag());
-    // Vision requests or per-request control-vector overrides bypass prefix caching so KV states are never aliased.
-    let use_cache =
-        cache.enabled() && job.params.images.is_empty() && job.params.cvec_scale.is_none();
+    // Per-request control-vector overrides bypass prefix caching so KV states are never aliased.
+    // Multimodal vision requests ARE prefix-cached by expanding each `<|image_pad|>` into image-hash-keyed
+    // synthetic tokens (high bit set) matching the exact expanded KV position!
+    let use_cache = cache.enabled() && job.params.cvec_scale.is_none();
+
+    let (mut use_cache, cache_prompt, raw_spans): (
+        bool,
+        Vec<u32>,
+        Option<Vec<(usize, usize, Option<usize>)>>,
+    ) = if use_cache && !job.params.images.is_empty() {
+        let image_pad_id = engine.image_pad_token_id();
+        let img_counts = engine.image_token_counts(&job.params.images)?;
+        let img_tags: Vec<u32> = job
+            .params
+            .images
+            .iter()
+            .map(|img| {
+                let mut h = 0xcbf2_9ce4_8422_2325u64;
+                for &b in &img.bytes {
+                    h ^= b as u64;
+                    h = h.wrapping_mul(0x0000_0100_0000_01b3);
+                }
+                h ^= (img.bytes.len() as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+                0x8000_0000u32 | ((h as u32 ^ (h >> 32) as u32) & 0x7fff_ffffu32)
+            })
+            .collect();
+        let est = job.prompt.len() + img_counts.iter().sum::<usize>();
+        let mut cp = Vec::with_capacity(est);
+        let mut spans = Vec::with_capacity(job.prompt.len());
+        let mut img_idx = 0usize;
+        for &tok in &job.prompt {
+            let s = cp.len();
+            if tok == image_pad_id && img_idx < img_counts.len() {
+                let n = img_counts[img_idx];
+                let tag = img_tags[img_idx];
+                cp.resize(s + n, tag);
+                spans.push((s, s + n, Some(img_idx)));
+                img_idx += 1;
+            } else {
+                cp.push(tok);
+                spans.push((s, s + 1, None));
+            }
+        }
+        if img_idx == job.params.images.len() {
+            (true, cp, Some(spans))
+        } else {
+            tracing::warn!(
+                id = %job.id,
+                matched = img_idx,
+                expected = job.params.images.len(),
+                "image placeholder mismatch; bypassing prefix cache for safety"
+            );
+            (false, job.prompt.clone(), None)
+        }
+    } else {
+        (use_cache, job.prompt.clone(), None)
+    };
+    let _ = &mut use_cache;
 
     let (session_id, cached_tokens, mut logits) = if use_cache {
-        let plan = cache.prepare_prompt(engine, &job.prompt)?;
+        let plan = cache.prepare_prompt(engine, &cache_prompt)?;
         let logits = if let Some(saved) = plan.saved_logits {
             saved
+        } else if let Some(ref spans) = raw_spans {
+            // Map expanded `plan.start_pos` back to exact raw prompt tail + remaining tail images.
+            if let Some(raw_start) = spans.iter().position(|&(s, _, _)| s == plan.start_pos) {
+                let img_start = spans[..raw_start]
+                    .iter()
+                    .filter(|&&(_, _, oi)| oi.is_some())
+                    .count();
+                let tail_imgs = &job.params.images[img_start..];
+                if tail_imgs.is_empty() {
+                    prefill_with_anchors(engine, cache, plan.session_id, &cache_prompt, plan.start_pos)?
+                } else {
+                    engine.prefill(&job.prompt[raw_start..], tail_imgs)?
+                }
+            } else {
+                // Fallback if start_pos somehow landed mid-image span: cold prefill.
+                engine.reset()?;
+                engine.prefill(&job.prompt, &job.params.images)?
+            }
         } else {
-            let tail = &job.prompt[plan.start_pos..];
+            let tail = &cache_prompt[plan.start_pos..];
             if tail.is_empty() {
                 anyhow::bail!("prefix cache plan had empty tail without saved logits");
             }
-            prefill_with_anchors(engine, cache, plan.session_id, &job.prompt, plan.start_pos)?
+            prefill_with_anchors(engine, cache, plan.session_id, &cache_prompt, plan.start_pos)?
         };
         // Save prompt-boundary checkpoint (with boundary logits) for fast exact retry / tool rewind.
         if let Err(e) = cache.record_prompt_checkpoint(
             engine,
             plan.session_id,
-            &job.prompt,
+            &cache_prompt,
             logits.clone(),
         ) {
             tracing::warn!(id = %job.id, "prompt checkpoint skipped: {e:#}");
@@ -751,14 +834,14 @@ fn execute_job<E: InferenceEngine>(
 
     // Update the active session's cached lineage with the tokens actually processed into KV/GDN.
     if let Some(sid) = session_id {
-        let mut full_seq = Vec::with_capacity(job.prompt.len() + generated_tokens.len());
-        full_seq.extend_from_slice(&job.prompt);
+        let mut full_seq = Vec::with_capacity(cache_prompt.len() + generated_tokens.len());
+        full_seq.extend_from_slice(&cache_prompt);
         // Note: the last generated token was emitted from logits after processing up to
         // `generated_tokens.len() - 1` (unless speculative step advanced further).
         // Record the live sequence length matching the engine's actual `stats().kv_pos`.
         let kv_pos = engine.stats().kv_pos;
-        if kv_pos > job.prompt.len() {
-            let extra = (kv_pos - job.prompt.len()).min(generated_tokens.len());
+        if kv_pos > cache_prompt.len() {
+            let extra = (kv_pos - cache_prompt.len()).min(generated_tokens.len());
             full_seq.extend_from_slice(&generated_tokens[..extra]);
         }
         cache.finish_active_session(sid, full_seq);

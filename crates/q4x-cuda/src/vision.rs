@@ -7,7 +7,9 @@
 //! - 27 BF16 ViT blocks (`cuBLAS` BF16 Tensor Cores on GPU1 when available, else GPU0)
 //!   + `PatchMerger` -> `[N_img, 2048]` BF16!
 
+use std::collections::VecDeque;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use half::bf16;
@@ -85,6 +87,18 @@ pub struct EncodedImage {
     pub embeds_bf16: Vec<u16>,
 }
 
+/// Max cached encoded images in host RAM (16 × ~4–8 MiB = ~64–128 MiB max).
+const VISION_CACHE_CAP: usize = 16;
+
+fn hash_image_bytes(bytes: &[u8]) -> u64 {
+    let mut h = 0xcbf2_9ce4_8422_2325u64;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
 /// GPU-resident BF16 Qwen4 Vision Tower (`~852 MiB`, placed on GPU1 when dual-GPU).
 pub struct VisionTower {
     depth: usize,
@@ -99,6 +113,7 @@ pub struct VisionTower {
     merger_fc2_w: Buf, // [2048, 4608] bf16
     merger_fc2_b: Buf,
     vk: VisionKernels,
+    cache: Mutex<VecDeque<(u64, usize, Arc<EncodedImage>)>>,
     pub total_vram_bytes: usize,
 }
 
@@ -175,12 +190,34 @@ impl VisionTower {
             merger_fc2_w,
             merger_fc2_b,
             vk,
+            cache: Mutex::new(VecDeque::with_capacity(VISION_CACHE_CAP)),
             total_vram_bytes: total_bytes,
         })
     }
 
-    /// Decode an image (PNG/JPEG/WebP/GIF/BMP) and run the 27-layer BF16 ViT + PatchMerger on `gpu`.
+    /// Decode an image (PNG/JPEG/WebP/GIF/BMP) and run the 27-layer BF16 ViT + PatchMerger on `gpu`,
+    /// reusing an in-memory LRU cache keyed by `(fnv1a_64(bytes), bytes.len())`.
     pub fn encode_image(&self, gpu: &Gpu, raw_bytes: &[u8]) -> Result<EncodedImage> {
+        let key = (hash_image_bytes(raw_bytes), raw_bytes.len());
+        if let Ok(mut guard) = self.cache.lock() {
+            if let Some(pos) = guard.iter().position(|(h, l, _)| *h == key.0 && *l == key.1) {
+                let entry = guard.remove(pos).unwrap();
+                let out = (*entry.2).clone();
+                guard.push_back(entry);
+                return Ok(out);
+            }
+        }
+        let enc = self.encode_image_uncached(gpu, raw_bytes)?;
+        if let Ok(mut guard) = self.cache.lock() {
+            if guard.len() >= VISION_CACHE_CAP {
+                guard.pop_front();
+            }
+            guard.push_back((key.0, key.1, Arc::new(enc.clone())));
+        }
+        Ok(enc)
+    }
+
+    fn encode_image_uncached(&self, gpu: &Gpu, raw_bytes: &[u8]) -> Result<EncodedImage> {
         let dyn_img = image::load_from_memory(raw_bytes)
             .context("decode attached image (supported: PNG, JPEG, WebP, GIF, BMP)")?;
         let rgb = dyn_img.to_rgb8();

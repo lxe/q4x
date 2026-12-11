@@ -13,7 +13,7 @@
 use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
     ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_BURST_VERIFY_TOKENS, MAX_EXCHANGE_TOKENS,
-    MAX_TOPK, MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS,
+    MAX_TOPK, MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS, OFF_SEL, OFF_WTS, OFF_X_BF16, OFF_Y_GPU1,
 };
 use crate::spec::{
     lossless_verify, lossless_verify_topk_stochastic, next_uniform, BurstDrafter, BurstSource,
@@ -184,8 +184,12 @@ struct Kernels {
     hc_up_mix_mma_t8: Kernel,
     hc_down_inject_q8w_mma_t8: Kernel,
     hc_down_inject_q8w_mma_t16: Kernel,
+    hc_down_inject_q8w_t1: Kernel,
     hc_up_mix_q8w_mma_t8: Kernel,
     hc_up_mix_q8w_mma_t16: Kernel,
+    hc_up_mix_q8w_t1: Kernel,
+    hc_up_mix_q8w_prefill: Kernel,
+    hc_silu_post_split_f16: Kernel,
     hc_up_mix_decode: Kernel,
     hc_silu_div_bf16: Kernel,
     hc_silu_div_f32: Kernel,
@@ -228,6 +232,7 @@ struct Kernels {
     gemv_q8r_dp4a_t8: Kernel,
     gemv_q8r_dp4a_t16: Kernel,
     gemv_q8r_mma_t8: Kernel,
+    gemm_q8r_imma_prefill: Kernel,
     gemv_q8r_mma_topk16_t8: Kernel,
     gemv_q8r_mma_splitk_t8: Kernel,
     gemv_q8r_dual_t1: Kernel,
@@ -348,8 +353,12 @@ impl Kernels {
             hc_up_mix_mma_t8: g.kernel("hc_up_mix_mma_t8")?,
             hc_down_inject_q8w_mma_t8: g.kernel("hc_down_inject_q8w_mma_t8")?,
             hc_down_inject_q8w_mma_t16: g.kernel("hc_down_inject_q8w_mma_t16")?,
+            hc_down_inject_q8w_t1: g.kernel("hc_down_inject_q8w_t1")?,
             hc_up_mix_q8w_mma_t8: g.kernel("hc_up_mix_q8w_mma_t8")?,
             hc_up_mix_q8w_mma_t16: g.kernel("hc_up_mix_q8w_mma_t16")?,
+            hc_up_mix_q8w_t1: g.kernel("hc_up_mix_q8w_t1")?,
+            hc_up_mix_q8w_prefill: g.kernel("hc_up_mix_q8w_prefill")?,
+            hc_silu_post_split_f16: g.kernel("hc_silu_post_split_f16")?,
             hc_up_mix_decode: g.kernel("hc_up_mix_decode")?,
             hc_silu_div_bf16: g.kernel("hc_silu_div_bf16")?,
             hc_silu_div_f32: g.kernel("hc_silu_div_f32")?,
@@ -392,6 +401,7 @@ impl Kernels {
             gemv_q8r_dp4a_t8: g.kernel("gemv_q8r_dp4a_t8")?,
             gemv_q8r_dp4a_t16: g.kernel("gemv_q8r_dp4a_t16")?,
             gemv_q8r_mma_t8: g.kernel("gemv_q8r_mma_t8")?,
+            gemm_q8r_imma_prefill: g.kernel("gemm_q8r_imma_prefill")?,
             gemv_q8r_mma_topk16_t8: g.kernel("gemv_q8r_mma_topk16_t8")?,
             gemv_q8r_mma_splitk_t8: g.kernel("gemv_q8r_mma_splitk_t8")?,
             gemv_q8r_dual_t1: g.kernel("gemv_q8r_dual_t1")?,
@@ -515,21 +525,25 @@ fn hc_q8_mma(hc: &HcWeights, t_len: usize) -> bool {
 /// Extra outputs requested from the HC grouped-norm producers (`hc_grouped_norm`,
 /// `hc_combine_and_norm`, `moe_combine_hc_and_norm`): `[normed_bf16, lo_zero, normed_f16]` (0 = none).
 /// Q8 HC sites get FP16 `normed` (in the `hc_normed_bf16` buffer) for both decode MMA and prefill cuBLAS.
-fn hc_norm_targets(sc: &Scratch, hc: &HcWeights, t_len: usize) -> [u64; 3] {
+fn hc_norm_targets(sc: &Scratch, hc: &HcWeights, t_len: usize) -> [u64; 4] {
     if hc_is_q8(hc) {
-        let lo = if hc_q8_mma(hc, t_len) { sc.hc_lo.ptr } else { 0 };
-        return [0, lo, sc.hc_normed_bf16.ptr];
+        // Non-atomic deterministic 8-way Split-K in `hc_down_inject_q8w_mma` needs zero `lo_zero` clear!
+        // Q8 HC prefill (`t_len > 16`) reads `normed_f16` directly in `hc_up_mix_q8w_prefill`,
+        // skipping the 67 MB/call FP32 `hc_normed` write entirely!
+        let f32_out = if t_len > MAX_EXCHANGE_TOKENS { 0 } else { sc.hc_normed.ptr };
+        return [f32_out, 0, 0, sc.hc_normed_bf16.ptr];
     }
     if matches!((&hc.down, &hc.up), (WeightMat::Bf16 { .. }, WeightMat::Bf16 { .. })) {
         let mma = (2..=8).contains(&t_len);
         let bf16 = t_len > MAX_EXCHANGE_TOKENS || mma;
         return [
+            sc.hc_normed.ptr,
             if bf16 { sc.hc_normed_bf16.ptr } else { 0 },
             if mma { sc.hc_lo.ptr } else { 0 },
             0,
         ];
     }
-    [0; 3]
+    [sc.hc_normed.ptr, 0, 0, 0]
 }
 
 const fn align256(n: usize) -> usize {
@@ -878,6 +892,13 @@ struct AuxMoeScratch {
     uniq_offsets: Buf,
     uniq_slots: Buf,
     done_cnt: Buf,
+    // 3-stream full-duplex pipelined prefill staging on GPU1 (~8.5 MB VRAM, 0 overhead on decode)
+    pipe_xq: Buf,
+    pipe_xd: Buf,
+    pipe_yq: Buf,
+    pipe_yd: Buf,
+    ev_h2d: [Event; 8],
+    ev_comp: [Event; 8],
 }
 
 impl AuxMoeScratch {
@@ -914,6 +935,18 @@ impl AuxMoeScratch {
             uniq_offsets: g.alloc(256 * 4)?,
             uniq_slots: g.alloc(uniq_slots_elems * 4)?,
             done_cnt: g.alloc_zeroed(4)?,
+            pipe_xq: g.alloc(c * HIDDEN_DIM)?,
+            pipe_xd: g.alloc(c * (HIDDEN_DIM / 32) * 2)?,
+            pipe_yq: g.alloc(c * HIDDEN_DIM)?,
+            pipe_yd: g.alloc(c * (HIDDEN_DIM / 32) * 2)?,
+            ev_h2d: [
+                g.event()?, g.event()?, g.event()?, g.event()?,
+                g.event()?, g.event()?, g.event()?, g.event()?,
+            ],
+            ev_comp: [
+                g.event()?, g.event()?, g.event()?, g.event()?,
+                g.event()?, g.event()?, g.event()?, g.event()?,
+            ],
         })
     }
 }
@@ -1914,6 +1947,18 @@ impl Q4xEngine {
         Ok(image.bytes.clone())
     }
 
+    /// Encode (or hit LRU vision cache for) each attached image and return its expanded visual token count.
+    pub fn image_token_counts(&self, images: &[ImageInput]) -> Result<Vec<usize>> {
+        let mut out = Vec::with_capacity(images.len());
+        for (idx, img) in images.iter().enumerate() {
+            let enc = self
+                .encode_image_raw(&img.bytes)
+                .with_context(|| format!("encode attached image #{idx}"))?;
+            out.push(enc.n_tokens);
+        }
+        Ok(out)
+    }
+
     pub fn snapshot_state(&mut self, include_logits: bool) -> Result<EngineSnapshot> {
         self.sync_pending_rollback()?;
         let logits = if include_logits {
@@ -2233,18 +2278,34 @@ impl Q4xEngine {
             .ok()
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(MAX_EXCHANGE_TOKENS)
-            .clamp(1, MAX_EXCHANGE_TOKENS);
+            .clamp(1, PREFILL_CHUNK);
+        let eps = self.weights.cfg.text_config.rms_norm_eps as f32;
         let mut pos = 0;
         while pos < tokens.len() {
             let end = (pos + chunk_len).min(tokens.len());
             let chunk = &tokens[pos..end];
             self.forward_chunk(chunk, false, false, None)?;
-            // Compute logits for ALL `chunk.len()` rows!
+            // Compute logits for ALL `chunk.len()` rows (in 16-row slices if `chunk.len() > MAX_EXCHANGE_TOKENS`)!
             let t_len = chunk.len();
-            self.run_final_head_all(t_len)?;
-            let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, t_len * vocab)?;
-            for i in 0..t_len {
-                on_pos(pos + i, &flat[i * vocab..(i + 1) * vocab])?;
+            if t_len <= MAX_EXCHANGE_TOKENS {
+                self.run_final_head_all(t_len)?;
+                let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, t_len * vocab)?;
+                for i in 0..t_len {
+                    on_pos(pos + i, &flat[i * vocab..(i + 1) * vocab])?;
+                }
+            } else {
+                Self::run_hc_mix(&self.gpu0, &self.k0, &self.s0, &self.weights.final_hc, t_len, eps)?;
+                let mut off = 0usize;
+                while off < t_len {
+                    let sub = (t_len - off).min(MAX_EXCHANGE_TOKENS);
+                    let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
+                    self.run_lm_head_full_logits(x_ptr, self.s0.logits.ptr, sub, false)?;
+                    let flat: Vec<f32> = self.gpu0.download(self.s0.logits.ptr, sub * vocab)?;
+                    for i in 0..sub {
+                        on_pos(pos + off + i, &flat[i * vocab..(i + 1) * vocab])?;
+                    }
+                    off += sub;
+                }
             }
             pos = end;
         }
@@ -3775,7 +3836,7 @@ impl Q4xEngine {
         let mut pp_on_gpu1 = false;
         let mut next_norm_fused = false;
 
-        let do_prof = self.profile && t_len <= MAX_EXCHANGE_TOKENS && self.profile_steps < 8;
+        let do_prof = self.profile && self.profile_steps < 12;
         let mut p_ple_ms = 0.0f64;
         let mut p_hc_ms = 0.0f64;
         let mut p_gdn_ms = 0.0f64;
@@ -5084,6 +5145,52 @@ impl Q4xEngine {
                     gpu.gemm_bf16(sc.mixed_bf16.ptr, wb.ptr, y_ptr, t_len, cols, rows, rows)
                 }
                 WeightMat::Q8R { qs, d, .. } => {
+                    // Direct SM86 INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Q8_0 prefill GEMM:
+                    // 2x SM86 Tensor Core throughput (284 TOPS vs 142 TFLOPS FP16) + ZERO `w_dequant_f16` HBM roundtrip!
+                    static IMMA_PREFILL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+                    let use_imma = *IMMA_PREFILL.get_or_init(|| {
+                        std::env::var("Q4X_IMMA_PREFILL")
+                            .map_or(false, |v| v == "1" || v.eq_ignore_ascii_case("true"))
+                    });
+                    let xq_bytes = t_len * cols;
+                    let xd_off = (xq_bytes + 255) & !255;
+                    let xd_bytes = t_len * (cols / 32) * 4;
+                    if use_imma && cols % 64 == 0 && xd_off + xd_bytes <= sc.mixed_f16.bytes {
+                        let xq_ptr = sc.mixed_f16.ptr;
+                        let xd_ptr = sc.mixed_f16.ptr + xd_off as u64;
+                        if !preq8 {
+                            let nb = t_len * (cols / 32);
+                            gpu.launch(
+                                k.quantize_f32_to_q8,
+                                ((nb as u32).div_ceil(4), 1, 1),
+                                128,
+                                0,
+                                &[
+                                    Arg::P(x_ptr),
+                                    Arg::P(xq_ptr),
+                                    Arg::P(xd_ptr),
+                                    Arg::I(t_len as i32),
+                                    Arg::I(cols as i32),
+                                ],
+                            )?;
+                        }
+                        return gpu.launch(
+                            k.gemm_q8r_imma_prefill,
+                            ((rows as u32).div_ceil(64), (t_len as u32).div_ceil(64), 1),
+                            128,
+                            0,
+                            &[
+                                Arg::P(qs.ptr),
+                                Arg::P(d.ptr),
+                                Arg::P(xq_ptr),
+                                Arg::P(xd_ptr),
+                                Arg::P(y_ptr),
+                                Arg::I(rows as i32),
+                                Arg::I(cols as i32),
+                                Arg::I(t_len as i32),
+                            ],
+                        );
+                    }
                     // For huge lm_head (rows=248320) fallback to chunked GEMV; dense matrices (<=8192x2048) fit in w_dequant_f16!
                     if rows * cols * 2 > sc.w_dequant_f16.bytes {
                         let mut off = 0;
@@ -5362,10 +5469,10 @@ impl Q4xEngine {
             &[
                 Arg::P(sc.streams.ptr),
                 Arg::P(hc.hc_norm.ptr),
-                Arg::P(sc.hc_normed.ptr),
                 Arg::P(hn[0]),
                 Arg::P(hn[1]),
                 Arg::P(hn[2]),
+                Arg::P(hn[3]),
                 Arg::I(t_len as i32),
                 Arg::I(HIDDEN_DIM as i32),
                 Arg::I(4),
@@ -5395,10 +5502,10 @@ impl Q4xEngine {
                 Arg::P(sc.sub_out.ptr),
                 Arg::P(sc.hc_post.ptr),
                 Arg::P(hc.hc_norm.ptr),
-                Arg::P(sc.hc_normed.ptr),
                 Arg::P(hn[0]),
                 Arg::P(hn[1]),
                 Arg::P(hn[2]),
+                Arg::P(hn[3]),
                 Arg::I(t_len as i32),
                 Arg::I(HIDDEN_DIM as i32),
                 Arg::I(4),
@@ -5434,8 +5541,46 @@ impl Q4xEngine {
             ) = (&hc.down, &hc.up)
             {
                 debug_assert_eq!(HC_DIM, 8192);
-                let t8 = t_len <= 8;
                 let inj_ptr = hc.inject.as_ref().map_or(0, |b| b.ptr);
+                if t_len == 1 {
+                    let down_rows = 256u32 + if inj_ptr != 0 { 4 } else { 0 };
+                    gpu.launch(
+                        k.hc_down_inject_q8w_t1,
+                        (down_rows, 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_normed_bf16.ptr), // f16 normed (Q8 HC)
+                            Arg::P(dq.ptr),
+                            Arg::P(dd.ptr),
+                            Arg::P(inj_ptr),
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(if inj_ptr != 0 { sc.hc_post.ptr } else { 0 }),
+                            Arg::I(HC_DIM as i32),
+                            Arg::I(256),
+                            Arg::I(4),
+                        ],
+                    )?;
+                    gpu.launch(
+                        k.hc_up_mix_q8w_t1,
+                        ((HIDDEN_DIM / 32) as u32, 1, 1),
+                        1024,
+                        0,
+                        &[
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(sc.hc_normed.ptr),
+                            Arg::P(uq.ptr),
+                            Arg::P(ud.ptr),
+                            Arg::P(sc.mixed.ptr),
+                            Arg::P(if emit_q8 { sc.act_q8.ptr } else { 0 }),
+                            Arg::P(if emit_q8 { sc.act_d8.ptr } else { 0 }),
+                            Arg::I(HIDDEN_DIM as i32),
+                            Arg::I(4),
+                        ],
+                    )?;
+                    return Ok(emit_q8);
+                }
+                let t8 = t_len <= 8;
                 let n_tiles = 16u32 + if inj_ptr != 0 { 1 } else { 0 };
                 gpu.launch(
                     if t8 { k.hc_down_inject_q8w_mma_t8 } else { k.hc_down_inject_q8w_mma_t16 },
@@ -5500,39 +5645,49 @@ impl Q4xEngine {
                     )
                 };
                 dequant(dq, dd, 256, HC_DIM)?;
-                gpu.gemm_f16(sc.hc_normed_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_lo.ptr, t_len, HC_DIM, 256, 256)?;
-                gpu.launch(
-                    k.hc_silu_div_f16,
-                    (((t_len * 256) as u32).div_ceil(256), 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(sc.hc_lo.ptr),
-                        Arg::P(sc.hc_lo_bf16.ptr),
-                        Arg::I((t_len * 256) as i32),
-                        Arg::F(0.25),
-                    ],
-                )?;
                 if let Some(inj) = &hc.inject_f16 {
-                    gpu.gemm_f16(sc.hc_normed_bf16.ptr, inj.ptr, sc.hc_post.ptr, t_len, HC_DIM, 4, 4)?;
+                    // Fuse `[4, 8192]` inject rows right after `[256, 8192]` down -> 1 cuBLAS GEMM (saves 33.5 MB/call read!)
+                    gpu.dtod(sc.w_dequant_f16.ptr + (256 * HC_DIM * 2) as u64, inj.ptr, 4 * HC_DIM * 2)?;
+                    gpu.gemm_f16(sc.hc_normed_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_lo.ptr, t_len, HC_DIM, 260, 260)?;
                     gpu.launch(
-                        k.hc_post_act_inplace,
-                        (((t_len * 4) as u32).div_ceil(256), 1, 1),
+                        k.hc_silu_post_split_f16,
+                        (t_len as u32, 1, 1),
                         256,
                         0,
-                        &[Arg::P(sc.hc_post.ptr), Arg::I((t_len * 4) as i32), Arg::F(0.25)],
+                        &[
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(sc.hc_lo_bf16.ptr),
+                            Arg::P(sc.hc_post.ptr),
+                            Arg::I(t_len as i32),
+                            Arg::F(0.25),
+                        ],
+                    )?;
+                } else {
+                    gpu.gemm_f16(sc.hc_normed_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_lo.ptr, t_len, HC_DIM, 256, 256)?;
+                    gpu.launch(
+                        k.hc_silu_div_f16,
+                        (((t_len * 256) as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(sc.hc_lo.ptr),
+                            Arg::P(sc.hc_lo_bf16.ptr),
+                            Arg::I((t_len * 256) as i32),
+                            Arg::F(0.25),
+                        ],
                     )?;
                 }
-                dequant(uq, ud, HC_DIM, 256)?;
-                gpu.gemm_f16(sc.hc_lo_bf16.ptr, sc.w_dequant_f16.ptr, sc.hc_up_out.ptr, t_len, 256, HC_DIM, HC_DIM)?;
+                // Fused Q8 weight-only Tensor Core up + sigmoid + FP16 normed mix (eliminates hc_up_out & hc_normed FP32!)
                 gpu.launch(
-                    k.hc_apply_up_mix,
-                    (((t_len * HIDDEN_DIM) as u32).div_ceil(256), 1, 1),
+                    k.hc_up_mix_q8w_prefill,
+                    ((HIDDEN_DIM / 32) as u32, (t_len as u32).div_ceil(64), 1),
                     256,
                     0,
                     &[
-                        Arg::P(sc.hc_up_out.ptr),
-                        Arg::P(sc.hc_normed.ptr),
+                        Arg::P(sc.hc_lo_bf16.ptr),
+                        Arg::P(sc.hc_normed_bf16.ptr),
+                        Arg::P(uq.ptr),
+                        Arg::P(ud.ptr),
                         Arg::P(sc.mixed.ptr),
                         Arg::I(t_len as i32),
                         Arg::I(HIDDEN_DIM as i32),
@@ -6551,7 +6706,7 @@ impl Q4xEngine {
                         ],
                     )?;
                 } else {
-                    let score_grid_x = ((score_blocks as u32).div_ceil(128)).min(128).max(1);
+                    let score_grid_x = ((score_blocks as u32).div_ceil(4)).min(256).max(1);
                     gpu.launch(
                         k.qsa_indexer_score,
                         (score_grid_x, sub as u32, 1),
@@ -7513,101 +7668,221 @@ impl Q4xEngine {
             }
 
             // 2. GPU1 (async, overlapping GPU0's shared_expert + resident experts!):
-            //    Copies x (Q8_0 for prefill / BF16 for decode) + sel + wts into GPU1 local VRAM ONCE!
-            g1.wait_value(route_flag, seq)?;
-            let g1_preq = pool1.has_q8 && !pool1.has_trellis && !pool1.has_other_non_trellis;
-            if use_q8_xch {
-                let n16 = (sub * HIDDEN_DIM) / 16;
-                g1.launch(
-                    k1.moe_unpack_x_q8,
-                    ((n16 as u32).div_ceil(256), 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(xch_x_q8),
-                        Arg::P(xch_x_d),
-                        Arg::P(aux1.x_f32.ptr),
-                        Arg::P(xch.sel_dev()),
-                        Arg::P(xch.wts_dev()),
-                        Arg::P(aux1.sel.ptr),
-                        Arg::P(aux1.wts.ptr),
-                        Arg::P(if use_graph_flags && sub <= 8 { xch.ntok_dev() } else { 0 }),
-                        Arg::I(sub as i32),
-                        Arg::I(HIDDEN_DIM as i32),
-                    ],
-                )?;
-            } else if g1_preq {
-                let nb_x = sub * (HIDDEN_DIM / 32);
-                g1.launch(
-                    k1.moe_unpack_x_bf16_to_q8,
-                    ((nb_x as u32).div_ceil(4), 1, 1),
-                    128,
-                    0,
-                    &[
-                        Arg::P(xch.x_bf16_dev()),
-                        Arg::P(aux1.xq.ptr),
-                        Arg::P(aux1.xd.ptr),
-                        Arg::P(xch.sel_dev()),
-                        Arg::P(xch.wts_dev()),
-                        Arg::P(aux1.sel.ptr),
-                        Arg::P(aux1.wts.ptr),
-                        Arg::I(sub as i32),
-                        Arg::I(HIDDEN_DIM as i32),
-                    ],
-                )?;
+            //    For large prefill (`sub >= 512`, pure trellis, Q8 exchange), use 3-stream full-duplex
+            //    DMA pipelining (`g1.side` H2D || `g1.stream` Trellis compute || `g1.d2h` D2H) to hide
+            //    PCIe 3.0 x4 transfer time behind GPU1 expert compute!
+            static GPU1_PIPE_STAGES: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+            let pipe_stages = *GPU1_PIPE_STAGES.get_or_init(|| {
+                std::env::var("Q4X_GPU1_PIPE_STAGES")
+                    .ok()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(4)
+                    .min(8)
+            });
+            let use_g1_pipe = !use_graph_flags
+                && pure_trellis_both
+                && use_q8_xch
+                && sub >= 512
+                && pipe_stages >= 1;
+            if use_g1_pipe {
+                let n_st = pipe_stages.min(sub / 128).max(1);
+                let chunk = sub.div_ceil(n_st);
+                let d_stride_b = (HIDDEN_DIM / 32) * 2; // 128 B/tok (f16 scales)
+                let x_q8_host = xch.host_ptr(OFF_X_BF16);
+                let x_d_host = unsafe { x_q8_host.add(sub * HIDDEN_DIM) };
+                let y_q8_host = xch.host_ptr(OFF_Y_GPU1);
+                let y_d_host = unsafe { y_q8_host.add(sub * HIDDEN_DIM) };
+
+                // Stage A: H2D copy stream (`g1.side`) waits on GPU0 route_flag, copies sel+wts, then streams x_q8/d
+                g1.wait_value_side(route_flag, seq)?;
+                g1.htod_ptr_side(aux1.sel.ptr, xch.host_ptr(OFF_SEL), sub * MAX_TOPK * 4)?;
+                g1.htod_ptr_side(aux1.wts.ptr, xch.host_ptr(OFF_WTS), sub * MAX_TOPK * 4)?;
+                for m in 0..n_st {
+                    let m_off = m * chunk;
+                    if m_off >= sub {
+                        break;
+                    }
+                    let m_len = (sub - m_off).min(chunk);
+                    g1.htod_ptr_side(
+                        aux1.pipe_xq.ptr + (m_off * HIDDEN_DIM) as u64,
+                        unsafe { x_q8_host.add(m_off * HIDDEN_DIM) },
+                        m_len * HIDDEN_DIM,
+                    )?;
+                    g1.htod_ptr_side(
+                        aux1.pipe_xd.ptr + (m_off * d_stride_b) as u64,
+                        unsafe { x_d_host.add(m_off * d_stride_b) },
+                        m_len * d_stride_b,
+                    )?;
+                    g1.record_on(aux1.ev_h2d[m], g1.side)?;
+                }
+
+                // Stage B & C: Compute stream (`g1.stream`) + D2H copy stream (`g1.d2h`) run in lockstep pipeline!
+                for m in 0..n_st {
+                    let m_off = m * chunk;
+                    if m_off >= sub {
+                        break;
+                    }
+                    let m_len = (sub - m_off).min(chunk);
+                    g1.wait_event_on(aux1.ev_h2d[m], g1.stream)?;
+                    let n16 = (m_len * HIDDEN_DIM) / 16;
+                    g1.launch(
+                        k1.moe_unpack_x_q8,
+                        ((n16 as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(aux1.pipe_xq.ptr + (m_off * HIDDEN_DIM) as u64),
+                            Arg::P(aux1.pipe_xd.ptr + (m_off * d_stride_b) as u64),
+                            Arg::P(aux1.x_f32.ptr),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::P(0),
+                            Arg::I(m_len as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                        ],
+                    )?;
+                    Self::run_expert_pool(
+                        g1,
+                        k1,
+                        pool1,
+                        aux1.sel.ptr + (m_off * MAX_TOPK * 4) as u64,
+                        aux1.wts.ptr + (m_off * MAX_TOPK * 4) as u64,
+                        aux1.x_f32.ptr,
+                        aux1.xq.ptr,
+                        aux1.xd.ptr,
+                        false,
+                        aux1.h.ptr,
+                        aux1.hq.ptr,
+                        aux1.hd.ptr,
+                        aux1.x_had.ptr,
+                        aux1.gu_inner.ptr,
+                        aux1.dn_inner.ptr,
+                        aux1.n_uniq.ptr,
+                        aux1.uniq_e.ptr,
+                        aux1.uniq_cnt.ptr,
+                        aux1.uniq_offsets.ptr,
+                        aux1.uniq_slots.ptr,
+                        0,
+                        0,
+                        aux1.pipe_yq.ptr + (m_off * HIDDEN_DIM) as u64,
+                        aux1.pipe_yd.ptr + (m_off * d_stride_b) as u64,
+                        0,
+                        0,
+                        0,
+                        m_len,
+                    )?;
+                    g1.record_on(aux1.ev_comp[m], g1.stream)?;
+                    g1.wait_event_on(aux1.ev_comp[m], g1.d2h)?;
+                    g1.dtoh_ptr_d2h(
+                        unsafe { y_q8_host.add(m_off * HIDDEN_DIM) },
+                        aux1.pipe_yq.ptr + (m_off * HIDDEN_DIM) as u64,
+                        m_len * HIDDEN_DIM,
+                    )?;
+                    g1.dtoh_ptr_d2h(
+                        unsafe { y_d_host.add(m_off * d_stride_b) },
+                        aux1.pipe_yd.ptr + (m_off * d_stride_b) as u64,
+                        m_len * d_stride_b,
+                    )?;
+                }
+                g1.write_value_d2h(gpu1_flag, seq)?;
             } else {
-                let n8 = (sub * HIDDEN_DIM) / 8;
-                g1.launch(
-                    k1.moe_unpack_x_bf16,
-                    ((n8 as u32).div_ceil(256), 1, 1),
-                    256,
-                    0,
-                    &[
-                        Arg::P(xch.x_bf16_dev()),
-                        Arg::P(aux1.x_f32.ptr),
-                        Arg::P(xch.sel_dev()),
-                        Arg::P(xch.wts_dev()),
-                        Arg::P(aux1.sel.ptr),
-                        Arg::P(aux1.wts.ptr),
-                        Arg::I(sub as i32),
-                        Arg::I(HIDDEN_DIM as i32),
-                    ],
+                g1.wait_value(route_flag, seq)?;
+                let g1_preq = pool1.has_q8 && !pool1.has_trellis && !pool1.has_other_non_trellis;
+                if use_q8_xch {
+                    let n16 = (sub * HIDDEN_DIM) / 16;
+                    g1.launch(
+                        k1.moe_unpack_x_q8,
+                        ((n16 as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(xch_x_q8),
+                            Arg::P(xch_x_d),
+                            Arg::P(aux1.x_f32.ptr),
+                            Arg::P(xch.sel_dev()),
+                            Arg::P(xch.wts_dev()),
+                            Arg::P(aux1.sel.ptr),
+                            Arg::P(aux1.wts.ptr),
+                            Arg::P(if use_graph_flags && sub <= 8 { xch.ntok_dev() } else { 0 }),
+                            Arg::I(sub as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                        ],
+                    )?;
+                } else if g1_preq {
+                    let nb_x = sub * (HIDDEN_DIM / 32);
+                    g1.launch(
+                        k1.moe_unpack_x_bf16_to_q8,
+                        ((nb_x as u32).div_ceil(4), 1, 1),
+                        128,
+                        0,
+                        &[
+                            Arg::P(xch.x_bf16_dev()),
+                            Arg::P(aux1.xq.ptr),
+                            Arg::P(aux1.xd.ptr),
+                            Arg::P(xch.sel_dev()),
+                            Arg::P(xch.wts_dev()),
+                            Arg::P(aux1.sel.ptr),
+                            Arg::P(aux1.wts.ptr),
+                            Arg::I(sub as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                        ],
+                    )?;
+                } else {
+                    let n8 = (sub * HIDDEN_DIM) / 8;
+                    g1.launch(
+                        k1.moe_unpack_x_bf16,
+                        ((n8 as u32).div_ceil(256), 1, 1),
+                        256,
+                        0,
+                        &[
+                            Arg::P(xch.x_bf16_dev()),
+                            Arg::P(aux1.x_f32.ptr),
+                            Arg::P(xch.sel_dev()),
+                            Arg::P(xch.wts_dev()),
+                            Arg::P(aux1.sel.ptr),
+                            Arg::P(aux1.wts.ptr),
+                            Arg::I(sub as i32),
+                            Arg::I(HIDDEN_DIM as i32),
+                        ],
+                    )?;
+                }
+                let g1_inline_flag =
+                    pool1.has_trellis && !pool1.has_q8 && !pool1.has_other_non_trellis;
+                Self::run_expert_pool(
+                    g1,
+                    k1,
+                    pool1,
+                    aux1.sel.ptr,
+                    aux1.wts.ptr,
+                    aux1.x_f32.ptr,
+                    aux1.xq.ptr,
+                    aux1.xd.ptr,
+                    g1_preq,
+                    aux1.h.ptr,
+                    aux1.hq.ptr,
+                    aux1.hd.ptr,
+                    aux1.x_had.ptr,
+                    aux1.gu_inner.ptr,
+                    aux1.dn_inner.ptr,
+                    aux1.n_uniq.ptr,
+                    aux1.uniq_e.ptr,
+                    aux1.uniq_cnt.ptr,
+                    aux1.uniq_offsets.ptr,
+                    aux1.uniq_slots.ptr,
+                    if g1_y_bf16 { 0 } else { xch.y_gpu1_dev() },
+                    if g1_y_bf16 && !use_q8_xch { xch.y_gpu1_dev() } else { 0 },
+                    if use_q8_xch { xch_y1_q8 } else { 0 },
+                    if use_q8_xch { xch_y1_d } else { 0 },
+                    if g1_inline_flag { aux1.done_cnt.ptr } else { 0 },
+                    if g1_inline_flag { gpu1_flag } else { 0 },
+                    seq,
+                    sub,
                 )?;
-            }
-            let g1_inline_flag =
-                pool1.has_trellis && !pool1.has_q8 && !pool1.has_other_non_trellis;
-            Self::run_expert_pool(
-                g1,
-                k1,
-                pool1,
-                aux1.sel.ptr,
-                aux1.wts.ptr,
-                aux1.x_f32.ptr,
-                aux1.xq.ptr,
-                aux1.xd.ptr,
-                g1_preq,
-                aux1.h.ptr,
-                aux1.hq.ptr,
-                aux1.hd.ptr,
-                aux1.x_had.ptr,
-                aux1.gu_inner.ptr,
-                aux1.dn_inner.ptr,
-                aux1.n_uniq.ptr,
-                aux1.uniq_e.ptr,
-                aux1.uniq_cnt.ptr,
-                aux1.uniq_offsets.ptr,
-                aux1.uniq_slots.ptr,
-                if g1_y_bf16 { 0 } else { xch.y_gpu1_dev() },
-                if g1_y_bf16 && !use_q8_xch { xch.y_gpu1_dev() } else { 0 },
-                if use_q8_xch { xch_y1_q8 } else { 0 },
-                if use_q8_xch { xch_y1_d } else { 0 },
-                if g1_inline_flag { aux1.done_cnt.ptr } else { 0 },
-                if g1_inline_flag { gpu1_flag } else { 0 },
-                seq,
-                sub,
-            )?;
-            if !g1_inline_flag {
-                g1.write_value(gpu1_flag, seq)?;
+                if !g1_inline_flag {
+                    g1.write_value(gpu1_flag, seq)?;
+                }
             }
 
             // 3. GPU0 (runs in parallel with GPU1!): GPU0 experts + shared expert
@@ -7701,10 +7976,10 @@ impl Q4xEngine {
                         Arg::P(sh_out_ptr),
                         Arg::P(sh_sc_ptr),
                         Arg::P(nhc.hc_norm.ptr),
-                        Arg::P(self.s0.hc_normed.ptr),
                         Arg::P(hn[0]),
                         Arg::P(hn[1]),
                         Arg::P(hn[2]),
+                        Arg::P(hn[3]),
                         Arg::I(sub as i32),
                         Arg::I(HIDDEN_DIM as i32),
                         Arg::I(4),
@@ -7918,10 +8193,10 @@ impl Q4xEngine {
                     Arg::P(sc.sh_out.ptr),
                     Arg::P(sc.sh_scalar.ptr),
                     Arg::P(nhc.hc_norm.ptr),
-                    Arg::P(sc.hc_normed.ptr),
                     Arg::P(hn[0]),
                     Arg::P(hn[1]),
                     Arg::P(hn[2]),
+                    Arg::P(hn[3]),
                     Arg::I(t_len as i32),
                     Arg::I(HIDDEN_DIM as i32),
                     Arg::I(4),
@@ -9470,10 +9745,10 @@ impl Q4xEngine {
             &[
                 Arg::P(self.s0.ple_key.ptr),
                 Arg::P(hc.hc_norm.ptr),
-                Arg::P(self.s0.hc_normed.ptr),
                 Arg::P(hn[0]),
                 Arg::P(hn[1]),
                 Arg::P(hn[2]),
+                Arg::P(hn[3]),
                 Arg::I(sub as i32),
                 Arg::I(HIDDEN_DIM as i32),
                 Arg::I(4),

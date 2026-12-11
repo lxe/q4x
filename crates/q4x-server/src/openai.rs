@@ -60,6 +60,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub stream_options: Option<StreamOptions>,
@@ -236,7 +240,12 @@ pub async fn chat_completions(
         Ok(v) => v,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
-    let tools = parse_openai_tools(req.tools.as_deref());
+    let raw_tools = parse_openai_tools(req.tools.as_deref());
+    let (tools, tools_enabled) = match apply_openai_tool_choice(raw_tools, req.tool_choice.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    };
+    let single_tool = req.parallel_tool_calls == Some(false);
 
     let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
         Ok(ids) => ids,
@@ -323,12 +332,70 @@ pub async fn chat_completions(
             effort.is_thinking(),
             include_usage,
             tools,
+            tools_enabled,
+            single_tool,
         )
     } else {
-        complete_chat_json(st, rx, id, model, created, n_prompt, effort.is_thinking()).await
+        complete_chat_json(
+            st,
+            rx,
+            id,
+            model,
+            created,
+            n_prompt,
+            effort.is_thinking(),
+            tools,
+            tools_enabled,
+            single_tool,
+        )
+        .await
     }
 }
 
+fn apply_openai_tool_choice(
+    tools: Vec<CanonicalTool>,
+    tool_choice: Option<&Value>,
+) -> anyhow::Result<(Vec<CanonicalTool>, bool)> {
+    let Some(tc) = tool_choice else {
+        let enabled = !tools.is_empty();
+        return Ok((tools, enabled));
+    };
+    if let Some(s) = tc.as_str() {
+        return match s {
+            "none" => Ok((Vec::new(), false)),
+            "auto" | "required" => {
+                let enabled = !tools.is_empty();
+                Ok((tools, enabled))
+            }
+            other => anyhow::bail!("unsupported tool_choice {other:?}"),
+        };
+    }
+    if let Some(obj) = tc.as_object() {
+        let ty = obj.get("type").and_then(Value::as_str).unwrap_or("");
+        if ty == "none" {
+            return Ok((Vec::new(), false));
+        }
+        if ty == "auto" || ty == "required" {
+            let enabled = !tools.is_empty();
+            return Ok((tools, enabled));
+        }
+        if let Some(name) = obj
+            .get("function")
+            .and_then(|f| f.get("name"))
+            .and_then(Value::as_str)
+            .or_else(|| obj.get("name").and_then(Value::as_str))
+        {
+            let filtered: Vec<CanonicalTool> = tools.into_iter().filter(|t| t.name == name).collect();
+            if filtered.is_empty() {
+                anyhow::bail!("tool_choice requested unknown tool {name:?}");
+            }
+            return Ok((filtered, true));
+        }
+    }
+    anyhow::bail!("invalid tool_choice value")
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn complete_chat_json(
     st: Arc<AppState>,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -337,8 +404,16 @@ async fn complete_chat_json(
     created: u64,
     n_prompt: usize,
     prefilled_think_open: bool,
+    tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
-    let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+    let mut parser = AssistantStreamParser::new_with_tool_config(
+        st.tok.clone(),
+        prefilled_think_open,
+        &tools,
+        tools_enabled,
+    );
     let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
     let mut finish = FinishReason::Stop;
 
@@ -352,7 +427,15 @@ async fn complete_chat_json(
             }
             EngineEvent::Token(t) => {
                 timing.record_token();
-                let _ = parser.push_token(t);
+                let deltas = parser.push_token(t);
+                if single_tool
+                    && deltas
+                        .iter()
+                        .any(|d| matches!(d, AssistantDelta::ToolCall(_)))
+                {
+                    finish = FinishReason::Stop;
+                    break;
+                }
             }
             EngineEvent::Done { finish: f, .. } => {
                 finish = f;
@@ -440,13 +523,19 @@ fn stream_chat_sse(
     prefilled_think_open: bool,
     include_usage: bool,
     tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
     let keepalive = st.cfg.keepalive;
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
-        let mut parser =
-            AssistantStreamParser::new_with_tools(st.tok.clone(), prefilled_think_open, &tools);
+        let mut parser = AssistantStreamParser::new_with_tool_config(
+            st.tok.clone(),
+            prefilled_think_open,
+            &tools,
+            tools_enabled,
+        );
         let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut sent_role = false;
         let mut tool_idx = 0usize;
@@ -515,10 +604,20 @@ fn stream_chat_sse(
                             return;
                         }
                     }
+                    let mut hit_single_tool = false;
                     for delta in parser.push_token(t) {
+                        let is_tc = matches!(delta, AssistantDelta::ToolCall(_));
                         if !emit_chat_delta(&tx, &id, &model, created, delta, &mut tool_idx).await {
                             return;
                         }
+                        if single_tool && is_tc {
+                            hit_single_tool = true;
+                            break;
+                        }
+                    }
+                    if hit_single_tool {
+                        finish = FinishReason::Stop;
+                        break;
                     }
                 }
                 EngineEvent::Done { finish: f, .. } => {
@@ -652,6 +751,10 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
+    pub parallel_tool_calls: Option<bool>,
+    #[serde(default)]
     pub stream: bool,
     #[serde(default)]
     pub max_output_tokens: Option<usize>,
@@ -757,7 +860,12 @@ pub async fn responses(
         }
     }
 
-    let tools = parse_openai_tools(req.tools.as_deref());
+    let raw_tools = parse_openai_tools(req.tools.as_deref());
+    let (tools, tools_enabled) = match apply_openai_tool_choice(raw_tools, req.tool_choice.as_ref()) {
+        Ok(v) => v,
+        Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
+    };
+    let single_tool = req.parallel_tool_calls == Some(false);
     let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
         Ok(ids) => ids,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
@@ -824,12 +932,36 @@ pub async fn responses(
     };
 
     if req.stream {
-        stream_responses_sse(st, rx, resp_id, model, created, n_prompt, effort.is_thinking())
+        stream_responses_sse(
+            st,
+            rx,
+            resp_id,
+            model,
+            created,
+            n_prompt,
+            effort.is_thinking(),
+            tools,
+            tools_enabled,
+            single_tool,
+        )
     } else {
-        complete_responses_json(st, rx, resp_id, model, created, n_prompt, effort.is_thinking()).await
+        complete_responses_json(
+            st,
+            rx,
+            resp_id,
+            model,
+            created,
+            n_prompt,
+            effort.is_thinking(),
+            tools,
+            tools_enabled,
+            single_tool,
+        )
+        .await
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_responses_json(
     st: Arc<AppState>,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -838,8 +970,16 @@ async fn complete_responses_json(
     created: u64,
     n_prompt: usize,
     prefilled_think_open: bool,
+    tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
-    let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+    let mut parser = AssistantStreamParser::new_with_tool_config(
+        st.tok.clone(),
+        prefilled_think_open,
+        &tools,
+        tools_enabled,
+    );
     let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
 
     while let Some(ev) = rx.recv().await {
@@ -850,7 +990,14 @@ async fn complete_responses_json(
             } => timing.record_prefill(cached_prompt_tokens),
             EngineEvent::Token(t) => {
                 timing.record_token();
-                let _ = parser.push_token(t);
+                let deltas = parser.push_token(t);
+                if single_tool
+                    && deltas
+                        .iter()
+                        .any(|d| matches!(d, AssistantDelta::ToolCall(_)))
+                {
+                    break;
+                }
             }
             EngineEvent::Done { .. } => break,
             EngineEvent::Error(e) => {
@@ -906,6 +1053,7 @@ async fn complete_responses_json(
     .into_response()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_responses_sse(
     st: Arc<AppState>,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -914,12 +1062,20 @@ fn stream_responses_sse(
     created: u64,
     n_prompt: usize,
     prefilled_think_open: bool,
+    tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
     let keepalive = st.cfg.keepalive;
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
-        let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+        let mut parser = AssistantStreamParser::new_with_tool_config(
+            st.tok.clone(),
+            prefilled_think_open,
+            &tools,
+            tools_enabled,
+        );
         let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
 
         let send_ev = |tx: &mpsc::Sender<Result<Bytes, std::io::Error>>, event: &str, v: &Value| {
@@ -961,6 +1117,7 @@ fn stream_responses_sse(
                 } => timing.record_prefill(cached_prompt_tokens),
                 EngineEvent::Token(t) => {
                     timing.record_token();
+                    let mut hit_single_tool = false;
                     for delta in parser.push_token(t) {
                         match delta {
                             AssistantDelta::Reasoning(s) => {
@@ -991,8 +1148,15 @@ fn stream_responses_sse(
                                 if !send_ev(&tx, "response.output_item.done", &v).await {
                                     return;
                                 }
+                                if single_tool {
+                                    hit_single_tool = true;
+                                    break;
+                                }
                             }
                         }
+                    }
+                    if hit_single_tool {
+                        break;
                     }
                 }
                 EngineEvent::Done { .. } => break,

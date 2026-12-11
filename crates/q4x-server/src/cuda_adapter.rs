@@ -243,6 +243,18 @@ impl InferenceEngine for CudaEngine {
         self.inner.encode_image(&ci)
     }
 
+    fn image_token_counts(&mut self, images: &[ImageInput]) -> Result<Vec<usize>> {
+        let cuda_imgs: Vec<q4x_cuda::ImageInput> = images
+            .iter()
+            .map(|i| q4x_cuda::ImageInput {
+                bytes: i.bytes.clone(),
+                mime_type: i.mime_type.clone(),
+                token_offset: i.token_offset,
+            })
+            .collect();
+        self.inner.image_token_counts(&cuda_imgs)
+    }
+
     fn stats(&self) -> EngineStats {
         let s = self.inner.stats();
         EngineStats {

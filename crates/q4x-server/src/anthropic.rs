@@ -31,6 +31,8 @@ pub struct MessagesRequest {
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
     #[serde(default)]
+    pub tool_choice: Option<Value>,
+    #[serde(default)]
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub stream: bool,
@@ -112,7 +114,18 @@ pub async fn messages(
                 );
             }
         };
-    let tools = parse_anthropic_tools(req.tools.as_deref());
+    let raw_tools = parse_anthropic_tools(req.tools.as_deref());
+    let (tools, tools_enabled, single_tool) =
+        match apply_anthropic_tool_choice(raw_tools, req.tool_choice.as_ref()) {
+            Ok(v) => v,
+            Err(e) => {
+                return anthropic_error(
+                    StatusCode::BAD_REQUEST,
+                    "invalid_request_error",
+                    e.to_string(),
+                );
+            }
+        };
 
     let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
         Ok(ids) => ids,
@@ -191,9 +204,58 @@ pub async fn messages(
             n_prompt,
             effort.is_thinking(),
             tools,
+            tools_enabled,
+            single_tool,
         )
     } else {
-        complete_anthropic_json(st, rx, msg_id, model, n_prompt, effort.is_thinking()).await
+        complete_anthropic_json(
+            st,
+            rx,
+            msg_id,
+            model,
+            n_prompt,
+            effort.is_thinking(),
+            tools,
+            tools_enabled,
+            single_tool,
+        )
+        .await
+    }
+}
+
+fn apply_anthropic_tool_choice(
+    tools: Vec<CanonicalTool>,
+    tool_choice: Option<&Value>,
+) -> anyhow::Result<(Vec<CanonicalTool>, bool, bool)> {
+    let Some(tc) = tool_choice else {
+        let enabled = !tools.is_empty();
+        return Ok((tools, enabled, false));
+    };
+    let Some(obj) = tc.as_object() else {
+        anyhow::bail!("Anthropic tool_choice must be an object");
+    };
+    let single = obj
+        .get("disable_parallel_tool_use")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    match obj.get("type").and_then(Value::as_str).unwrap_or("auto") {
+        "none" => Ok((Vec::new(), false, single)),
+        "auto" | "any" => {
+            let enabled = !tools.is_empty();
+            Ok((tools, enabled, single))
+        }
+        "tool" => {
+            let name = obj
+                .get("name")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow::anyhow!("tool_choice type=tool missing name"))?;
+            let filtered: Vec<CanonicalTool> = tools.into_iter().filter(|t| t.name == name).collect();
+            if filtered.is_empty() {
+                anyhow::bail!("tool_choice requested unknown tool {name:?}");
+            }
+            Ok((filtered, true, single))
+        }
+        other => anyhow::bail!("unsupported Anthropic tool_choice.type {other:?}"),
     }
 }
 
@@ -228,6 +290,7 @@ fn resolve_anthropic_effort(
     Ok(ReasoningEffort::High)
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn complete_anthropic_json(
     st: Arc<AppState>,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -235,8 +298,16 @@ async fn complete_anthropic_json(
     model: String,
     n_prompt: usize,
     prefilled_think_open: bool,
+    tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
-    let mut parser = AssistantStreamParser::new(st.tok.clone(), prefilled_think_open);
+    let mut parser = AssistantStreamParser::new_with_tool_config(
+        st.tok.clone(),
+        prefilled_think_open,
+        &tools,
+        tools_enabled,
+    );
     let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
     let mut finish = FinishReason::Stop;
 
@@ -248,7 +319,15 @@ async fn complete_anthropic_json(
             } => timing.record_prefill(cached_prompt_tokens),
             EngineEvent::Token(t) => {
                 timing.record_token();
-                let _ = parser.push_token(t);
+                let deltas = parser.push_token(t);
+                if single_tool
+                    && deltas
+                        .iter()
+                        .any(|d| matches!(d, AssistantDelta::ToolCall(_)))
+                {
+                    finish = FinishReason::Stop;
+                    break;
+                }
             }
             EngineEvent::Done { finish: f, .. } => {
                 finish = f;
@@ -318,6 +397,7 @@ enum ActiveBlock {
     ToolUse(usize),
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stream_anthropic_sse(
     st: Arc<AppState>,
     mut rx: mpsc::UnboundedReceiver<EngineEvent>,
@@ -326,13 +406,19 @@ fn stream_anthropic_sse(
     n_prompt: usize,
     prefilled_think_open: bool,
     tools: Vec<CanonicalTool>,
+    tools_enabled: bool,
+    single_tool: bool,
 ) -> Response {
     let keepalive = st.cfg.keepalive;
     let (tx, body_rx) = mpsc::channel::<Result<Bytes, std::io::Error>>(64);
 
     tokio::spawn(async move {
-        let mut parser =
-            AssistantStreamParser::new_with_tools(st.tok.clone(), prefilled_think_open, &tools);
+        let mut parser = AssistantStreamParser::new_with_tool_config(
+            st.tok.clone(),
+            prefilled_think_open,
+            &tools,
+            tools_enabled,
+        );
         let mut timing = RequestTiming::for_request(st.live.clone(), n_prompt);
         let mut started = false;
         let mut active = ActiveBlock::None;
@@ -404,7 +490,9 @@ fn stream_anthropic_sse(
                             return;
                         }
                     }
+                    let mut hit_single_tool = false;
                     for delta in parser.push_token(t) {
+                        let is_tc = matches!(delta, AssistantDelta::ToolCall(_));
                         if !emit_anthropic_delta(
                             &tx,
                             delta,
@@ -416,6 +504,14 @@ fn stream_anthropic_sse(
                         {
                             return;
                         }
+                        if single_tool && is_tc {
+                            hit_single_tool = true;
+                            break;
+                        }
+                    }
+                    if hit_single_tool {
+                        finish = FinishReason::Stop;
+                        break;
                     }
                 }
                 EngineEvent::Done { finish: f, .. } => {

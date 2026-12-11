@@ -344,6 +344,10 @@ impl InferenceEngine for MockEngine {
         Ok(out)
     }
 
+    fn image_pad_token_id(&self) -> u32 {
+        265
+    }
+
     fn stats(&self) -> EngineStats {
         self.stats.clone()
     }

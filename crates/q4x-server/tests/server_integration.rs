@@ -90,6 +90,14 @@ async fn openai_chat_non_streaming_splits_reasoning_content_and_tool_calls() {
         json!({
             "model": "Qwen4-35B-A3B",
             "messages": [{"role": "user", "content": "Weather in SF?"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "get_weather",
+                    "description": "Get weather",
+                    "parameters": {"type": "object", "properties": {"city": {"type": "string"}, "unit": {"type": "string"}}}
+                }
+            }],
             "reasoning_effort": "high",
             "temperature": 0.0
         }),
@@ -120,6 +128,14 @@ async fn openai_chat_streaming_sse_emits_reasoning_content_tool_and_timings() {
         "/v1/chat/completions",
         json!({
             "messages": [{"role": "user", "content": "Compute 42"}],
+            "tools": [{
+                "type": "function",
+                "function": {
+                    "name": "calc",
+                    "description": "Calculate",
+                    "parameters": {"type": "object", "properties": {"x": {"type": "number"}}}
+                }
+            }],
             "stream": true,
             "temperature": 0.0
         }),
@@ -259,6 +275,11 @@ async fn anthropic_messages_non_streaming_and_streaming_with_thinking_and_tool_u
             "system": "Be helpful.",
             "max_tokens": 256,
             "thinking": {"type": "enabled", "budget_tokens": 4096},
+            "tools": [{
+                "name": "search",
+                "description": "Search docs",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }],
             "temperature": 0.0,
             "messages": [{"role": "user", "content": "Search qwen4"}]
         }),
@@ -285,6 +306,11 @@ async fn anthropic_messages_non_streaming_and_streaming_with_thinking_and_tool_u
             "model": "Qwen4-35B-A3B",
             "system": "Be helpful.",
             "max_tokens": 256,
+            "tools": [{
+                "name": "search",
+                "description": "Search docs",
+                "input_schema": {"type": "object", "properties": {"q": {"type": "string"}}}
+            }],
             "stream": true,
             "temperature": 0.0,
             "messages": [{"role": "user", "content": "Search qwen4"}]
@@ -578,4 +604,239 @@ async fn overlay_models_router_and_selection() {
     )
     .await;
     assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn tool_choice_gating_and_parallel_tool_call_control() {
+    let literal_tool_reply = "Use <tool_call>\n<function=demo>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call> in prose.<|im_end|>";
+    let two_tools_reply = "Running.<tool_call>\n<function=a>\n<parameter=x>\n1\n</parameter>\n</function>\n</tool_call><tool_call>\n<function=b>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call><|im_end|>";
+    let app = build_test_app(
+        vec![literal_tool_reply, literal_tool_reply, two_tools_reply, two_tools_reply],
+        None,
+    );
+
+    // 1. Without tools, <tool_call> stays literal text
+    let (s, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Show tag syntax"}],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["choices"][0]["finish_reason"], "stop");
+    assert!(j["choices"][0]["message"].get("tool_calls").is_none());
+    assert!(j["choices"][0]["message"]["content"].as_str().unwrap().contains("<tool_call>"));
+
+    // 2. With tools + tool_choice="none", <tool_call> stays literal text
+    let tools = json!([
+        {"type": "function", "function": {"name": "a", "parameters": {"type": "object"}}},
+        {"type": "function", "function": {"name": "b", "parameters": {"type": "object"}}}
+    ]);
+    let (s, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Do not call tools"}],
+            "tools": tools,
+            "tool_choice": "none",
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["choices"][0]["finish_reason"], "stop");
+    assert!(j["choices"][0]["message"].get("tool_calls").is_none());
+
+    // 3. OpenAI parallel_tool_calls=false emits only the first tool call
+    let (s, text) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Call tools"}],
+            "tools": tools,
+            "parallel_tool_calls": false,
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["choices"][0]["finish_reason"], "tool_calls");
+    let tcs = j["choices"][0]["message"]["tool_calls"].as_array().unwrap();
+    assert_eq!(tcs.len(), 1);
+    assert_eq!(tcs[0]["function"]["name"], "a");
+
+    // 4. Anthropic disable_parallel_tool_use=true emits only the first tool_use
+    let (s, text) = post_json(
+        &app,
+        "/v1/messages",
+        json!({
+            "messages": [{"role": "user", "content": "Call tools"}],
+            "tools": [
+                {"name": "a", "input_schema": {"type": "object"}},
+                {"name": "b", "input_schema": {"type": "object"}}
+            ],
+            "thinking": {"type": "disabled"},
+            "tool_choice": {"type": "auto", "disable_parallel_tool_use": true},
+            "max_tokens": 256,
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {text}");
+    let j: Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(j["stop_reason"], "tool_use");
+    let tool_uses: Vec<&Value> = j["content"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|b| b["type"] == "tool_use")
+        .collect();
+    assert_eq!(tool_uses.len(), 1);
+    assert_eq!(tool_uses[0]["name"], "a");
+
+    // 5. Unknown named tool_choice returns 400
+    let (s, _) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [{"role": "user", "content": "Hi"}],
+            "tools": tools,
+            "tool_choice": {"type": "function", "function": {"name": "missing"}},
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn vision_multi_turn_prefix_cache_hits_same_image_and_isolates_different_image() {
+    let tok = Arc::new(MockTokenizer::new());
+    let scripted: VecDeque<Vec<u32>> = vec![
+        "It is red.<|im_end|>",
+        "Still red.<|im_end|>",
+        "Now blue.<|im_end|>",
+    ]
+    .into_iter()
+    .map(|r| tok.encode_with_special(r))
+    .collect();
+    let mcfg = MockEngineConfig {
+        vocab_size: 512,
+        context_limit: 16384,
+        supports_vision: true,
+        scripted_replies: scripted,
+        ..Default::default()
+    };
+    let cache_cfg = PrefixCacheConfig {
+        max_sessions: 4,
+        budget_bytes: 64 * 1024 * 1024,
+        anchor_stride: 32,
+        ..Default::default()
+    };
+    let engine = EngineHandle::spawn(
+        move || Ok(MockEngine::new(mcfg)),
+        cache_cfg,
+        CacheContextFingerprint::mock(),
+    )
+    .unwrap();
+    let state = AppState::new(
+        engine,
+        tok,
+        ServerConfig {
+            model_name: "Qwen4-35B-A3B".into(),
+            ctx: 16384,
+            ..Default::default()
+        },
+    );
+    let app = router(state);
+    // Two distinct synthetic payloads (MockEngine doesn't decode image bytes, only hashes them for cache keying)
+    let img_a = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+ip1sAAAAASUVORK5CYII=";
+    let img_b = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+    let (s, r1) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "system", "content": "You inspect images accurately."},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": img_a}},
+                    {"type": "text", "text": "What color is this?"}
+                ]}
+            ],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r1}");
+    let j1: Value = serde_json::from_str(&r1).unwrap();
+    assert_eq!(j1["usage"]["prompt_cache_hit_tokens"], 0);
+
+    // Turn 2 with the SAME image in history must hit the prefix cache!
+    let (s, r2) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "system", "content": "You inspect images accurately."},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": img_a}},
+                    {"type": "text", "text": "What color is this?"}
+                ]},
+                {"role": "assistant", "content": "It is red."},
+                {"role": "user", "content": "Are you sure?"}
+            ],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r2}");
+    let j2: Value = serde_json::from_str(&r2).unwrap();
+    let hit2 = j2["usage"]["prompt_cache_hit_tokens"].as_u64().unwrap();
+    assert!(hit2 > 0, "expected multi-turn vision prefix cache hit, got: {r2}");
+
+    // Turn 3 with a DIFFERENT image at the same position must NOT alias img_a's cached prefix!
+    let (s, r3) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({
+            "messages": [
+                {"role": "system", "content": "You inspect images accurately."},
+                {"role": "user", "content": [
+                    {"type": "image_url", "image_url": {"url": img_b}},
+                    {"type": "text", "text": "What color is this?"}
+                ]}
+            ],
+            "reasoning_effort": "off",
+            "temperature": 0.0
+        }),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r3}");
+    let j3: Value = serde_json::from_str(&r3).unwrap();
+    let hit3 = j3["usage"]["prompt_cache_hit_tokens"].as_u64().unwrap();
+    let prompt3 = j3["usage"]["prompt_tokens"].as_u64().unwrap();
+    assert!(
+        hit3 < prompt3 / 2,
+        "different image must not match past the image token (hit3={hit3}, prompt3={prompt3})"
+    );
 }

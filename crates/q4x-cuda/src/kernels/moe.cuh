@@ -1850,13 +1850,13 @@ extern "C" __global__ void __launch_bounds__(256) moe_combine_hc_and_norm(
     }
     ss = block_sum(ss, sh);
     const float inv = rsqrtf(ss * (1.0f / 2048.0f) + eps);
-    float* out_f = normed_f32 + base;
+    float* out_f = normed_f32 ? (normed_f32 + base) : nullptr;
     uint16_t* out_b = normed_bf16 ? (normed_bf16 + base) : nullptr;
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
         const int d = threadIdx.x + i * 256;
         const float y = vals[i] * inv * (1.0f + bf16_to_f32(w[d]));
-        out_f[d] = y;
+        if (out_f) out_f[d] = y;
         if (out_b) out_b[d] = f32_to_bf16(y);
         if (normed_f16) normed_f16[base + d] = __float2half_rn(y);
     }

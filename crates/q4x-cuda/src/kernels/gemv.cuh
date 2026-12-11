@@ -681,6 +681,193 @@ extern "C" __global__ void __launch_bounds__(128, 4) gemv_q8r_mma_t8(
     gemv_q8r_mma_tile16_t8(qs, d, xq, xd, y, s_w, blockIdx.x * 16, rows, K, T, ldx, ldy);
 }
 
+// High-throughput SM86 INT8 Tensor Core (`mma.sync.m16n8k32.s8`) Q8_0 Prefill GEMM (`T > 16`)!
+//   - Replaces `f32_to_f16` + `dequant_q8r_f16` (up to 32 MB HBM write/read!) + FP16 cuBLAS (142 TFLOPS)
+//     with direct block-32 INT8 IMMA (284 TOPS SM86 peak, zero `w_dequant_f16` roundtrip!).
+//   - 64x64 output tile per CTA (2x2 warps -> 32x32/warp = 2x4 m16n8k32 MMAs per Q8 block),
+//     double-buffered 128-bit coalesced `cp.async.cg`, conflict-free 80B SMEM stride, 21.5 KB SMEM -> 3-4 CTAs/SM!
+//   - Exact per-32-block scale multiply `fmaf(ws * xs, (float)c, acc)` matching `gemv_q8r_mma_t8`.
+//   - Coalesced `[T, rows]` epilogue via in-place SMEM transpose (`s_out[64][65]` reusing `s_w + s_x`).
+// grid (ceil(rows / 64), ceil(T / 64), 1), block 128. Requires `K % 64 == 0`.
+extern "C" __global__ void __launch_bounds__(128, 3) gemm_q8r_imma_prefill(
+    const int8_t* __restrict__ qs,  // [rows, K] i8
+    const __half* __restrict__ d,   // [rows, K/32] f16
+    const int8_t* __restrict__ xq,  // [T, K] i8
+    const float* __restrict__ xd,   // [T, K/32] f32
+    float* __restrict__ y,          // [T, rows] f32
+    int rows,
+    int K,
+    int T
+) {
+    __shared__ __align__(16) union {
+        struct {
+            int8_t s_w[2][64][80]; // 10,240 B
+            int8_t s_x[2][64][80]; // 10,240 B
+        } k;
+        float s_out[64][65];       // 16,640 B (reused for coalesced epilogue)
+    } smem;
+    __shared__ __half s_wd[2][64][2]; // 512 B
+    __shared__ float  s_xd[2][64][2]; // 1,024 B
+
+    const int r0 = (int)blockIdx.x * 64;
+    const int t0 = (int)blockIdx.y * 64;
+    const int tid = threadIdx.x;
+    const int warp = tid >> 5;   // 0..3
+    const int lane = tid & 31;   // 0..31
+    const int wr = warp >> 1;    // 0..1 (rows wr*32 .. wr*32+31)
+    const int wt = warp & 1;     // 0..1 (toks wt*32 .. wt*32+31)
+    const int gid = lane >> 2;   // 0..7
+    const int tig = lane & 3;    // 0..3
+
+    const int nb_k = K >> 5;
+    const int n_k64 = K >> 6;
+    const int ld_row0 = tid >> 2;       // 0..31
+    const int ld_row1 = ld_row0 + 32;   // 32..63
+    const int ld_col  = (tid & 3) * 16; // 0, 16, 32, 48
+    const bool vr0 = (r0 + ld_row0) < rows;
+    const bool vr1 = (r0 + ld_row1) < rows;
+    const bool vt0 = (t0 + ld_row0) < T;
+    const bool vt1 = (t0 + ld_row1) < T;
+    const int8_t* gw0 = vr0 ? (qs + (size_t)(r0 + ld_row0) * K) : qs;
+    const int8_t* gw1 = vr1 ? (qs + (size_t)(r0 + ld_row1) * K) : qs;
+    const int8_t* gx0 = vt0 ? (xq + (size_t)(t0 + ld_row0) * K) : xq;
+    const int8_t* gx1 = vt1 ? (xq + (size_t)(t0 + ld_row1) * K) : xq;
+
+    auto issue_k64 = [&](int p, int stage) {
+        const int col0 = p << 6;
+        cp_async16_cg_z(&smem.k.s_w[stage][ld_row0][ld_col], gw0 + col0 + ld_col, vr0 ? 16 : 0);
+        cp_async16_cg_z(&smem.k.s_w[stage][ld_row1][ld_col], gw1 + col0 + ld_col, vr1 ? 16 : 0);
+        cp_async16_cg_z(&smem.k.s_x[stage][ld_row0][ld_col], gx0 + col0 + ld_col, vt0 ? 16 : 0);
+        cp_async16_cg_z(&smem.k.s_x[stage][ld_row1][ld_col], gx1 + col0 + ld_col, vt1 ? 16 : 0);
+        cp_async_commit();
+        const int b0 = p << 1;
+        if (tid < 64) {
+            const int rr = r0 + tid;
+            if (rr < rows) {
+                s_wd[stage][tid][0] = __ldg(&d[(size_t)rr * nb_k + b0]);
+                s_wd[stage][tid][1] = __ldg(&d[(size_t)rr * nb_k + b0 + 1]);
+            } else {
+                s_wd[stage][tid][0] = __ushort_as_half(0);
+                s_wd[stage][tid][1] = __ushort_as_half(0);
+            }
+        } else {
+            const int ti = tid - 64;
+            const int tt = t0 + ti;
+            if (tt < T) {
+                s_xd[stage][ti][0] = __ldg(&xd[(size_t)tt * nb_k + b0]);
+                s_xd[stage][ti][1] = __ldg(&xd[(size_t)tt * nb_k + b0 + 1]);
+            } else {
+                s_xd[stage][ti][0] = 0.0f;
+                s_xd[stage][ti][1] = 0.0f;
+            }
+        }
+    };
+
+    float acc[2][4][4];
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            acc[mi][ni][0] = 0.0f;
+            acc[mi][ni][1] = 0.0f;
+            acc[mi][ni][2] = 0.0f;
+            acc[mi][ni][3] = 0.0f;
+        }
+    }
+
+    if (n_k64 > 0) {
+        issue_k64(0, 0);
+    }
+    const int r_w = wr * 32;
+    const int t_w = wt * 32;
+
+    for (int p = 0; p < n_k64; ++p) {
+        const int cur = p & 1;
+        const int nxt = cur ^ 1;
+        if (p + 1 < n_k64) {
+            issue_k64(p + 1, nxt);
+            cp_async_wait<1>();
+        } else {
+            cp_async_wait<0>();
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int sub = 0; sub < 2; ++sub) {
+            const int scol = sub << 5;
+            uint32_t a0[2], a1[2], a2[2], a3[2];
+            float ws0[2], ws1[2];
+#pragma unroll
+            for (int mi = 0; mi < 2; ++mi) {
+                const int r_lo = r_w + mi * 16 + gid;
+                const int r_hi = r_lo + 8;
+                a0[mi] = *reinterpret_cast<const uint32_t*>(&smem.k.s_w[cur][r_lo][scol + tig * 4]);
+                a1[mi] = *reinterpret_cast<const uint32_t*>(&smem.k.s_w[cur][r_hi][scol + tig * 4]);
+                a2[mi] = *reinterpret_cast<const uint32_t*>(&smem.k.s_w[cur][r_lo][scol + 16 + tig * 4]);
+                a3[mi] = *reinterpret_cast<const uint32_t*>(&smem.k.s_w[cur][r_hi][scol + 16 + tig * 4]);
+                ws0[mi] = __half2float(s_wd[cur][r_lo][sub]);
+                ws1[mi] = __half2float(s_wd[cur][r_hi][sub]);
+            }
+
+#pragma unroll
+            for (int ni = 0; ni < 4; ++ni) {
+                const int t_b = t_w + ni * 8 + gid;
+                const uint32_t b0 = *reinterpret_cast<const uint32_t*>(&smem.k.s_x[cur][t_b][scol + tig * 4]);
+                const uint32_t b1 = *reinterpret_cast<const uint32_t*>(&smem.k.s_x[cur][t_b][scol + 16 + tig * 4]);
+                const float xs0 = s_xd[cur][t_w + ni * 8 + tig * 2][sub];
+                const float xs1 = s_xd[cur][t_w + ni * 8 + tig * 2 + 1][sub];
+
+#pragma unroll
+                for (int mi = 0; mi < 2; ++mi) {
+                    int32_t c0, c1, c2, c3;
+                    asm volatile(
+                        "mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 "
+                        "{%0,%1,%2,%3}, {%4,%5,%6,%7}, {%8,%9}, {%10,%11,%12,%13};\n"
+                        : "=r"(c0), "=r"(c1), "=r"(c2), "=r"(c3)
+                        : "r"(a0[mi]), "r"(a1[mi]), "r"(a2[mi]), "r"(a3[mi]), "r"(b0), "r"(b1),
+                          "r"(0), "r"(0), "r"(0), "r"(0)
+                    );
+                    acc[mi][ni][0] = fmaf(ws0[mi] * xs0, (float)c0, acc[mi][ni][0]);
+                    acc[mi][ni][1] = fmaf(ws0[mi] * xs1, (float)c1, acc[mi][ni][1]);
+                    acc[mi][ni][2] = fmaf(ws1[mi] * xs0, (float)c2, acc[mi][ni][2]);
+                    acc[mi][ni][3] = fmaf(ws1[mi] * xs1, (float)c3, acc[mi][ni][3]);
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    // Coalesced epilogue via in-place SMEM transpose `s_out[t_local][r_local]`!
+#pragma unroll
+    for (int mi = 0; mi < 2; ++mi) {
+        const int r_lo = r_w + mi * 16 + gid;
+        const int r_hi = r_lo + 8;
+#pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            const int t_lo = t_w + ni * 8 + tig * 2;
+            smem.s_out[t_lo][r_lo]     = acc[mi][ni][0];
+            smem.s_out[t_lo + 1][r_lo] = acc[mi][ni][1];
+            smem.s_out[t_lo][r_hi]     = acc[mi][ni][2];
+            smem.s_out[t_lo + 1][r_hi] = acc[mi][ni][3];
+        }
+    }
+    __syncthreads();
+
+    // 128 threads write 64x64 floats with 100% coalesced row-major stores to `y[t, r]`!
+    const int rl = tid & 63; // 0..63
+    const int t_off = tid >> 6; // 0..1
+    const int r_out = r0 + rl;
+    if (r_out < rows) {
+#pragma unroll
+        for (int tl = t_off; tl < 64; tl += 2) {
+            const int t_out = t0 + tl;
+            if (t_out < T) {
+                y[(size_t)t_out * rows + r_out] = smem.s_out[tl][rl];
+            }
+        }
+    }
+}
+
 // Fused SM86 INT8 Tensor Core Q8_0 Draft-Head GEMM + Per-CTA Exact Top-16 for `T in 1..=8`!
 // Eliminates `df2_draft_logits` [7, 40000] HBM write+read (2.24 MB) AND `sampler_topk_p1` (~38 us)!
 // Each CTA strides across `rows` in 16-row tiles, maintains exact descending top-16 per token in SMEM

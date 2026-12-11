@@ -340,6 +340,7 @@ pub struct AssistantStreamParser {
     tool_emitted_len: usize,
     tool_stream: Option<ToolCallStreamState>,
     tool_param_types: HashMap<(String, String), String>,
+    tools_enabled: bool,
     tool_call_seq: usize,
     /// Whether we saw any token yet (for optional leading `<think>` if prompt didn't prefill it).
     seen_any: bool,
@@ -350,17 +351,27 @@ pub struct AssistantStreamParser {
 }
 
 impl AssistantStreamParser {
-    /// Create a parser for a generation stream without tool schema hints.
+    /// Create a parser for a generation stream without tool schema hints (tool parsing enabled for legacy callers/tests).
     pub fn new(tok: Arc<dyn ChatTokenizer>, prefilled_think_open: bool) -> Self {
-        Self::new_with_tools(tok, prefilled_think_open, &[])
+        Self::new_with_tool_config(tok, prefilled_think_open, &[], true)
     }
 
     /// Create a parser for a generation stream with tool parameter schemas for optimal
-    /// incremental string/JSON streaming inside `<tool_call>`.
+    /// incremental string/JSON streaming inside `<tool_call>`. Tool-call parsing is gated on `!tools.is_empty()`.
     pub fn new_with_tools(
         tok: Arc<dyn ChatTokenizer>,
         prefilled_think_open: bool,
         tools: &[CanonicalTool],
+    ) -> Self {
+        Self::new_with_tool_config(tok, prefilled_think_open, tools, !tools.is_empty())
+    }
+
+    /// Create a parser with explicit tool schema hints and tool-call parsing gate.
+    pub fn new_with_tool_config(
+        tok: Arc<dyn ChatTokenizer>,
+        prefilled_think_open: bool,
+        tools: &[CanonicalTool],
+        tools_enabled: bool,
     ) -> Self {
         let ids = tok.control_ids();
         Self {
@@ -378,6 +389,7 @@ impl AssistantStreamParser {
             tool_emitted_len: 0,
             tool_stream: None,
             tool_param_types: build_tool_param_types(tools),
+            tools_enabled,
             tool_call_seq: 0,
             seen_any: false,
             reasoning_acc: String::new(),
@@ -416,7 +428,7 @@ impl AssistantStreamParser {
                 }
             }
             ParserPhase::Content => {
-                if token_id == self.ids.tool_call_start {
+                if self.tools_enabled && token_id == self.ids.tool_call_start {
                     self.flush_text_span(&mut out, false);
                     self.tool_buf_ids.clear();
                     self.tool_pending_ids.clear();

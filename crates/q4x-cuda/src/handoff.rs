@@ -120,6 +120,11 @@ impl ExchangeBuf {
     }
 
     #[inline]
+    pub fn host_ptr(&self, offset: usize) -> *mut u8 {
+        unsafe { self.buf.host_ptr().add(offset) }
+    }
+
+    #[inline]
     pub fn flag_route_dev(&self) -> u64 {
         self.dev_ptr(OFF_FLAG_ROUTE)
     }
