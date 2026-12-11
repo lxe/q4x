@@ -35,6 +35,7 @@ Evaluated against exact BF16 teacher top-256 log-probs (`teacher_eval.bin`, **7,
 | BF16 Teacher (`Qwen/Qwen4-35B-A3B`) | 16.00 | 70.78 GB | — | — | `0.00000` | 100.00% | `0.00000` | 100.00% |
 | `qwen4-q8.q4x` (Profile A, Q8_0, PyTorch ref) | 8.50 | 38.03 GB | 8.37 GB | ~727K | `0.01637` | 96.66% | `0.13258` | 92.42% |
 | `qwen4-q8.q4x` (**live `q4x-cuda`**, `kv=int8`, FP32 GDN) | 8.50 | 38.03 GB | 8.37 GB | ~727K | **`0.01780`** | **96.18%** | `0.12579` | 91.47% |
+| `qwen4-6bpw-v2.q4x` (`trellis_6.0`, `α=256, σ=0.5`, **live `q4x-cuda`**, `kv=int8`, FP32 GDN) | 6.00 | 27.73 GB | 18.67 GB | 1M+ | `0.02018` | **95.79%** | `0.13280` | **91.12%** |
 | **`qwen4-best-v2.q4x`** (`trellis_backhalf_int5.2`, `α=256, σ=0.5`, **live `q4x-cuda`**, `kv=int8`, FP32 GDN) ★ | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | **`0.01892`** | **95.52%** | **`0.12779`** | **91.05%** |
 | **`qwen4-best.q4x`** (`trellis_backhalf_int5.2`, `α=32, σ=0.025`, PyTorch ref) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | `0.01941` | `95.91%` | `0.14785` | `91.56%` |
 | **`qwen4-best.q4x`** (**live `q4x-cuda`**, `kv=int8`, FP32 GDN) | **5.20** | **24.51 GB** | **21.89 GB** | **1M+** | `0.02064` | `95.79%` | `0.12854` | `91.01%` |
