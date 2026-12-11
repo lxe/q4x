@@ -3,7 +3,7 @@
 //!
 //! Qwen4 recommended defaults:
 //! - Thinking (`low`/`high`/`xhigh`): `temperature = 1.0`, `top_p = 0.95`, `top_k = 20`, `presence_penalty = 0.0`
-//! - Non-thinking (`off`):            `temperature = 0.7`, `top_p = 0.80`, `top_k = 20`, `presence_penalty = 1.5`
+//! - Non-thinking (`off`):            `temperature = 0.7`, `top_p = 0.80`, `top_k = 20`, `presence_penalty = 0.0` (opt-in via client `presence_penalty` so coding turns aren't penalized on repeated identifiers/syntax)
 
 use std::collections::HashSet;
 
@@ -67,12 +67,14 @@ impl SamplingParams {
     }
 
     /// Qwen4 recommended defaults for non-thinking mode (`reasoning_effort == off`).
+    /// Keeps `presence_penalty = 0.0` by default so long coding/tool turns aren't penalized
+    /// for reusing variable names/syntax (clients may still pass explicit `presence_penalty`).
     pub fn qwen4_non_thinking() -> Self {
         Self {
             temperature: 0.7,
             top_p: 0.80,
             top_k: 20,
-            presence_penalty: 1.5,
+            presence_penalty: 0.0,
             repetition_penalty: 1.0,
             seed: None,
         }

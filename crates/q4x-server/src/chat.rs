@@ -1346,7 +1346,7 @@ mod tests {
         assert_eq!(non.temperature, 0.7);
         assert_eq!(non.top_p, 0.80);
         assert_eq!(non.top_k, 20);
-        assert_eq!(non.presence_penalty, 1.5);
+        assert_eq!(non.presence_penalty, 0.0);
     }
 
     #[test]
