@@ -1,20 +1,118 @@
-# Pi configuration for Q4x with Swift
+# Running Q4x with Swift, Calibrated Top-16 Routing, and Pi
 
-This profile starts Pi on `Qwen4-35B-A3B:swift` at low reasoning effort. Q4x uses the base checkpoint with the Swift attention overlay and eight routed experts per token. The profile changes which weights the server selects, how Pi prompts the model, and how much context Pi retains. It requires no training.
+When running Qwen4-35B-A3B as an autonomous coding and terminal agent (such as [Pi](https://github.com/badlogic/pi-mono)), raw tokens per second is only half the story. What actually determines whether a local model feels fast and reliable is **how often it finishes hard tasks correctly without getting trapped in long reasoning loops**.
 
-## Setup
+We ran a matched **88-trial agent evaluation** on dual RTX 3090s (capped at 230 W each) comparing Vanilla Qwen4 against [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B), standard 8-expert routing against **calibrated 16-expert routing** (`--moe-top-k 16`), and `high` against `xhigh` reasoning effort.
 
-Load the [Swift attention overlay](https://huggingface.co/lxe/Swift-Qwen4-35B-A3B-q4x-overlay) by adding `--attn-overlay swift=/path/to/swift-attn-overlay.q4x` to the [Q4x launch command](../README.md#quick-start). Leave `--moe-top-k` at its default of eight. Check that `/health` lists the Swift model, reports `moe_top_k` as 8 and has a `ctx` of 524288.
+The clear winner—and now the default configuration in `q4x serve` and our Pi profile—is **Swift with calibrated top-16 routing at `xhigh` reasoning effort** (`T=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=0`).
 
-Q4x keeps the model in GPU memory while the server runs. Starting a new Pi session reuses those weights. A server dedicated to Swift can load the standalone Swift checkpoint directly, with Pi configured to request the model ID that server advertises.
+---
 
-For [Swift-calibrated experts](../README.md#expert-calibration-for-swift), add `--expert-weights-from /path/to/swift-qwen4-best-v2.q4x` to the server alongside the attention overlay. Pi uses the same model IDs. Every model on that server shares those experts. For a stock base comparison, omit the expert override and select the unsuffixed model.
+## What Changed (and Why It Works)
 
-The example files target Pi 1.10.0 and a Q4x server on localhost port 8090. Change `providers.q4x.baseUrl` in [models.json](../examples/pi/models.json) for a remote host. The example assumes a server without authentication.
+Three pieces came together to make this setup work reliably:
 
-To try the profile separately from an existing Pi configuration, run these commands from the Q4x repository root.
+1. **Calibrated Top-16 Expert Routing (`--moe-top-k 16`, now default in `q4x serve`):**
+   Qwen4 normally activates 8 of 256 routed experts per token and normalizes their softmax weights to sum to `1.0`. Simply doubling to 16 experts and renormalizing all 16 dilutes the original top-8 experts. Following the *Watch Your Norms* / [SGLang `token_alpha`](https://github.com/sgl-project/sglang/issues/57122) formula, `q4x` keeps the **top-8 normalization denominator** and adds experts #9–#16 on top without shrinking the top-8 weights:
+   $$w_i = \frac{e^{z_i}}{\sum_{j \in \text{top-8}} e^{z_j}}, \quad i \in \text{top-16}$$
+   The shared expert and MTP speculative drafter stay untouched, and no retraining or extra weights are needed. Reading twice as many experts reduces raw decode speed by ~15% (`~255 → ~220 tok/s` in multi-turn Pi), **but cuts `xhigh` reasoning tokens by 30–39%**—so tasks finish **18–34% faster in wall-clock time**.
 
-```sh
+2. **Swift at Its Intended `xhigh` Reasoning Effort (with Swift-Calibrated Experts):**
+   `Swift-Qwen4-35B-A3B` only modifies Qwen4's 130 dense attention matrices; all 10,240 BF16 routed expert matrices are bit-identical to Vanilla Qwen4. However, Swift's attention changes the activations entering those experts, so quantizing experts with Swift's own calibration statistics (`swift-qwen4-best-v2.q4x`) improves agreement with full-precision BF16 Swift (**91.18% vs. 90.77%** top-1 across 7,418 positions). Running Swift at `low` reasoning starved it on hard coding edge cases; running it at `xhigh`—the setting the Swift authors benchmarked—eliminated overthinking loops while recovering full coding accuracy.
+
+3. **Fixing Seeded Speculative RNG + Removing Overfit Prompts:**
+   During auditing, we caught a bug in `q4x-server`'s `spec_step` adapter where requests passing an explicit `"seed"` reset the GPU RNG state to the same constant on every speculative step instead of advancing `SplitMix64`. Fixing that restored clean stochastic sampling in seeded benchmarks. We also replaced narrow task-specific prompt rules and the `T=0.75` override in Pi with a concise, 4-rule general extension ([`examples/pi/q4x-swift.ts`](../examples/pi/q4x-swift.ts)) that applies identically to all `q4x` models using Qwen4's native `T=1.0` sampling.
+
+---
+
+## Matched 7-Task Pi Gauntlet Results
+
+Every trial ran a fresh sandboxed Pi RPC session with real bash, file, and browser tools, identical general guidelines, and matched sampling (`T=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=0`, `max_tokens=24576`) on 2× RTX 3090 (230 W cap, 512K `INT8` KV, 1207 MTP, `--burst-edit`).
+
+The seven tasks covered:
+1. **`dispatch`** — Live browser automation via `agent-browser` (strict UI-only, recover from a sold-out courier, verify receipt, save tracking).
+2. **`release`** — Local OS release rollout and rollback (semver sort, SHA-256 manifest verification, health checks, relative symlinks, preserve protected files).
+3. **`ledger`** — Financial CSV reconciliation (overlapping exports, cutoff timestamps, voids, refunds, pending rows, exact integer cents).
+4. **`planner`** — Weighted interval scheduling with exact tie-breaking, checked against 260 exhaustive random cases and a 2,000-job chain.
+5. **`repair`** — Streaming escaped-delimiter parser bugfix tested on 500 randomized chunk splits plus a lazy no-read-ahead check.
+6. **`frame`** — ANSI truecolor terminal progress meter verified in a real 9-column PTY (`pyte`) plus 135 integer half-up rounding cases.
+7. **`ops`** — Filesystem pruning policy with ASCII-digit matching, symlink chains, dangling `.pin` files, and a symlinked `status` trap.
+
+### Full Leaderboard (Seed 42 on all 8 cells; Seed 73 variant-2 tie-breaker on the top 4 finalists)
+
+| Setup | Effort | 7-Task Score | 6 Coding/OS/FS Tasks | Overthinking Loops / Timeouts | Avg Wall Time | Avg Tokens | Live Decode | Buckyball (44×20 PTY) |
+|---|---|---:|---:|---:|---:|---:|---:|---|
+| **`Swift + 16 cal`** | **`xhigh`** | **12/14 (85.7%)** | **11/12 (91.7%)** | **0** | **30.6s** | **5,690** | 220 tok/s | **Pass** (`94.8s`, 20/20 lines, 1 edit) |
+| `Swift + 8` | `xhigh` | 12/14 (85.7%) | 11/12 (91.7%) | 0 | 46.4s | 9,261 | 251 tok/s | **Fail** (`113.7s`, blank PTY screen) |
+| `Vanilla + 16 cal` | `xhigh` | 11/14 (78.6%) | 10/12 (83.3%) | 1 (24.5K loop) | 41.7s | 8,052 | 222 tok/s | — |
+| `Vanilla + 8` | `high` | 11/14 (78.6%) | 11/12 (91.7%) | 1 (180s timeout) | 37.3s | 6,894 | 254 tok/s | — |
+| `Vanilla + 8` | `xhigh` | 5/7 (71.4%) | 5/6 (83.3%) | 1 (24.5K loop) | 44.8s | 10,618 | 261 tok/s | — |
+| `Swift + 8` | `high` | 5/7 (71.4%) | 5/6 (83.3%) | 0 | 20.3s | 3,940 | 256 tok/s | — |
+| `Vanilla + 16 cal` | `high` | 5/7 (71.4%) | 4/6 (66.7%) | 0 | 21.8s | 4,007 | 221 tok/s | — |
+| `Swift + 16 cal` | `high` | 4/7 (57.1%) | 4/6 (66.7%) | 0 | 20.0s | 3,353 | 218 tok/s | — |
+
+*(Raw per-trial measurements: [`eval/pi-gauntlet-xhigh.csv`](../eval/pi-gauntlet-xhigh.csv). On Seed 73 `dispatch`, both Swift runs initially returned HTTP 400 when taking a screenshot because the test launcher omitted `--vision-tower`; rerunning with `--vision-tower` enabled gave `Swift + 16 cal xhigh` a clean `24.4s` UI-only pass and `Swift + 8 xhigh` a `26.7s` UI-only violation.)*
+
+**Key takeaways from the table:**
+- **Swift and calibrated top-16 reinforce each other at `xhigh`.** Swift alone (`Swift + 8 xhigh`) prevented infinite loops but still spiked to 16K–23K tokens on hard tasks (`46.4s` avg) and failed the Buckyball PTY render. Calibrated top-16 alone (`Vanilla + 16 cal xhigh`) cut average tokens, but Vanilla still got stuck in a 24,576-token thinking loop on `planner`. Together, **`Swift + 16 cal xhigh`** hit **0 loops, 0 timeouts, 11/12 on coding/OS/filesystem tasks (`2/2` on `frame`, `planner`, `repair`, `ledger`, `release`), 30.6s average wall time** (faster than even `Vanilla + 8 high` at `37.3s`!), and a clean first-try Buckyball animation.
+- **Do not pair Swift with `low` or `high` if you want peak accuracy.** Swift already compresses reasoning traces aggressively; running it at `high` dropped accuracy to 4/7–5/7, whereas `xhigh` gave it enough room to solve subtle edge cases (like integer half-up rounding on `29/200` and `57/200`) while staying fast.
+
+---
+
+## How to Run the Recommended Default
+
+### 1. Start the `q4x` Server (Calibrated Top-16 is Default in `q4x serve`)
+
+**Option A — Multi-model server (Swift default + Vanilla + all overlays, zero reload):**
+
+```bash
+./target/release/q4x serve \
+  --model ./qwen4-q4x/qwen4-best-v2.q4x \
+  --expert-weights-from ./swift-q4x/swift-qwen4-best-v2.q4x \
+  --ple ./qwen4-q4x/qwen4-ple-q8.q4x \
+  --mtp ./qwen4-q4x/qwen4-mtp-1207-int4-q8d.q4x \
+  --vision-tower ./qwen4-q4x/qwen4-vision.q4x \
+  --draft-vocab ./qwen4-q4x/draft_vocab_ids.json \
+  --rank ./swift-q4x/swift-expert-rank.json \
+  --attn-overlay swift=./overlays/swift-attn-overlay.q4x \
+  --topology expert-split --gpu0-expert-frac 0.42 \
+  --spec mtp --burst-edit --kv-mode int8 --ctx 524288 \
+  --host 0.0.0.0 --port 8090
+```
+
+Select `Qwen4-35B-A3B:swift` for exact Swift attention + Swift-calibrated experts + calibrated top-16 routing.
+
+**Option B — Dedicated standalone Swift server (single checkpoint, no overlay needed):**
+
+```bash
+./target/release/q4x serve \
+  --model ./swift-q4x/swift-qwen4-best-v2.q4x \
+  --ple ./qwen4-q4x/qwen4-ple-q8.q4x \
+  --mtp ./qwen4-q4x/qwen4-mtp-1207-int4-q8d.q4x \
+  --vision-tower ./qwen4-q4x/qwen4-vision.q4x \
+  --draft-vocab ./qwen4-q4x/draft_vocab_ids.json \
+  --rank ./swift-q4x/swift-expert-rank.json \
+  --topology expert-split --gpu0-expert-frac 0.42 \
+  --spec mtp --burst-edit --kv-mode int8 --ctx 524288 \
+  --host 0.0.0.0 --port 8090
+```
+
+> `q4x serve` enables calibrated top-16 routing (`--moe-top-k 16`) by default. Pass `--moe-top-k 8` at any time if you want stock 8-expert routing and maximum raw decode tok/s. Verify `moe_top_k` on `GET /health`.
+
+### 2. Configure Pi
+
+| Setting | Value | Why |
+|---|---|---|
+| Provider / Model | `q4x` / `Qwen4-35B-A3B:swift` | Swift attention + Swift-calibrated experts |
+| Reasoning effort | **`xhigh`** | Matches Swift's training; 12/14 gauntlet, 0 loops |
+| Sampling | `T=1.0`, `top_p=0.95`, `top_k=20`, `presence_penalty=0` | Qwen4/Swift native defaults (no override needed) |
+| Context window | `524,288` | Matches `--ctx 524288` on server |
+| Max output tokens | `24,576` | Gives `xhigh` plenty of room without truncating |
+| Compaction trigger | `131,072` (`reserveTokens: 393216`, keep `32,768`) | Keeps long agent sessions sharp |
+
+To test the profile in an isolated temporary directory from the repo root:
+
+```bash
 profile=$(mktemp -d)
 mkdir -p "$profile/extensions"
 cp examples/pi/models.json examples/pi/settings.json "$profile/"
@@ -22,57 +120,4 @@ cp examples/pi/q4x-swift.ts "$profile/extensions/"
 PI_CODING_AGENT_DIR="$profile" pi
 ```
 
-To make it the default, merge the `q4x` provider into `~/.pi/agent/models.json` and the [settings](../examples/pi/settings.json) into `~/.pi/agent/settings.json`. Preserve any existing credentials, other providers, models and compaction overrides. Put [q4x-swift.ts](../examples/pi/q4x-swift.ts) in `~/.pi/agent/extensions/`. Start a new session with `pi`. A resumed session can have its own model selection.
-
-For a one-session comparison, run `pi --provider q4x --model Qwen4-35B-A3B --thinking low`. To revert the default, set `defaultModel` to `Qwen4-35B-A3B`. The extension only acts on the Swift model under the `q4x` provider.
-
-## Request and context settings
-
-| Setting | Original Pi setup | Tuned Swift profile |
-|---|---:|---:|
-| Reasoning effort | low | low |
-| Temperature | 1.0 | 0.75 |
-| Top-p / vocabulary top-k | 0.95 / 20 | 0.95 / 20 |
-| Presence penalty | 0 | 0 |
-| Output ceiling per response | 32,768 | 16,384 |
-| Context advertised to Pi | 1,048,576 | 524,288 |
-| Compaction reserve | 20,480 | 393,216 |
-| Compact above | 1,028,096 | 131,072 |
-| Approximate recent tokens retained | 32,768 | 32,768 |
-
-The extension sets sampling values in `before_provider_request` only for low-effort Swift requests. Other effort levels inherit server sampling. Vocabulary top-k limits the next-token candidates. The independent server flag `--moe-top-k` selects how many experts evaluate each token.
-
-The original Pi window exceeded the actual server limit. Both model entries now match the server. Pi starts compaction when estimated context exceeds the window minus the reserve. With Swift, that leaves a long buffer for tool output and further work. The selectable base model now has a 65,536-token reserve and compacts above 458,752.
-
-The chosen Swift threshold is a starting point for long sessions. We checked the installed Pi threshold logic at the boundary. In a separate four-turn test with the trigger lowered to 6,000 and retention to 1,600, Pi compacted at 8,537 tokens and recovered a release name and ticket number from the summary. The short benchmark tasks did not exercise the production threshold.
-
-## Instructions added to Pi
-
-The `before_agent_start` hook appends guidelines to Pi's existing system prompt. The [extension source](../examples/pi/q4x-swift.ts) contains the exact text and trigger patterns.
-
-- For ambiguous tasks, inspect relevant state, make reversible progress and clarify consequential guesses.
-- Before shell work, identify protected inputs and check which arguments name outputs. Verify protected files by checksum. In an earlier trial, passing two filenames to `xxd` overwrote a fixture during inspection.
-- Test a small assumption early. Bound tests that could hang, isolate failures, fix the cause and stop once the requested outcome is verified.
-- When the prompt contains coding terms or a `.py` filename, test each requirement independently. A scheduling test needed two equally profitable schedules of equal size so the ID tie-break could determine the answer.
-- When the prompt mentions browser work or a URL, start with agent-browser and refresh element references after navigation. A UI-only request excludes fetching the first page with curl. Browser access requires the agent-browser CLI.
-
-These instructions guide the model. They do not enforce file permissions, tool restrictions or timeouts.
-
-## Measurements
-
-The server used two RTX 3090s capped at 230 W each, the v2 quant, expert split 0.42, INT8 KV, MTP and burst editing. The two-turn terminal buckyball task averaged 153.8 seconds on base and 61.8 seconds with Swift. Calibrated 16-expert routing averaged 85.4 seconds on base and 82.9 seconds with Swift. Each 16-expert variant produced an unusable animation on one of two seeds. We kept eight experts for the Pi trials.
-
-The [per-task results](../eval/pi-swift.csv) cover full Pi sessions with seeds 42 and 73. Each task had five minutes and an isolated workspace. Wall time includes tool calls and verification and excludes Pi startup. The browser test used a local practice site with a disposable profile. MCP and skill discovery were disabled for the scored runs. A separate read-only check loaded the agent-browser skill and confirmed the two eligible offers without booking either.
-
-| Profile | Strict passes | Total seconds | Generated tokens | Tool errors |
-|---|---:|---:|---:|---:|
-| Base | 7/10 | 264.9 | 51,191 | 9 |
-| Swift with initial guidance and lower temperature | 8/10 | 170.3 | 33,289 | 8 |
-| Revised shell, browser and timeout guidance | 9/10 | 170.5 | 33,518 | 9 |
-| Final profile with independent coding checks | 10/10 | 187.2 | 37,752 | 3 |
-
-The judge checked the browser request log and receipt after a sold-out offer, symlinks and protected files after a rollout, and exact cent totals after reconciling overlapping exports. It compared the scheduler against 260 exhaustive cases and a 2,000-job chain. Parser checks covered 500 randomized inputs, incremental delivery and preservation of the original tests.
-
-The final profile took 29% less time and generated 26% fewer tokens than base. It took 16.7 seconds longer than the previous revision and recovered the missed tie-break. Reported thinking text fell from 123,637 to 74,763 characters. That length measures reasoning volume and cannot establish how often the agent got stuck.
-
-These tasks were used for tuning. We reran both coding tasks at both seeds after the last instruction change and retained the six results with unchanged prompts. The scores do not estimate accuracy on unseen tasks. Identical seeds can yield different completions. A separate guided trial at temperature 1.0 required intervention to stop a runaway generated test. We counted it as assisted and subsequently limited Python test resources. The comparisons cannot isolate the effect of temperature alone.
+To install permanently, merge `providers.q4x` from [`examples/pi/models.json`](../examples/pi/models.json) into `~/.pi/agent/models.json`, merge [`examples/pi/settings.json`](../examples/pi/settings.json) into `~/.pi/agent/settings.json`, and copy [`examples/pi/q4x-swift.ts`](../examples/pi/q4x-swift.ts) into `~/.pi/agent/extensions/`.

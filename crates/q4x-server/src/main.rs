@@ -150,8 +150,8 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
-        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
-        #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
+        /// Target experts per token: 16 (calibrated token_alpha default, top-8 denominator) or 8 (stock). MTP stays at 8.
+        #[arg(long, default_value_t = 16, value_parser = parse_moe_top_k, conflicts_with = "mock")]
         moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override (0.0..1.0).
         #[arg(long)]
@@ -247,7 +247,7 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Fp16)]
         kv_mode: CliKvMode,
-        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
+        /// Target experts per token: 8 (stock BF16 reference default) or 16 (calibrated token_alpha).
         #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
         moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override.
@@ -335,7 +335,7 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
-        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
+        /// Target experts per token: 8 (stock) or 16 (calibrated token_alpha).
         #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
         moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override.
@@ -1050,11 +1050,13 @@ mod routing_tests {
     }
 
     #[test]
-    fn serve_routing_is_opt_in() {
+    fn serve_routing_defaults_to_calibrated_top16() {
         let default = Cli::try_parse_from(["q4x", "serve"]).unwrap();
-        assert!(matches!(default.cmd, Cmd::Serve { moe_top_k: 8, .. }));
-        let expanded = Cli::try_parse_from(["q4x", "serve", "--moe-top-k", "16"]).unwrap();
-        assert!(matches!(expanded.cmd, Cmd::Serve { moe_top_k: 16, .. }));
+        assert!(matches!(default.cmd, Cmd::Serve { moe_top_k: 16, .. }));
+        let stock = Cli::try_parse_from(["q4x", "serve", "--moe-top-k", "8"]).unwrap();
+        assert!(matches!(stock.cmd, Cmd::Serve { moe_top_k: 8, .. }));
+        let eval_default = Cli::try_parse_from(["q4x", "eval"]).unwrap();
+        assert!(matches!(eval_default.cmd, Cmd::Eval { moe_top_k: 8, .. }));
         assert!(Cli::try_parse_from(["q4x", "serve", "--moe-top-k", "12"]).is_err());
         assert!(Cli::try_parse_from(["q4x", "serve", "--mock"]).is_ok());
     }

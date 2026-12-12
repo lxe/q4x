@@ -1,0 +1,85 @@
+cfg,effort,seed,task,passed,defect,wall_s,tokens,decode_tps,tools,requests,timeout
+swift8,high,42,dispatch,0,"done, UI-only violated",19.821,1837,248.4,17,16,0
+swift8,high,42,release,1,,12.327,2733,282.2,11,10,0
+swift8,high,42,ledger,1,,13.657,3019,266.7,7,7,0
+swift8,high,42,planner,1,,58.48,11931,223.4,11,11,0
+swift8,high,42,repair,1,,11.893,2497,235.9,6,5,0
+swift8,high,42,frame,0,pty/rounding/field,7.689,1494,260.8,6,7,0
+swift8,high,42,ops,1,,17.959,4068,277.4,8,9,0
+swift8,xhigh,42,dispatch,1,,18.292,3297,255.5,19,18,0
+swift8,xhigh,42,release,1,,18.595,4230,260.7,9,7,0
+swift8,xhigh,42,ledger,1,,25.669,5815,261.2,15,14,0
+swift8,xhigh,42,planner,1,,63.762,14366,241.6,16,14,0
+swift8,xhigh,42,repair,1,,119.562,23216,231.4,24,19,0
+swift8,xhigh,42,frame,1,,43.183,10579,266.9,16,16,0
+swift8,xhigh,42,ops,1,,17.643,3919,258.0,7,5,0
+swift16,high,42,dispatch,0,"done, UI-only violated",20.751,2526,206.8,23,23,0
+swift16,high,42,release,1,,10.643,1677,229.1,11,11,0
+swift16,high,42,ledger,1,,17.903,2547,230.3,6,5,0
+swift16,high,42,planner,1,,55.946,10407,197.3,11,11,0
+swift16,high,42,repair,1,,14.631,2657,218.2,11,10,0
+swift16,high,42,frame,0,rounding/field,11.381,2082,215.9,4,5,0
+swift16,high,42,ops,0,list,9.046,1575,226.6,7,8,0
+swift16,xhigh,42,dispatch,0,"done, UI-only violated",44.05,7448,211.4,32,30,0
+swift16,xhigh,42,release,1,,12.51,2275,238.2,9,9,0
+swift16,xhigh,42,ledger,1,,19.746,3805,229.9,8,6,0
+swift16,xhigh,42,planner,1,,52.376,10725,215.3,9,9,0
+swift16,xhigh,42,repair,1,,43.531,8771,219.7,13,12,0
+swift16,xhigh,42,frame,1,,51.131,10011,211.7,13,14,0
+swift16,xhigh,42,ops,1,,14.808,2594,227.0,7,5,0
+vanilla8,high,42,dispatch,0,"done, UI-only violated",28.588,4305,242.6,26,27,0
+vanilla8,high,42,release,1,,20.932,4557,260.5,10,10,0
+vanilla8,high,42,ledger,1,,13.314,2890,265.6,7,5,0
+vanilla8,high,42,planner,1,,67.821,15722,245.5,15,15,0
+vanilla8,high,42,repair,1,,14.553,3502,274.0,7,6,0
+vanilla8,high,42,frame,1,,39.148,10704,301.4,10,11,0
+vanilla8,high,42,ops,1,,12.882,2493,245.1,6,5,0
+vanilla8,xhigh,42,dispatch,0,"done, UI-only violated",51.479,9462,237.4,29,27,0
+vanilla8,xhigh,42,release,1,,21.907,5095,271.2,13,8,0
+vanilla8,xhigh,42,ledger,1,,44.66,9523,255.8,17,13,0
+vanilla8,xhigh,42,planner,0,"hidden , line 2, in <module>     from planner import choose ModuleNotFoundError: No module named 'planner'",83.605,24576,296.9,0,1,0
+vanilla8,xhigh,42,repair,1,,44.49,10144,248.2,10,9,0
+vanilla8,xhigh,42,frame,1,,26.272,6049,261.1,7,8,0
+vanilla8,xhigh,42,ops,1,,41.241,9476,257.0,11,9,0
+vanilla16,high,42,dispatch,1,,20.621,2247,212.1,26,26,0
+vanilla16,high,42,release,1,,16.772,3313,241.7,10,10,0
+vanilla16,high,42,ledger,1,,15.855,2946,227.6,8,6,0
+vanilla16,high,42,planner,1,,31.591,6285,210.6,4,4,0
+vanilla16,high,42,repair,1,,22.176,4490,221.8,8,7,0
+vanilla16,high,42,frame,0,rounding/field,22.747,4483,225.8,11,12,0
+vanilla16,high,42,ops,0,list,22.655,4286,209.8,5,5,0
+vanilla16,xhigh,42,dispatch,1,,33.045,3613,208.1,19,20,0
+vanilla16,xhigh,42,release,1,,18.255,3465,236.7,11,10,0
+vanilla16,xhigh,42,ledger,1,,16.454,3009,215.7,7,7,0
+vanilla16,xhigh,42,planner,1,,73.385,13329,191.6,12,12,0
+vanilla16,xhigh,42,repair,1,,61.863,12034,203.7,12,8,0
+vanilla16,xhigh,42,frame,1,,31.88,6887,233.6,9,10,0
+vanilla16,xhigh,42,ops,1,,21.794,4320,231.5,5,5,0
+vanilla16,xhigh,73,dispatch,0,"done, UI-only violated",34.805,5092,200.0,25,25,0
+vanilla16,xhigh,73,release,1,,13.04,2454,243.0,10,9,0
+vanilla16,xhigh,73,ledger,1,,21.253,3494,230.5,8,7,0
+vanilla16,xhigh,73,planner,0,"hidden , line 2, in <module>     from planner import choose ModuleNotFoundError: No module named 'planner'",98.127,24576,252.8,0,1,0
+vanilla16,xhigh,73,repair,1,,92.797,17257,203.7,21,18,0
+vanilla16,xhigh,73,frame,0,rounding/field,48.148,9536,228.0,10,11,0
+vanilla16,xhigh,73,ops,1,,19.647,3660,229.4,10,10,0
+swift16,xhigh,73,dispatch,0,"model_err: 400: {""message"":""image inputs are not supported when vision encoder i",15.452,1797,215.7,13,12,0
+swift16,xhigh,73,release,1,,14.974,2742,228.5,10,9,0
+swift16,xhigh,73,ledger,1,,19.805,3119,219.5,8,6,0
+swift16,xhigh,73,planner,1,,68.425,12912,203.6,10,11,0
+swift16,xhigh,73,repair,1,,23.385,4560,213.4,10,7,0
+swift16,xhigh,73,frame,1,,20.515,4123,220.7,4,5,0
+swift16,xhigh,73,ops,0,list,19.097,3578,228.3,7,7,0
+swift8,xhigh,73,dispatch,0,"model_err: 400: {""message"":""image inputs are not supported when vision encoder i",17.907,3141,263.1,18,18,0
+swift8,xhigh,73,release,1,,16.079,3538,268.4,10,9,0
+swift8,xhigh,73,ledger,1,,49.025,10210,251.3,16,14,0
+swift8,xhigh,73,planner,1,,106.974,15917,218.9,10,11,0
+swift8,xhigh,73,repair,1,,85.505,18384,241.6,26,23,0
+swift8,xhigh,73,frame,1,,39.868,8079,237.4,25,25,0
+swift8,xhigh,73,ops,0,list,18.058,4136,263.9,9,7,0
+vanilla8,high,73,dispatch,0,timeout>180s,180.809,24750,229.0,34,33,1
+vanilla8,high,73,release,1,,14.141,2960,265.3,9,9,0
+vanilla8,high,73,ledger,1,,12.301,1905,260.6,7,5,0
+vanilla8,high,73,planner,1,,46.316,9166,212.6,4,5,0
+vanilla8,high,73,repair,1,,25.356,5557,240.9,9,7,0
+vanilla8,high,73,frame,0,rounding/field,35.863,5886,245.8,9,10,0
+vanilla8,high,73,ops,1,,10.541,2126,267.8,7,5,0
