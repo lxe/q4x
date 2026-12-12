@@ -11,8 +11,8 @@ use crate::engine::{
 use crate::sample::Sampler;
 
 pub use q4x_cuda::{
-    CvecMode, KvMode, LmHeadOverlaySpec, WriterOverlaySpec, parse_lm_head_overlay_spec,
-    parse_writer_overlay_spec,
+    AttnOverlaySpec, CvecMode, KvMode, LmHeadOverlaySpec, WriterOverlaySpec,
+    parse_attn_overlay_spec, parse_lm_head_overlay_spec, parse_writer_overlay_spec,
 };
 
 /// Configuration for constructing a CUDA-backed `CudaEngine`.
@@ -39,6 +39,7 @@ pub struct CudaEngineOptions {
     pub cvec_mode: CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    pub attn_overlays: Vec<AttnOverlaySpec>,
     pub lm_head_overlays: Vec<LmHeadOverlaySpec>,
     pub writer_overlays: Vec<WriterOverlaySpec>,
     pub tokenizer: Option<Arc<q4x_core::tokenizer::Qwen4Tokenizer>>,
@@ -96,6 +97,7 @@ impl CudaEngine {
             cvec_mode: opts.cvec_mode,
             cvec_layer_start: opts.cvec_layer_start,
             cvec_layer_end: opts.cvec_layer_end,
+            attn_overlays: opts.attn_overlays,
             lm_head_overlays: opts.lm_head_overlays,
             writer_overlays: opts.writer_overlays,
             tokenizer: opts.tokenizer,
@@ -138,11 +140,12 @@ impl InferenceEngine for CudaEngine {
 
     fn set_overlays(
         &mut self,
+        attn: Option<&str>,
         lm_head: Option<&str>,
         writer: Option<&str>,
         writer_scale: Option<f32>,
     ) -> Result<()> {
-        self.inner.set_overlays(lm_head, writer, writer_scale)
+        self.inner.set_overlays(attn, lm_head, writer, writer_scale)
     }
 
     fn set_burst_edit(&mut self, enabled: Option<bool>) -> Result<()> {

@@ -99,6 +99,8 @@ pub struct Q4xEngineConfig {
     pub cvec_mode: q4x_core::cvec::CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    /// Optional runtime dense attention overlays (e.g., `ukisai/Swift-Qwen4-35B-A3B` 130-tensor `Q8_0` `.q4x`).
+    pub attn_overlays: Vec<q4x_core::overlay::AttnOverlaySpec>,
     /// Optional runtime `lm_head` overlays (e.g., Gryphe StyleTune `Q8_0` `.q4x`).
     pub lm_head_overlays: Vec<q4x_core::overlay::LmHeadOverlaySpec>,
     /// Optional runtime writer-projection overlays (e.g., AtomicChat LoRA GGUF, OpenUncensored edit.safetensors).
@@ -136,6 +138,7 @@ impl Default for Q4xEngineConfig {
             cvec_mode: q4x_core::cvec::CvecMode::Project,
             cvec_layer_start: 1,
             cvec_layer_end: 39,
+            attn_overlays: Vec::new(),
             lm_head_overlays: Vec::new(),
             writer_overlays: Vec::new(),
             tokenizer: None,
@@ -1095,6 +1098,8 @@ pub struct Q4xEngine {
     gen_seen: std::collections::HashSet<u32>,
     /// Decode-path MTP KV-ingest CUDA graphs keyed by `sub` (`1..=7`, `streams_ptr == s0.streams.ptr`).
     mtp_ingest_graphs: HashMap<usize, GraphExec>,
+    /// Active dense attention overlay index: `0` = base checkpoint, `1..=N` = `weights.attn_overlays[i-1]`.
+    active_attn_idx: usize,
     /// Active LM head index: `0` = base checkpoint `lm_head`, `1..=N` = `weights.lm_head_overlays[i-1]`.
     active_lm_head_idx: usize,
     /// Active writer-projection overlay index (`-1` = none) and scale multiplier (`0.0` = none).
@@ -1440,6 +1445,7 @@ impl Q4xEngine {
             cvec_mode: cfg.cvec_mode,
             cvec_layer_start: cfg.cvec_layer_start,
             cvec_layer_end: cfg.cvec_layer_end,
+            attn_overlays: cfg.attn_overlays.clone(),
             lm_head_overlays: cfg.lm_head_overlays.clone(),
             writer_overlays: cfg.writer_overlays.clone(),
         };
@@ -1628,6 +1634,7 @@ impl Q4xEngine {
             mtp_chain_graphs: HashMap::new(),
             gen_seen: std::collections::HashSet::new(),
             mtp_ingest_graphs: HashMap::new(),
+            active_attn_idx: 0,
             active_lm_head_idx: 0,
             active_writer_idx: -1,
             active_writer_scale: 0.0,
@@ -1700,6 +1707,22 @@ impl Q4xEngine {
     }
 
     #[inline]
+    fn graph_overlay_key(&self) -> usize {
+        (self.active_attn_idx << 8) | self.active_lm_head_idx
+    }
+
+    #[inline]
+    fn active_attn_layer(&self, l: usize) -> Option<&crate::weights::LayerAttnOverlay> {
+        if self.active_attn_idx == 0 {
+            None
+        } else {
+            self.weights.attn_overlays[self.active_attn_idx - 1]
+                .layers
+                .get(l)
+        }
+    }
+
+    #[inline]
     fn active_lm_head(&self) -> &LmHeadMat {
         if self.active_lm_head_idx == 0 {
             &self.weights.lm_head
@@ -1720,17 +1743,36 @@ impl Q4xEngine {
         }
     }
 
-    /// Select active `lm_head` overlay and/or writer-projection overlay for subsequent steps.
+    /// Select active dense attention overlay, `lm_head` overlay, and/or writer-projection overlay for subsequent steps.
+    /// - `attn`: `None` (base) or loaded attention overlay name (e.g. `"swift"`).
     /// - `lm_head`: `None` (base) or loaded overlay name (e.g. `"styletune"`).
     /// - `writer`: `None` (disabled) or loaded overlay name (e.g. `"uncensored"`, `"openuncensored"`).
     /// - `writer_scale`: optional scale multiplier override (`None` uses the overlay's default scale).
     /// Switching writer overlays writes just 8 bytes to device memory (zero CUDA graph re-capture!).
+    /// Switching attn / lm_head overlays selects their cached per-overlay CUDA graph (0 ms after warm).
     pub fn set_overlays(
         &mut self,
+        attn: Option<&str>,
         lm_head: Option<&str>,
         writer: Option<&str>,
         writer_scale: Option<f32>,
     ) -> Result<()> {
+        let new_attn_idx = match attn {
+            None => 0usize,
+            Some(name) if name.is_empty() || name.eq_ignore_ascii_case("base") => 0usize,
+            Some(name) => self
+                .weights
+                .attn_overlays
+                .iter()
+                .position(|o| o.name.eq_ignore_ascii_case(name))
+                .map(|i| i + 1)
+                .ok_or_else(|| anyhow::anyhow!("unknown attn overlay {name:?}"))?,
+        };
+        if new_attn_idx != self.active_attn_idx {
+            self.active_attn_idx = new_attn_idx;
+            self.prelaunched_g1 = None;
+        }
+
         let new_lm_idx = match lm_head {
             None => 0usize,
             Some(name) if name.is_empty() || name.eq_ignore_ascii_case("base") => 0usize,
@@ -2452,7 +2494,7 @@ impl Q4xEngine {
                                     exp_m,
                                     exp_sparse,
                                     if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
-                                    self.active_lm_head_idx,
+                                    self.graph_overlay_key(),
                                 ))
                             } else {
                                 None
@@ -2525,7 +2567,7 @@ impl Q4xEngine {
                                     exp_m,
                                     exp_sparse,
                                     if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
-                                    self.active_lm_head_idx,
+                                    self.graph_overlay_key(),
                                 ))
                             } else {
                                 None
@@ -2590,7 +2632,7 @@ impl Q4xEngine {
                                 exp_m,
                                 exp_sparse,
                                 if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
-                                self.active_lm_head_idx,
+                                self.graph_overlay_key(),
                             ))
                         } else {
                             None
@@ -2631,7 +2673,7 @@ impl Q4xEngine {
                                 exp_m,
                                 exp_sparse,
                                 if graph_lm_mode <= 1 { graph_lm_mode } else { 2 },
-                                self.active_lm_head_idx,
+                                self.graph_overlay_key(),
                             ))
                         } else {
                             None
@@ -3154,10 +3196,11 @@ impl Q4xEngine {
                         )?;
                     }
                 }
+                let attn_ov = self.active_attn_layer(l);
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn_for(step.pass_idx, l);
-                        Self::run_gdn(&self.gpu0, &self.k0, &self.s0, gw, st, t_len, save_spec_snap, self.s0.pos_dev.ptr + 4, eps, attn_preq8)?;
+                        Self::run_gdn(&self.gpu0, &self.k0, &self.s0, gw, attn_ov, st, t_len, save_spec_snap, self.s0.pos_dev.ptr + 4, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
                         let st = self.state.qsa_for(step.pass_idx, l);
@@ -3166,6 +3209,7 @@ impl Q4xEngine {
                             &self.k0,
                             &self.s0,
                             qw,
+                            attn_ov,
                             st,
                             0,
                             self.s0.pos_dev.ptr,
@@ -3222,10 +3266,11 @@ impl Q4xEngine {
                         }
                     }
                 }
+                let attn_ov = self.active_attn_layer(l);
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn_for(step.pass_idx, l);
-                        Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, s1.pos_dev.ptr + 4, eps, attn_preq8)?;
+                        Self::run_gdn(g1, k1, s1, gw, attn_ov, st, t_len, save_spec_snap, s1.pos_dev.ptr + 4, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
                         let st = self.state.qsa_for(step.pass_idx, l);
@@ -3234,6 +3279,7 @@ impl Q4xEngine {
                             k1,
                             s1,
                             qw,
+                            attn_ov,
                             st,
                             0,
                             s1.pos_dev.ptr,
@@ -3749,7 +3795,7 @@ impl Q4xEngine {
         self.sync_pending_rollback()?;
         let pos0 = self.state.pos;
         let use_sparse = (pos0 + t_len) / QSA_POOL > 512;
-        let key = (t_len, use_sparse, lm_mode, self.active_lm_head_idx);
+        let key = (t_len, use_sparse, lm_mode, self.graph_overlay_key());
 
         // 1. Capture graph on first hit for this (t_len, use_sparse, lm_mode) bucket (M = 1..=8!)
         if !self.graphs.contains_key(&key) {
@@ -4085,6 +4131,7 @@ impl Q4xEngine {
                 }
 
                 // --- GDN or QSA ---
+                let attn_ov = self.active_attn_layer(l);
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn_for(step.pass_idx, l);
@@ -4093,6 +4140,7 @@ impl Q4xEngine {
                             &self.k0,
                             &self.s0,
                             gw,
+                            attn_ov,
                             st,
                             t_len,
                             save_spec_snap,
@@ -4114,6 +4162,7 @@ impl Q4xEngine {
                             &self.k0,
                             &self.s0,
                             qw,
+                            attn_ov,
                             st,
                             pos0,
                             0,
@@ -4197,10 +4246,11 @@ impl Q4xEngine {
                         }
                     }
                 }
+                let attn_ov = self.active_attn_layer(l);
                 match &self.weights.layers[l].attn {
                     AttnWeights::Gdn(gw) => {
                         let st = self.state.gdn_for(step.pass_idx, l);
-                        Self::run_gdn(g1, k1, s1, gw, st, t_len, save_spec_snap, 0, eps, attn_preq8)?;
+                        Self::run_gdn(g1, k1, s1, gw, attn_ov, st, t_len, save_spec_snap, 0, eps, attn_preq8)?;
                     }
                     AttnWeights::Qsa(qw) => {
                         let st = self.state.qsa_for(step.pass_idx, l);
@@ -4210,6 +4260,7 @@ impl Q4xEngine {
                             k1,
                             s1,
                             qw,
+                            attn_ov,
                             st,
                             pos0,
                             0,
@@ -6242,6 +6293,7 @@ impl Q4xEngine {
         k: &Kernels,
         sc: &Scratch,
         w: &GdnWeights,
+        attn_ov: Option<&crate::weights::LayerAttnOverlay>,
         st: &crate::state::GdnLayerState,
         t_len: usize,
         save_spec_snap: bool,
@@ -6249,6 +6301,14 @@ impl Q4xEngine {
         eps: f32,
         mixed_preq8: bool,
     ) -> Result<()> {
+        let (in_proj_qkv, in_proj_z, out_proj) = match attn_ov {
+            Some(crate::weights::LayerAttnOverlay::Gdn {
+                in_proj_qkv,
+                in_proj_z,
+                out_proj,
+            }) => (in_proj_qkv, in_proj_z, out_proj),
+            _ => (&w.in_proj_qkv, &w.in_proj_z, &w.out_proj),
+        };
         // Fused `in_proj_qkv + in_proj_z` in 1 launch for Q8R decode/verify (`T <= 8`)!
         if t_len <= 8 {
             if let (
@@ -6264,7 +6324,7 @@ impl Q4xEngine {
                     rows: rows_b,
                     ..
                 },
-            ) = (&w.in_proj_qkv, &w.in_proj_z)
+            ) = (in_proj_qkv, in_proj_z)
             {
                 if !mixed_preq8 {
                     let nb = t_len * (*cols / 32);
@@ -6326,14 +6386,14 @@ impl Q4xEngine {
                     )?;
                 }
             } else {
-                Self::run_linear_opt(gpu, k, sc, &w.in_proj_qkv, sc.mixed.ptr, sc.gdn_qkv.ptr, t_len, mixed_preq8)?;
-                let qkv_is_q8 = mixed_preq8 || matches!(w.in_proj_qkv, WeightMat::Q8R { .. });
-                Self::run_linear_opt(gpu, k, sc, &w.in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
+                Self::run_linear_opt(gpu, k, sc, in_proj_qkv, sc.mixed.ptr, sc.gdn_qkv.ptr, t_len, mixed_preq8)?;
+                let qkv_is_q8 = mixed_preq8 || matches!(in_proj_qkv, WeightMat::Q8R { .. });
+                Self::run_linear_opt(gpu, k, sc, in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
             }
         } else {
-            Self::run_linear_opt(gpu, k, sc, &w.in_proj_qkv, sc.mixed.ptr, sc.gdn_qkv.ptr, t_len, mixed_preq8)?;
-            let qkv_is_q8 = mixed_preq8 || matches!(w.in_proj_qkv, WeightMat::Q8R { .. });
-            Self::run_linear_opt(gpu, k, sc, &w.in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
+            Self::run_linear_opt(gpu, k, sc, in_proj_qkv, sc.mixed.ptr, sc.gdn_qkv.ptr, t_len, mixed_preq8)?;
+            let qkv_is_q8 = mixed_preq8 || matches!(in_proj_qkv, WeightMat::Q8R { .. });
+            Self::run_linear_opt(gpu, k, sc, in_proj_z, sc.mixed.ptr, sc.gdn_z.ptr, t_len, qkv_is_q8)?;
         }
 
         let mut ab_splits = 1i32;
@@ -6523,9 +6583,9 @@ impl Q4xEngine {
             }
         }
 
-        let out_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(w.out_proj, WeightMat::Q8R { .. });
+        let out_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(out_proj, WeightMat::Q8R { .. });
         let use_out_splitk = (2..=8).contains(&t_len)
-            && matches!(w.out_proj, WeightMat::Q8R { rows: 2048, cols: 4096, .. });
+            && matches!(out_proj, WeightMat::Q8R { rows: 2048, cols: 4096, .. });
         gpu.launch(
             k.gdn_gated_rmsnorm_sigmoid,
             (t_len as u32, GDN_NV as u32, 1),
@@ -6544,7 +6604,7 @@ impl Q4xEngine {
         )?;
 
         if use_out_splitk {
-            if let WeightMat::Q8R { qs, d, rows, cols } = &w.out_proj {
+            if let WeightMat::Q8R { qs, d, rows, cols } = out_proj {
                 return gpu.launch(
                     k.gemv_q8r_mma_splitk_t8,
                     ((*rows as u32).div_ceil(16), 4, 1),
@@ -6565,7 +6625,7 @@ impl Q4xEngine {
                 );
             }
         }
-        Self::run_linear_opt(gpu, k, sc, &w.out_proj, sc.gdn_y.ptr, sc.sub_out.ptr, t_len, out_q8_inplace)
+        Self::run_linear_opt(gpu, k, sc, out_proj, sc.gdn_y.ptr, sc.sub_out.ptr, t_len, out_q8_inplace)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -6574,6 +6634,7 @@ impl Q4xEngine {
         k: &Kernels,
         sc: &Scratch,
         w: &QsaWeights,
+        attn_ov: Option<&crate::weights::LayerAttnOverlay>,
         st: &crate::state::QsaLayerState,
         pos0: usize,
         pos_ptr: u64,
@@ -6587,6 +6648,15 @@ impl Q4xEngine {
         mixed_preq8: bool,
         reuse_sel: bool,
     ) -> Result<()> {
+        let (q_proj, k_proj, v_proj, o_proj) = match attn_ov {
+            Some(crate::weights::LayerAttnOverlay::Qsa {
+                q_proj,
+                k_proj,
+                v_proj,
+                o_proj,
+            }) => (q_proj, k_proj, v_proj, o_proj),
+            _ => (&w.q_proj, &w.k_proj, &w.v_proj, &w.o_proj),
+        };
         let max_ctx = st.idx_raw_k.bytes / (QSA_IDX_HD * 2);
         let max_blocks = (max_ctx / QSA_POOL).max(1);
 
@@ -6612,7 +6682,7 @@ impl Q4xEngine {
                     rows: rows_c,
                     ..
                 },
-            ) = (&w.q_proj, &w.k_proj, &w.v_proj)
+            ) = (q_proj, k_proj, v_proj)
             {
                 if !mixed_preq8 {
                     let nb = t_len * (*cols / 32);
@@ -6687,11 +6757,11 @@ impl Q4xEngine {
             }
         }
         if !did_triple {
-            Self::run_linear_opt(gpu, k, sc, &w.q_proj, sc.mixed.ptr, sc.qsa_q_full.ptr, t_len, mixed_preq8)?;
-            let q_is_q8 = mixed_preq8 || matches!(w.q_proj, WeightMat::Q8R { .. });
-            Self::run_linear_opt(gpu, k, sc, &w.k_proj, sc.mixed.ptr, sc.qsa_k.ptr, t_len, q_is_q8)?;
-            let k_is_q8 = q_is_q8 || matches!(w.k_proj, WeightMat::Q8R { .. });
-            Self::run_linear_opt(gpu, k, sc, &w.v_proj, sc.mixed.ptr, sc.qsa_v.ptr, t_len, k_is_q8)?;
+            Self::run_linear_opt(gpu, k, sc, q_proj, sc.mixed.ptr, sc.qsa_q_full.ptr, t_len, mixed_preq8)?;
+            let q_is_q8 = mixed_preq8 || matches!(q_proj, WeightMat::Q8R { .. });
+            Self::run_linear_opt(gpu, k, sc, k_proj, sc.mixed.ptr, sc.qsa_k.ptr, t_len, q_is_q8)?;
+            let k_is_q8 = q_is_q8 || matches!(k_proj, WeightMat::Q8R { .. });
+            Self::run_linear_opt(gpu, k, sc, v_proj, sc.mixed.ptr, sc.qsa_v.ptr, t_len, k_is_q8)?;
         }
         Self::run_bf16_linear(
             gpu,
@@ -6901,7 +6971,7 @@ impl Q4xEngine {
         //    - Sparse prefill (`use_sparse && pos_ptr == 0 && t_len >= 16`): SM86 FP16 Tensor Core
         //      GQA-8 Sparse Prefill (`qsa_attn_sparse_prefill_mma`) — fuses Q sigmoid gate, zero `part_o`!
         //    - Decode / verify (`t_len <= MAX_EXCHANGE_TOKENS`): Split-KV GQA-8 Shared-KV + Reduce + Q8_INPLACE!
-        let o_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(w.o_proj, WeightMat::Q8R { .. });
+        let o_q8_inplace = t_len <= MAX_EXCHANGE_TOKENS && matches!(o_proj, WeightMat::Q8R { .. });
         if !use_sparse && pos_ptr == 0 && t_len >= 16 && !o_q8_inplace {
             gpu.launch(
                 k.qsa_attn_prefill_mma,
@@ -6984,7 +7054,7 @@ impl Q4xEngine {
 
             let use_o_splitk = (2..=8).contains(&t_len)
                 && o_q8_inplace
-                && matches!(w.o_proj, WeightMat::Q8R { rows: 2048, cols: 4096, .. });
+                && matches!(o_proj, WeightMat::Q8R { rows: 2048, cols: 4096, .. });
             gpu.launch(
                 k.qsa_attn_reduce_gate,
                 (t_len as u32, QSA_NH as u32, 1),
@@ -7003,7 +7073,7 @@ impl Q4xEngine {
                 ],
             )?;
             if use_o_splitk {
-                if let WeightMat::Q8R { qs, d, rows, cols } = &w.o_proj {
+                if let WeightMat::Q8R { qs, d, rows, cols } = o_proj {
                     return gpu.launch(
                         k.gemv_q8r_mma_splitk_t8,
                         ((*rows as u32).div_ceil(16), 4, 1),
@@ -7030,7 +7100,7 @@ impl Q4xEngine {
             gpu,
             k,
             sc,
-            &w.o_proj,
+            o_proj,
             sc.qsa_attn_out.ptr,
             sc.sub_out.ptr,
             t_len,
@@ -10289,6 +10359,7 @@ impl Q4xEngine {
                 &self.k0,
                 &self.s0,
                 qw,
+                None,
                 mtp_st,
                 pos0,
                 pos_ptr,

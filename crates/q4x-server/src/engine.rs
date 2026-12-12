@@ -246,9 +246,10 @@ pub trait InferenceEngine: Send {
         Ok(())
     }
 
-    /// Select active `lm_head` and/or writer-projection overlays for subsequent steps.
+    /// Select active dense attention, `lm_head`, and/or writer-projection overlays for subsequent steps.
     fn set_overlays(
         &mut self,
+        _attn: Option<&str>,
         _lm_head: Option<&str>,
         _writer: Option<&str>,
         _writer_scale: Option<f32>,
@@ -270,9 +271,10 @@ pub trait InferenceEngine: Send {
     fn stats(&self) -> EngineStats;
 }
 
-/// Active per-request overlay selection (`lm_head` overlay + writer-projection overlay).
+/// Active per-request overlay selection (dense attention + `lm_head` + writer-projection overlays).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct OverlaySelection {
+    pub attn: Option<String>,
     pub lm_head: Option<String>,
     pub writer: Option<String>,
     pub writer_scale: Option<f32>,
@@ -280,14 +282,15 @@ pub struct OverlaySelection {
 
 impl OverlaySelection {
     pub fn cache_tag(&self) -> String {
-        if self.lm_head.is_none() && self.writer.is_none() {
+        if self.attn.is_none() && self.lm_head.is_none() && self.writer.is_none() {
             return String::new();
         }
+        let at = self.attn.as_deref().unwrap_or("");
         let lm = self.lm_head.as_deref().unwrap_or("");
         let wr = self.writer.as_deref().unwrap_or("");
         match self.writer_scale {
-            Some(sc) => format!("lm={lm};wr={wr}:{sc:.4}"),
-            None => format!("lm={lm};wr={wr}"),
+            Some(sc) => format!("at={at};lm={lm};wr={wr}:{sc:.4}"),
+            None => format!("at={at};lm={lm};wr={wr}"),
         }
     }
 }
@@ -639,6 +642,7 @@ fn execute_job<E: InferenceEngine>(
     engine.set_cvec_scale(job.params.cvec_scale)?;
     engine.set_burst_edit(job.params.burst_edit)?;
     engine.set_overlays(
+        job.params.overlays.attn.as_deref(),
         job.params.overlays.lm_head.as_deref(),
         job.params.overlays.writer.as_deref(),
         job.params.overlays.writer_scale,

@@ -55,6 +55,8 @@ pub struct MessagesRequest {
     #[serde(default)]
     pub overlays: Option<Value>,
     #[serde(default)]
+    pub attn_overlay: Option<String>,
+    #[serde(default)]
     pub lm_head_overlay: Option<String>,
     #[serde(default)]
     pub writer_overlay: Option<String>,
@@ -89,6 +91,7 @@ pub async fn messages(
     let overlays = match st.cfg.resolve_overlays(
         &model,
         req.overlays.as_ref(),
+        req.attn_overlay.as_deref(),
         req.lm_head_overlay.as_deref(),
         req.writer_overlay.as_deref(),
         req.writer_scale,

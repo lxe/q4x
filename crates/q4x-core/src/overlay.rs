@@ -23,6 +23,13 @@ pub const MAX_WRITER_OVERLAYS: usize = 8;
 /// Maximum projection rank supported per writer site (`k <= 8`; AtomicChat uses `1`, OpenUncensored uses `2`).
 pub const MAX_WRITER_RANK: usize = 8;
 
+/// Parsed CLI specification for a named `--attn-overlay <name>=<path>`.
+#[derive(Debug, Clone)]
+pub struct AttnOverlaySpec {
+    pub name: String,
+    pub path: PathBuf,
+}
+
 /// Parsed CLI specification for a named `--lm-head-overlay <name>=<path>`.
 #[derive(Debug, Clone)]
 pub struct LmHeadOverlaySpec {
@@ -36,6 +43,21 @@ pub struct WriterOverlaySpec {
     pub name: String,
     pub path: PathBuf,
     pub default_scale: f32,
+}
+
+/// Parse `<name>=<path>` for `--attn-overlay`.
+pub fn parse_attn_overlay_spec(spec: &str) -> Result<AttnOverlaySpec> {
+    let (name, path) = spec
+        .split_once('=')
+        .with_context(|| format!("expected `<name>=<path>` for --attn-overlay, got {spec:?}"))?;
+    let name = normalize_overlay_name(name)?;
+    if path.is_empty() {
+        bail!("empty path in --attn-overlay {spec:?}");
+    }
+    Ok(AttnOverlaySpec {
+        name,
+        path: PathBuf::from(path),
+    })
 }
 
 /// Parse `<name>=<path>` for `--lm-head-overlay`.
@@ -615,6 +637,10 @@ mod tests {
 
     #[test]
     fn parses_overlay_cli_specs() {
+        let attn = parse_attn_overlay_spec("Swift=/tmp/swift-attn.q4x").unwrap();
+        assert_eq!(attn.name, "swift");
+        assert_eq!(attn.path, PathBuf::from("/tmp/swift-attn.q4x"));
+
         let lm = parse_lm_head_overlay_spec("StyleTune=/tmp/st.q4x").unwrap();
         assert_eq!(lm.name, "styletune");
         assert_eq!(lm.path, PathBuf::from("/tmp/st.q4x"));

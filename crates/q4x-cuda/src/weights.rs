@@ -13,7 +13,7 @@ use anyhow::{bail, Context, Result};
 use q4x_core::config::{DFlash2Config, LayerType, Qwen4Config, Qwen4TextConfig};
 use q4x_core::cvec::{ControlVector, CvecMode};
 use q4x_core::overlay::{
-    LmHeadOverlaySpec, MAX_WRITER_OVERLAYS, WriterOverlayData, WriterOverlaySpec,
+    AttnOverlaySpec, LmHeadOverlaySpec, MAX_WRITER_OVERLAYS, WriterOverlayData, WriterOverlaySpec,
 };
 use q4x_core::format::{
     DType, DraftVocabFile, ExpertRank, Q4xFile, TensorMeta, TrellisCodebook, TrellisMeta,
@@ -769,6 +769,27 @@ impl CvecWeights {
     }
 }
 
+/// Per-layer exact dense attention weight replacement for `--attn-overlay` (e.g. `ukisai/Swift-Qwen4-35B-A3B`).
+pub enum LayerAttnOverlay {
+    Gdn {
+        in_proj_qkv: WeightMat,
+        in_proj_z: WeightMat,
+        out_proj: WeightMat,
+    },
+    Qsa {
+        q_proj: WeightMat,
+        k_proj: WeightMat,
+        v_proj: WeightMat,
+        o_proj: WeightMat,
+    },
+}
+
+/// One named dense attention overlay (130 GDN + QSA projection matrices in `Q8_0` / `BF16`, ~1.36 GB VRAM).
+pub struct NamedAttnOverlay {
+    pub name: String,
+    pub layers: Vec<LayerAttnOverlay>,
+}
+
 /// One named LM head overlay (e.g., `styletune` from Gryphe/Qwen4-35B-A3B-StyleTune).
 pub struct NamedLmHeadOverlay {
     pub name: String,
@@ -868,6 +889,8 @@ pub struct ModelWeights {
     pub lm_head: LmHeadMat,
     /// Optional contiguous 40K draft LM head (`WeightMat::Q8R` on GPU0, 85 MiB) for fast coalesced DFlash2/MTP!
     pub draft_lm_head: Option<WeightMat>,
+    /// Optional runtime dense attention overlays (e.g., `Swift-Qwen4-35B-A3B`) indexed 0..N (engine idx = 1..=N).
+    pub attn_overlays: Vec<NamedAttnOverlay>,
     /// Optional runtime `lm_head` overlays (e.g., Gryphe StyleTune) indexed 0..N (engine idx = 1..=N).
     pub lm_head_overlays: Vec<NamedLmHeadOverlay>,
     /// Optional calibrated 40K draft vocabulary token IDs uploaded to GPU0 (`[n_draft] i32`)
@@ -1568,6 +1591,7 @@ pub struct LoadOptions {
     pub cvec_mode: CvecMode,
     pub cvec_layer_start: usize,
     pub cvec_layer_end: usize,
+    pub attn_overlays: Vec<AttnOverlaySpec>,
     pub lm_head_overlays: Vec<LmHeadOverlaySpec>,
     pub writer_overlays: Vec<WriterOverlaySpec>,
 }
@@ -1997,6 +2021,23 @@ impl ModelWeights {
             _ => None,
         };
 
+        let mut attn_overlays = Vec::with_capacity(opts.attn_overlays.len());
+        for spec in &opts.attn_overlays {
+            let (ov_layers, total_bytes) =
+                load_attn_overlay(gpu0, gpu1, repack0, repack1, &layers, &spec.path)?;
+            eprintln!(
+                "[q4x] loaded attn overlay {:?} from {} ({} layers, {:.1} MiB)",
+                spec.name,
+                spec.path.display(),
+                ov_layers.len(),
+                total_bytes as f64 / (1024.0 * 1024.0),
+            );
+            attn_overlays.push(NamedAttnOverlay {
+                name: spec.name.clone(),
+                layers: ov_layers,
+            });
+        }
+
         let mut lm_head_overlays = Vec::with_capacity(opts.lm_head_overlays.len());
         for spec in &opts.lm_head_overlays {
             let (ov_lm, ov_draft) = load_lm_head_overlay(
@@ -2074,6 +2115,7 @@ impl ModelWeights {
             final_hc,
             lm_head,
             draft_lm_head,
+            attn_overlays,
             lm_head_overlays,
             draft_vocab_ids,
             draft_vocab_dev,
@@ -2726,6 +2768,65 @@ fn load_cvec_weights(
         layer_start,
         layer_end,
     })
+}
+
+fn load_attn_overlay(
+    gpu0: &Gpu,
+    gpu1: Option<&Gpu>,
+    repack0: Kernel,
+    repack1: Option<Kernel>,
+    layers: &[LayerWeights],
+    path: &Path,
+) -> Result<(Vec<LayerAttnOverlay>, usize)> {
+    let f = Q4xFile::open(path)
+        .with_context(|| format!("open attn overlay {}", path.display()))?;
+    let mut out = Vec::with_capacity(layers.len());
+    let mut total_bytes = 0usize;
+    let load_one = |g: &Gpu, rk: Kernel, name: &str| -> Result<(WeightMat, usize)> {
+        let (tm, bytes) = f.tensor_bytes(name)?;
+        let rows = tm.shape[0];
+        let cols = tm.shape[1];
+        let mat = upload_mat_bytes(g, rk, tm, bytes, rows, cols)?;
+        Ok((mat, bytes.len()))
+    };
+    for (l, lw) in layers.iter().enumerate() {
+        let (g, rk) = if lw.dense_gpu != 0 {
+            (
+                gpu1.context("attn overlay requires gpu1 for PP2 dense layer")?,
+                repack1.context("attn overlay requires repack1 for PP2 dense layer")?,
+            )
+        } else {
+            (gpu0, repack0)
+        };
+        let p = format!("model.language_model.layers.{l}");
+        match &lw.attn {
+            AttnWeights::Gdn(_) => {
+                let (in_proj_qkv, b0) = load_one(g, rk, &format!("{p}.linear_attn.in_proj_qkv.weight"))?;
+                let (in_proj_z, b1) = load_one(g, rk, &format!("{p}.linear_attn.in_proj_z.weight"))?;
+                let (out_proj, b2) = load_one(g, rk, &format!("{p}.linear_attn.out_proj.weight"))?;
+                total_bytes += b0 + b1 + b2;
+                out.push(LayerAttnOverlay::Gdn {
+                    in_proj_qkv,
+                    in_proj_z,
+                    out_proj,
+                });
+            }
+            AttnWeights::Qsa(_) => {
+                let (q_proj, b0) = load_one(g, rk, &format!("{p}.self_attn.q_proj.weight"))?;
+                let (k_proj, b1) = load_one(g, rk, &format!("{p}.self_attn.k_proj.weight"))?;
+                let (v_proj, b2) = load_one(g, rk, &format!("{p}.self_attn.v_proj.weight"))?;
+                let (o_proj, b3) = load_one(g, rk, &format!("{p}.self_attn.o_proj.weight"))?;
+                total_bytes += b0 + b1 + b2 + b3;
+                out.push(LayerAttnOverlay::Qsa {
+                    q_proj,
+                    k_proj,
+                    v_proj,
+                    o_proj,
+                });
+            }
+        }
+    }
+    Ok((out, total_bytes))
 }
 
 fn load_lm_head_overlay(

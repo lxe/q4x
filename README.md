@@ -50,7 +50,7 @@ Measured on **`qwen4-best-v2.q4x`** with `--kv-mode int8 --ctx 524288 --spec mtp
 | **4K + MTP Decode** | **460 – 672 tok/s** | 1207 multi-step MTP drafter, ~97% acceptance |
 | **Live Coding Agent (sustained)** | **292 – 390 tok/s** | Multi-turn tool calling (`T=0.7`) |
 | **Live File Edits (burst peak)** | **1,340 – 1,385 tok/s** | Suffix-automaton burst verification |
-| **VRAM Footprint (512K INT8 KV)** | **20.1 / 13.3 GiB** | Includes Vision Tower + all 4 runtime overlays |
+| **VRAM Footprint (512K INT8 KV)** | **20.1 / 13.3 GiB** | `21.3 / 13.3 GiB` with Vision Tower + all 5 overlays (incl. `swift`) |
 
 ---
 
@@ -99,18 +99,21 @@ hf download lxe/Qwen4-35B-A3B-q4x \
 
 ---
 
-## Runtime Overlays
+## Runtime Overlays & Fine-Tunes
 
-`q4x` supports loading style tunes and uncensored/abliterated writer overlays directly on top of the base checkpoint with no weight reload. Switch between base and overlay combinations per request or from the WebUI model dropdown.
+`q4x` supports loading attention overlays, style tunes, and uncensored/abliterated writer overlays directly on top of the base checkpoint with **0 ms reload time** and isolated prefix caches. Switch between base and overlay combinations per request or from the WebUI model dropdown.
 
-| Overlay | Overhead | Hugging Face | Upstream Source |
-|---|---:|---|---|
-| **`styletune`** | +532 MiB (`lm_head` + draft head) | [`lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay) | [`Gryphe/Qwen4-35B-A3B-StyleTune`](https://huggingface.co/Gryphe/Qwen4-35B-A3B-StyleTune) |
-| **`uncensored`** | 8 KB (rank-1 writer edit) | [`lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay) | [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) |
-| **`openuncensored`** | < 1 MiB (rank-2 writer edit) | [`lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay) | [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) |
-| **`orcarouter`** | 2 MiB (rank-3 writer edit) | [`lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay) | [`orcarouter/Qwen4-35B-A3B-abliterated-GGUF`](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) |
+| Overlay | CLI Flag | Extra VRAM | Hugging Face | Upstream Source |
+|---|---|---:|---|---|
+| **`swift`** *(less overthinking)* | `--attn-overlay` | +1.27 GiB (`130` `Q8_0` attn matrices) | [`lxe/Swift-Qwen4-35B-A3B-q4x-overlay`](https://huggingface.co/lxe/Swift-Qwen4-35B-A3B-q4x-overlay) | [`ukisai/Swift-Qwen4-35B-A3B`](https://huggingface.co/ukisai/Swift-Qwen4-35B-A3B) |
+| **`styletune`** *(creative writing)* | `--lm-head-overlay` | +532 MiB (`lm_head` + draft head) | [`lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-StyleTune-q4x-overlay) | [`Gryphe/Qwen4-35B-A3B-StyleTune`](https://huggingface.co/Gryphe/Qwen4-35B-A3B-StyleTune) |
+| **`uncensored`** *(AtomicChat)* | `--writer-overlay` | 8 KB (rank-1 writer edit) | [`lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-AtomicChat-Uncensored-q4x-overlay) | [`AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF`](https://huggingface.co/AtomicChat/Qwen4-35B-A3B-Uncensored-GGUF) |
+| **`openuncensored`** | `--writer-overlay` | < 1 MiB (rank-2 writer edit) | [`lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OpenUncensored-q4x-overlay) | [`OpenUncensored/Qwen4-35B-A3B-Uncensored`](https://huggingface.co/OpenUncensored/Qwen4-35B-A3B-Uncensored) |
+| **`orcarouter`** *(abliterated)* | `--writer-overlay` | 2 MiB (rank-3 writer edit) | [`lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay`](https://huggingface.co/lxe/Qwen4-35B-A3B-OrcaRouter-Abliterated-q4x-overlay) | [`orcarouter/Qwen4-35B-A3B-abliterated-GGUF`](https://huggingface.co/orcarouter/Qwen4-35B-A3B-abliterated-GGUF) |
 
-Pass `--lm-head-overlay styletune=...` and `--writer-overlay name=path:scale` to `q4x serve`, then select models such as `Qwen4-35B-A3B:styletune`, `Qwen4-35B-A3B:uncensored`, or `Qwen4-35B-A3B:styletune+openuncensored`.
+Pass `--attn-overlay swift=...`, `--lm-head-overlay styletune=...`, and `--writer-overlay name=path:scale` to `q4x serve`, then select models such as `Qwen4-35B-A3B:swift`, `Qwen4-35B-A3B:styletune`, `Qwen4-35B-A3B:uncensored`, or composed routes like `Qwen4-35B-A3B:swift+openuncensored`.
+
+> **Standalone Swift checkpoint:** A full 5.20 bpw EXL3 checkpoint freshly calibrated on Swift is also available at [`lxe/Swift-Qwen4-35B-A3B-q4x`](https://huggingface.co/lxe/Swift-Qwen4-35B-A3B-q4x).
 
 ---
 

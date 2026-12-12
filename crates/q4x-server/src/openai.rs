@@ -104,6 +104,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub overlays: Option<Value>,
     #[serde(default)]
+    pub attn_overlay: Option<String>,
+    #[serde(default)]
     pub lm_head_overlay: Option<String>,
     #[serde(default)]
     pub writer_overlay: Option<String>,
@@ -211,6 +213,7 @@ pub async fn chat_completions(
     let overlays = match st.cfg.resolve_overlays(
         &model,
         req.overlays.as_ref(),
+        req.attn_overlay.as_deref(),
         req.lm_head_overlay.as_deref(),
         req.writer_overlay.as_deref(),
         req.writer_scale,
@@ -775,6 +778,8 @@ pub struct ResponsesRequest {
     #[serde(default)]
     pub overlays: Option<Value>,
     #[serde(default)]
+    pub attn_overlay: Option<String>,
+    #[serde(default)]
     pub lm_head_overlay: Option<String>,
     #[serde(default)]
     pub writer_overlay: Option<String>,
@@ -807,6 +812,7 @@ pub async fn responses(
     let overlays = match st.cfg.resolve_overlays(
         &model,
         req.overlays.as_ref(),
+        req.attn_overlay.as_deref(),
         req.lm_head_overlay.as_deref(),
         req.writer_overlay.as_deref(),
         req.writer_scale,

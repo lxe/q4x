@@ -43,6 +43,8 @@ pub struct ServerConfig {
     pub api_key: Option<String>,
     pub keepalive: Duration,
     pub webui_dir: Option<PathBuf>,
+    /// Loaded dense attention overlay names (e.g. `["swift"]`).
+    pub attn_overlays: Vec<String>,
     /// Loaded `lm_head` overlay names (e.g. `["styletune"]`).
     pub lm_head_overlays: Vec<String>,
     /// Loaded writer-projection overlay `(name, default_scale)` pairs (e.g. `[("uncensored", 1.8)]`).
@@ -63,6 +65,7 @@ impl Default for ServerConfig {
             api_key: None,
             keepalive: DEFAULT_KEEPALIVE,
             webui_dir: None,
+            attn_overlays: Vec::new(),
             lm_head_overlays: Vec::new(),
             writer_overlays: Vec::new(),
             burst_edit: false,
@@ -72,26 +75,53 @@ impl Default for ServerConfig {
 
 impl ServerConfig {
     pub fn has_overlays(&self) -> bool {
-        !self.lm_head_overlays.is_empty() || !self.writer_overlays.is_empty()
+        !self.attn_overlays.is_empty()
+            || !self.lm_head_overlays.is_empty()
+            || !self.writer_overlays.is_empty()
     }
 
     /// Enumerate virtual model IDs advertised via `/v1/models` (base + all valid single & combined overlays).
     /// Uses `<model>:<overlay>[+<overlay>]` so llama.cpp's WebUI displays each overlay combo as an
-    /// explicit badge alongside the model name (`Qwen4 [35B-A3B] [styletune+uncensored]`).
+    /// explicit badge alongside the model name (`Qwen4 [35B-A3B] [swift+styletune+uncensored]`).
     pub fn available_models(&self) -> Vec<String> {
         let mut out = vec![self.model_name.clone()];
+        // Singles first: attn, lm_head, writer
+        for at in &self.attn_overlays {
+            out.push(format!("{}:{}", self.model_name, at));
+        }
         for lm in &self.lm_head_overlays {
             out.push(format!("{}:{}", self.model_name, lm));
         }
         for (wr, _) in &self.writer_overlays {
             out.push(format!("{}:{}", self.model_name, wr));
         }
+        // Pairs: lm+wr, attn+lm, attn+wr
         for lm in &self.lm_head_overlays {
             for (wr, _) in &self.writer_overlays {
                 out.push(format!("{}:{}+{}", self.model_name, lm, wr));
             }
         }
+        for at in &self.attn_overlays {
+            for lm in &self.lm_head_overlays {
+                out.push(format!("{}:{}+{}", self.model_name, at, lm));
+            }
+            for (wr, _) in &self.writer_overlays {
+                out.push(format!("{}:{}+{}", self.model_name, at, wr));
+            }
+            for lm in &self.lm_head_overlays {
+                for (wr, _) in &self.writer_overlays {
+                    out.push(format!("{}:{}+{}+{}", self.model_name, at, lm, wr));
+                }
+            }
+        }
         out
+    }
+
+    fn find_attn(&self, name: &str) -> Option<&str> {
+        self.attn_overlays
+            .iter()
+            .find(|n| n.eq_ignore_ascii_case(name))
+            .map(String::as_str)
     }
 
     fn find_lm_head(&self, name: &str) -> Option<&str> {
@@ -115,6 +145,7 @@ impl ServerConfig {
         &self,
         model: &str,
         overlays_json: Option<&serde_json::Value>,
+        attn_override: Option<&str>,
         lm_head_override: Option<&str>,
         writer_override: Option<&str>,
         writer_scale_override: Option<f32>,
@@ -147,7 +178,12 @@ impl ServerConfig {
                 } else {
                     (tok, None)
                 };
-                if let Some(lm) = self.find_lm_head(name) {
+                if let Some(at) = self.find_attn(name) {
+                    if sel.attn.is_some() {
+                        anyhow::bail!("cannot combine multiple attn overlays in {model:?}");
+                    }
+                    sel.attn = Some(at.to_string());
+                } else if let Some(lm) = self.find_lm_head(name) {
                     if sel.lm_head.is_some() {
                         anyhow::bail!("cannot combine multiple lm_head overlays in {model:?}");
                     }
@@ -162,7 +198,8 @@ impl ServerConfig {
                     }
                 } else {
                     anyhow::bail!(
-                        "unknown overlay {name:?} in model {model:?}; available lm_head={:?}, writer={:?}",
+                        "unknown overlay {name:?} in model {model:?}; available attn={:?}, lm_head={:?}, writer={:?}",
+                        self.attn_overlays,
                         self.lm_head_overlays,
                         self.writer_overlays.iter().map(|(n, _)| n).collect::<Vec<_>>()
                     );
@@ -187,7 +224,9 @@ impl ServerConfig {
                             ),
                             None => (s.trim(), None),
                         };
-                        if let Some(lm) = self.find_lm_head(name) {
+                        if let Some(at) = self.find_attn(name) {
+                            sel.attn = Some(at.to_string());
+                        } else if let Some(lm) = self.find_lm_head(name) {
                             sel.lm_head = Some(lm.to_string());
                         } else if let Some((wr, _)) = self.find_writer(name) {
                             sel.writer = Some(wr.to_string());
@@ -210,7 +249,13 @@ impl ServerConfig {
                             }
                             _ => anyhow::bail!("invalid value for overlay {k:?}: expected bool or number"),
                         };
-                        if let Some(lm) = self.find_lm_head(k) {
+                        if let Some(at) = self.find_attn(k) {
+                            if enabled_scale.is_some() {
+                                sel.attn = Some(at.to_string());
+                            } else if sel.attn.as_deref() == Some(at) {
+                                sel.attn = None;
+                            }
+                        } else if let Some(lm) = self.find_lm_head(k) {
                             if enabled_scale.is_some() {
                                 sel.lm_head = Some(lm.to_string());
                             } else if sel.lm_head.as_deref() == Some(lm) {
@@ -235,6 +280,15 @@ impl ServerConfig {
         }
 
         // 3. Apply explicit single-field overrides if provided.
+        if let Some(at) = attn_override {
+            if at.is_empty() || at.eq_ignore_ascii_case("base") || at.eq_ignore_ascii_case("none") {
+                sel.attn = None;
+            } else if let Some(found) = self.find_attn(at) {
+                sel.attn = Some(found.to_string());
+            } else {
+                anyhow::bail!("unknown `attn_overlay` {at:?}");
+            }
+        }
         if let Some(lm) = lm_head_override {
             if lm.is_empty() || lm.eq_ignore_ascii_case("base") || lm.eq_ignore_ascii_case("none") {
                 sel.lm_head = None;

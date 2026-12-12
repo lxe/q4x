@@ -180,6 +180,9 @@ enum Cmd {
         /// Last layer (inclusive) to apply control vector (default 39).
         #[arg(long, default_value_t = 39)]
         cvec_layer_end: usize,
+        /// Optional runtime dense attention overlay `<name>=<path.q4x>` (repeatable, e.g. `swift=/path/to/swift-attn-overlay.q4x`).
+        #[arg(long = "attn-overlay")]
+        attn_overlay: Vec<String>,
         /// Optional runtime `lm_head` overlay `<name>=<path.q4x>` (repeatable, e.g. `styletune=/path/to/styletune-lm-head.q4x`).
         #[arg(long = "lm-head-overlay")]
         lm_head_overlay: Vec<String>,
@@ -274,6 +277,9 @@ enum Cmd {
         /// Limit evaluation to first N sequences.
         #[arg(long)]
         max_seqs: Option<usize>,
+        /// Optional runtime dense attention overlay (`<name>=<path>`).
+        #[arg(long = "attn-overlay")]
+        eval_attn_overlay: Option<String>,
         /// Optional runtime `lm_head` overlay (`<name>=<path>`).
         #[arg(long = "lm-head-overlay")]
         eval_lm_head_overlay: Option<String>,
@@ -501,6 +507,7 @@ async fn main() -> Result<()> {
             cvec_mode,
             cvec_layer_start,
             cvec_layer_end,
+            attn_overlay,
             lm_head_overlay,
             writer_overlay,
             ctx,
@@ -535,6 +542,10 @@ async fn main() -> Result<()> {
                     }
                 }
             }
+            let parsed_attn_overlays: Vec<q4x_core::overlay::AttnOverlaySpec> = attn_overlay
+                .iter()
+                .map(|s| q4x_core::overlay::parse_attn_overlay_spec(s))
+                .collect::<Result<Vec<_>>>()?;
             let parsed_lm_overlays: Vec<q4x_core::overlay::LmHeadOverlaySpec> = lm_head_overlay
                 .iter()
                 .map(|s| q4x_core::overlay::parse_lm_head_overlay_spec(s))
@@ -543,6 +554,8 @@ async fn main() -> Result<()> {
                 .iter()
                 .map(|s| q4x_core::overlay::parse_writer_overlay_spec(s))
                 .collect::<Result<Vec<_>>>()?;
+            let cfg_attn_names: Vec<String> =
+                parsed_attn_overlays.iter().map(|s| s.name.clone()).collect();
             let cfg_lm_names: Vec<String> =
                 parsed_lm_overlays.iter().map(|s| s.name.clone()).collect();
             let cfg_writer_specs: Vec<(String, f32)> = parsed_writer_overlays
@@ -653,6 +666,7 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        attn_overlays: parsed_attn_overlays,
                         lm_head_overlays: parsed_lm_overlays,
                         writer_overlays: parsed_writer_overlays,
                         tokenizer: Some(tokenizer.clone()),
@@ -681,7 +695,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_lm_overlays, parsed_writer_overlays);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_attn_overlays, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -703,6 +717,7 @@ async fn main() -> Result<()> {
                     ctx,
                     api_key,
                     webui_dir: resolved_webui,
+                    attn_overlays: cfg_attn_names,
                     lm_head_overlays: cfg_lm_names,
                     writer_overlays: cfg_writer_specs,
                     burst_edit,
@@ -739,6 +754,7 @@ async fn main() -> Result<()> {
             teacher,
             per_pos,
             max_seqs,
+            eval_attn_overlay,
             eval_lm_head_overlay,
             eval_writer_overlay,
             mock,
@@ -804,6 +820,12 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        attn_overlays: eval_attn_overlay
+                            .as_deref()
+                            .map(q4x_server::cuda_adapter::parse_attn_overlay_spec)
+                            .transpose()?
+                            .into_iter()
+                            .collect(),
                         lm_head_overlays: eval_lm_head_overlay
                             .as_deref()
                             .map(q4x_server::cuda_adapter::parse_lm_head_overlay_spec)
@@ -820,12 +842,14 @@ async fn main() -> Result<()> {
                         burst_edit: false,
                         vision_tower_path: None,
                     };
+                    let act_attn = opts.attn_overlays.first().map(|s| s.name.clone());
                     let act_lm = opts.lm_head_overlays.first().map(|s| s.name.clone());
                     let act_wr = opts.writer_overlays.first().map(|s| (s.name.clone(), s.default_scale));
                     let mut eng = CudaEngine::load(opts)?;
-                    if act_lm.is_some() || act_wr.is_some() {
+                    if act_attn.is_some() || act_lm.is_some() || act_wr.is_some() {
                         use q4x_server::engine::InferenceEngine;
                         eng.set_overlays(
+                            act_attn.as_deref(),
                             act_lm.as_deref(),
                             act_wr.as_ref().map(|(n, _)| n.as_str()),
                             act_wr.as_ref().map(|(_, s)| *s),
@@ -836,7 +860,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_lm_head_overlay, eval_writer_overlay);
+                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_attn_overlay, eval_lm_head_overlay, eval_writer_overlay);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -942,6 +966,7 @@ async fn main() -> Result<()> {
                         cvec_mode: cvec_mode.into(),
                         cvec_layer_start,
                         cvec_layer_end,
+                        attn_overlays: Vec::new(),
                         lm_head_overlays: Vec::new(),
                         writer_overlays: Vec::new(),
                         tokenizer: bench_tok,

@@ -840,3 +840,113 @@ async fn vision_multi_turn_prefix_cache_hits_same_image_and_isolates_different_i
         "different image must not match past the image token (hit3={hit3}, prompt3={prompt3})"
     );
 }
+
+#[tokio::test]
+async fn attn_overlay_routing_composition_and_cache_isolation() {
+    let tok = Arc::new(MockTokenizer::new());
+    let scripted: VecDeque<Vec<u32>> = vec![
+        "Base answer.<|im_end|>",
+        "Swift answer.<|im_end|>",
+        "Swift answer again.<|im_end|>",
+        "Swift combo.<|im_end|>",
+    ]
+    .into_iter()
+    .map(|r| tok.encode_with_special(r))
+    .collect();
+    let mcfg = MockEngineConfig {
+        vocab_size: 512,
+        context_limit: 16384,
+        scripted_replies: scripted,
+        ..Default::default()
+    };
+    let cache_cfg = PrefixCacheConfig {
+        max_sessions: 4,
+        budget_bytes: 64 * 1024 * 1024,
+        anchor_stride: 32,
+        ..Default::default()
+    };
+    let engine = EngineHandle::spawn(
+        move || Ok(MockEngine::new(mcfg)),
+        cache_cfg,
+        CacheContextFingerprint::mock(),
+    )
+    .unwrap();
+    let state = AppState::new(
+        engine,
+        tok,
+        ServerConfig {
+            model_name: "Qwen4-35B-A3B".into(),
+            ctx: 16384,
+            attn_overlays: vec!["swift".into()],
+            lm_head_overlays: vec!["styletune".into()],
+            writer_overlays: vec![("uncensored".into(), 1.8)],
+            ..Default::default()
+        },
+    );
+    let app = router(state);
+
+    // 1. /health lists base, singles, pairs, and triple composition
+    let (s, hbody) = get_req(&app, "/health", None).await;
+    assert_eq!(s, StatusCode::OK);
+    let hj: Value = serde_json::from_str(&hbody).unwrap();
+    let models: Vec<&str> = hj["models"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(models.contains(&"Qwen4-35B-A3B:swift"), "models: {models:?}");
+    assert!(models.contains(&"Qwen4-35B-A3B:swift+styletune"), "models: {models:?}");
+    assert!(models.contains(&"Qwen4-35B-A3B:swift+uncensored"), "models: {models:?}");
+    assert!(models.contains(&"Qwen4-35B-A3B:swift+styletune+uncensored"), "models: {models:?}");
+
+    // 2. Same prompt on base vs :swift must NOT share prefix cache!
+    let msgs = json!([
+        {"role": "system", "content": "You are a concise coding assistant."},
+        {"role": "user", "content": "Explain why attention overlays isolate prefix caches cleanly."}
+    ]);
+    let (s, r1) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({"model": "Qwen4-35B-A3B", "messages": msgs, "reasoning_effort": "off", "temperature": 0.0}),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r1}");
+
+    let (s, r2) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({"model": "Qwen4-35B-A3B:swift", "messages": msgs, "reasoning_effort": "off", "temperature": 0.0}),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r2}");
+    let j2: Value = serde_json::from_str(&r2).unwrap();
+    assert_eq!(j2["usage"]["prompt_cache_hit_tokens"], 0, "base cache must not leak into :swift: {r2}");
+
+    // 3. Second :swift call with same prompt (via explicit attn_overlay field) MUST hit :swift's cache!
+    let (s, r3) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({"model": "Qwen4-35B-A3B", "attn_overlay": "swift", "messages": msgs, "reasoning_effort": "off", "temperature": 0.0}),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r3}");
+    let j3: Value = serde_json::from_str(&r3).unwrap();
+    assert!(
+        j3["usage"]["prompt_cache_hit_tokens"].as_u64().unwrap() > 0,
+        "second :swift call should hit :swift cache: {r3}"
+    );
+
+    // 4. Composed triple route succeeds
+    let (s, r4) = post_json(
+        &app,
+        "/v1/chat/completions",
+        json!({"model": "Qwen4-35B-A3B:swift+styletune+uncensored", "messages": msgs, "reasoning_effort": "off", "temperature": 0.0}),
+        None,
+    )
+    .await;
+    assert_eq!(s, StatusCode::OK, "body: {r4}");
+}
