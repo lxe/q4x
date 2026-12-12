@@ -1,0 +1,18 @@
+{
+  "defaultProvider": "q4x",
+  "defaultModel": "Qwen4-35B-A3B:swift",
+  "defaultThinkingLevel": "low",
+  "compaction": {
+    "enabled": true,
+    "modelOverrides": {
+      "q4x/Qwen4-35B-A3B": {
+        "reserveTokens": 65536,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      }
+    }
+  }
+}

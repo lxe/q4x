@@ -1,0 +1,41 @@
+profile,seed,task,result,wall_s,generated_tokens,thinking_chars,tools,tool_errors
+base,42,dispatch,non-UI request,22.903,2875,5582,22,1
+base,42,ledger,pass,14.246,3015,3996,8,0
+base,42,planner,pass,67.593,13270,38961,13,2
+base,42,release,pass,15.716,3686,8456,8,0
+base,42,repair,pass,29.404,6843,13647,14,4
+base,73,dispatch,non-UI request,30.849,3307,8090,18,0
+base,73,ledger,pass,11.836,2660,2899,7,0
+base,73,planner,wrong tie-break,35.038,7045,23461,3,0
+base,73,release,pass,21.775,4879,12515,11,0
+base,73,repair,pass,15.56,3611,6030,8,2
+guided,42,dispatch,pass,19.821,1555,2230,16,0
+guided,42,ledger,pass,7.683,1592,2160,6,0
+guided,42,planner,pass,28.413,6331,9645,14,3
+guided,42,release,pass,7.045,1393,1615,9,0
+guided,42,repair,pass,11.419,2289,3801,8,1
+guided,73,dispatch,non-UI request,15.429,2401,4972,19,0
+guided,73,ledger,pass,11.972,2578,2132,8,0
+guided,73,planner,pass,46.79,10511,26428,9,3
+guided,73,release,protected file changed,10.506,2182,4041,12,0
+guided,73,repair,pass,11.189,2457,5102,7,1
+protected,42,dispatch,pass,19.23,3200,6683,20,0
+protected,42,ledger,pass,18.139,4216,7510,9,0
+protected,42,planner,wrong tie-break,23.261,4929,8147,9,5
+protected,42,release,pass,10.111,1953,3281,10,1
+protected,42,repair,pass,12.444,2577,4021,8,0
+protected,73,dispatch,pass,32.294,5091,10303,27,0
+protected,73,ledger,pass,11.819,1981,2255,7,0
+protected,73,planner,pass,25.408,5808,10422,11,3
+protected,73,release,pass,9.731,2012,3992,9,0
+protected,73,repair,pass,8.051,1751,3318,6,0
+final,42,dispatch,pass,19.23,3200,6683,20,0
+final,42,ledger,pass,18.139,4216,7510,9,0
+final,42,planner,pass,38.848,8671,16179,10,2
+final,42,release,pass,10.111,1953,3281,10,1
+final,42,repair,pass,7.074,1402,2275,6,0
+final,73,dispatch,pass,32.294,5091,10303,27,0
+final,73,ledger,pass,11.819,1981,2255,7,0
+final,73,planner,pass,23.178,5493,11862,4,0
+final,73,release,pass,9.731,2012,3992,9,0
+final,73,repair,pass,16.796,3733,10423,6,0

@@ -127,6 +127,7 @@ Pass `--attn-overlay swift=...`, `--lm-head-overlay styletune=...`, and `--write
 
 ## Documentation
 
+- **[Pi with Swift](docs/PI.md)** — default model, prompt guidance, sampling, compaction, and task results.
 - **[Architecture & Benchmarks](docs/ARCHITECTURE.md)** — model anatomy, dual-GPU handoff design, CUDA graphs, and kernel details.
 - **[Quantization & Pareto Study](docs/QUANTIZATION.md)** — layer sensitivity, Hessian regularization, KL tables, and the `Q4X` file format.
 - **[RCO & Control-Vector Postmortem](docs/RCO_POSTMORTEM.md)** — why GSQ/Trellis-RCO quants were archived and why live coding tests matter alongside offline KL.
