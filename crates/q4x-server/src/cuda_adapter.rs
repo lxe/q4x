@@ -188,11 +188,7 @@ impl InferenceEngine for CudaEngine {
         max_draft: usize,
         sampler: &mut Sampler,
     ) -> Result<SpecStepOut> {
-        let mut rng_state = sampler
-            .params
-            .seed
-            .unwrap_or_else(|| (sampler.uniform_draw() * (u64::MAX as f64)) as u64)
-            ^ 0x9e37_79b9_7f4a_7c15;
+        let mut rng_state = sampler.next_seed_u64();
         let cp = q4x_cuda::SamplerParams {
             temperature: sampler.params.temperature,
             top_p: sampler.params.top_p,

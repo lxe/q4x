@@ -39,14 +39,14 @@
         },
         {
           "id": "Qwen4-35B-A3B:swift",
-          "name": "Swift Qwen4-35B-A3B (Q4x)",
+          "name": "Swift Qwen4-35B-A3B (16-exp cal, Q4x)",
           "reasoning": true,
           "input": [
             "text",
             "image"
           ],
           "contextWindow": 524288,
-          "maxTokens": 16384,
+          "maxTokens": 24576,
           "cost": {
             "input": 0,
             "output": 0,

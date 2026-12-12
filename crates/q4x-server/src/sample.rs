@@ -144,6 +144,12 @@ impl Sampler {
         self.rng.next_f64()
     }
 
+    /// Draw a fresh advancing 64-bit RNG word (deterministic across runs when `params.seed` is set,
+    /// without resetting to a constant on every speculative step).
+    pub fn next_seed_u64(&mut self) -> u64 {
+        self.rng.next_u64()
+    }
+
     pub fn is_greedy(&self) -> bool {
         self.params.temperature <= 0.0 || !self.params.temperature.is_finite()
     }
@@ -412,5 +418,18 @@ mod tests {
             let fb = *hb.get(&tok).unwrap_or(&0) as f64 / n as f64;
             assert!((fa - fb).abs() < 0.01, "tok {tok}: {fa} vs {fb}");
         }
+    }
+
+    #[test]
+    fn seeded_next_seed_u64_advances_deterministically() {
+        let mut p = SamplingParams::qwen4_thinking();
+        p.seed = Some(42);
+        let mut a = Sampler::new(p.clone());
+        let mut b = Sampler::new(p);
+        let seq_a: Vec<u64> = (0..8).map(|_| a.next_seed_u64()).collect();
+        let seq_b: Vec<u64> = (0..8).map(|_| b.next_seed_u64()).collect();
+        assert_eq!(seq_a, seq_b);
+        let uniq: HashSet<u64> = seq_a.iter().copied().collect();
+        assert_eq!(uniq.len(), seq_a.len(), "seeded step RNG must advance every call");
     }
 }
