@@ -173,6 +173,7 @@ pub struct Gpu {
     pub side: cu::CUstream,
     pub d2h: cu::CUstream,
     module: cu::CUmodule,
+    moe16: Cell<cu::CUmodule>,
     blas: Cell<cb::cublasHandle_t>,
 }
 
@@ -252,16 +253,7 @@ impl Gpu {
                 "cuStreamCreate(d2h)",
             )?;
 
-            // Ensure 8-byte alignment for cuModuleLoadData
-            let mut aligned = vec![0u64; KERNEL_IMAGE.len().div_ceil(8)];
-            std::slice::from_raw_parts_mut(aligned.as_mut_ptr() as *mut u8, KERNEL_IMAGE.len())
-                .copy_from_slice(KERNEL_IMAGE);
-            let mut module = std::ptr::null_mut();
-            check(
-                cu::cuModuleLoadData(&mut module, aligned.as_ptr() as *const c_void),
-                "cuModuleLoadData",
-            )?;
-
+            let module = Self::load_module(KERNEL_IMAGE)?;
             let mut blas_h = std::ptr::null_mut();
             let st = cb::cublasCreate_v2(&mut blas_h);
             if st != cb::cublasStatus_t::CUBLAS_STATUS_SUCCESS {
@@ -288,6 +280,7 @@ impl Gpu {
                 side,
                 d2h,
                 module,
+                moe16: Cell::new(std::ptr::null_mut()),
                 blas: Cell::new(blas_h),
             })
         }
@@ -306,11 +299,39 @@ impl Gpu {
         });
     }
 
+    fn load_module(image: &[u8]) -> Result<cu::CUmodule> {
+        unsafe {
+            // Ensure 8-byte alignment for cuModuleLoadData
+            let mut aligned = vec![0u64; image.len().div_ceil(8)];
+            std::slice::from_raw_parts_mut(aligned.as_mut_ptr() as *mut u8, image.len())
+                .copy_from_slice(image);
+            let mut module = std::ptr::null_mut();
+            check(
+                cu::cuModuleLoadData(&mut module, aligned.as_ptr() as *const c_void),
+                "cuModuleLoadData",
+            )?;
+            Ok(module)
+        }
+    }
+
     pub fn kernel(&self, name: &str) -> Result<Kernel> {
+        self.module_kernel(self.module, name)
+    }
+
+    pub(crate) fn moe16_kernel(&self, name: &str) -> Result<Kernel> {
+        self.bind();
+        if self.moe16.get().is_null() {
+            let image = include_bytes!(concat!(env!("OUT_DIR"), "/moe16.fatbin"));
+            self.moe16.set(Self::load_module(image)?);
+        }
+        self.module_kernel(self.moe16.get(), name)
+    }
+
+    fn module_kernel(&self, module: cu::CUmodule, name: &str) -> Result<Kernel> {
         self.bind();
         let c = CString::new(name)?;
         let mut f = std::ptr::null_mut();
-        unsafe { check(cu::cuModuleGetFunction(&mut f, self.module, c.as_ptr()), name)? };
+        unsafe { check(cu::cuModuleGetFunction(&mut f, module, c.as_ptr()), name)? };
         Ok(Kernel(f))
     }
 
@@ -902,6 +923,9 @@ impl Drop for Gpu {
             let h = self.blas.get();
             if !h.is_null() {
                 let _ = cb::cublasDestroy_v2(h);
+            }
+            if !self.moe16.get().is_null() {
+                let _ = cu::cuModuleUnload(self.moe16.get());
             }
             let _ = cu::cuModuleUnload(self.module);
             let _ = cu::cuStreamDestroy_v2(self.d2h);

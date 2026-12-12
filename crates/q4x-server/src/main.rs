@@ -147,6 +147,9 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
+        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
+        #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
+        moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override (0.0..1.0).
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
@@ -238,6 +241,9 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Fp16)]
         kv_mode: CliKvMode,
+        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
+        #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
+        moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
@@ -320,6 +326,9 @@ enum Cmd {
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
+        /// Target experts per token: 8 (stock) or 16 (token_alpha, top-8 denominator). MTP stays at 8.
+        #[arg(long, default_value_t = 8, value_parser = parse_moe_top_k, conflicts_with = "mock")]
+        moe_top_k: usize,
         /// Optional GPU0 routed expert fraction override.
         #[arg(long)]
         gpu0_expert_frac: Option<f32>,
@@ -496,6 +505,7 @@ async fn main() -> Result<()> {
             spec,
             burst_edit,
             kv_mode,
+            moe_top_k,
             gpu0_expert_frac,
             device,
             replicas,
@@ -574,7 +584,7 @@ async fn main() -> Result<()> {
                 &model_name,
                 model.as_deref(),
                 false,
-                &format!("{}:{}", topo.as_str(), spec_mode.as_str()),
+                &format!("{}:{}:moe{moe_top_k}", topo.as_str(), spec_mode.as_str()),
             );
 
             let (engine, tok): (EngineHandle, Arc<dyn ChatTokenizer>) = if mock {
@@ -655,6 +665,7 @@ async fn main() -> Result<()> {
                         topology: eff_topo,
                         spec_mode,
                         kv_mode: kv_mode.into(),
+                        moe_top_k,
                         max_ctx: ctx,
                         load_mtp: spec_mode == SpecMode::Mtp,
                         gpu0_device: gpu_ids[0],
@@ -695,7 +706,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_attn_overlays, parsed_lm_overlays, parsed_writer_overlays);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, moe_top_k, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_attn_overlays, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -721,6 +732,7 @@ async fn main() -> Result<()> {
                     lm_head_overlays: cfg_lm_names,
                     writer_overlays: cfg_writer_specs,
                     burst_edit,
+                    moe_top_k,
                     ..Default::default()
                 },
             );
@@ -741,6 +753,7 @@ async fn main() -> Result<()> {
             rank,
             topology,
             kv_mode,
+            moe_top_k,
             gpu0_expert_frac,
             device,
             loop_dir,
@@ -809,6 +822,7 @@ async fn main() -> Result<()> {
                         topology: topology.into(),
                         spec_mode: SpecMode::None,
                         kv_mode: kv_mode.into(),
+                        moe_top_k,
                         max_ctx: ctx.max(max_seq_len + 64),
                         load_mtp: false,
                         gpu0_device: device,
@@ -860,7 +874,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_attn_overlay, eval_lm_head_overlay, eval_writer_overlay);
+                    let _ = (model, ple, rank, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_attn_overlay, eval_lm_head_overlay, eval_writer_overlay);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -878,6 +892,7 @@ async fn main() -> Result<()> {
             rank,
             topology,
             kv_mode,
+            moe_top_k,
             gpu0_expert_frac,
             device,
             loop_dir,
@@ -955,6 +970,7 @@ async fn main() -> Result<()> {
                         topology: topology.into(),
                         spec_mode,
                         kv_mode: kv_mode.into(),
+                        moe_top_k,
                         max_ctx: ctx.max(prompt_len + gen_len + 64),
                         load_mtp: spec_mode == SpecMode::Mtp,
                         gpu0_device: device,
@@ -979,7 +995,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, burst_edit);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, burst_edit);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -989,4 +1005,27 @@ async fn main() -> Result<()> {
     }
 
     Ok(())
+}
+
+fn parse_moe_top_k(s: &str) -> Result<usize, String> {
+    match s {
+        "8" => Ok(8),
+        "16" => Ok(16),
+        _ => Err("expected 8 (stock) or 16 (token_alpha)".into()),
+    }
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+
+    #[test]
+    fn serve_routing_is_opt_in() {
+        let default = Cli::try_parse_from(["q4x", "serve"]).unwrap();
+        assert!(matches!(default.cmd, Cmd::Serve { moe_top_k: 8, .. }));
+        let expanded = Cli::try_parse_from(["q4x", "serve", "--moe-top-k", "16"]).unwrap();
+        assert!(matches!(expanded.cmd, Cmd::Serve { moe_top_k: 16, .. }));
+        assert!(Cli::try_parse_from(["q4x", "serve", "--moe-top-k", "12"]).is_err());
+        assert!(Cli::try_parse_from(["q4x", "serve", "--mock"]).is_ok());
+    }
 }

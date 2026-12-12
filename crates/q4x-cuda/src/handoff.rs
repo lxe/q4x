@@ -27,8 +27,8 @@ pub const MAX_VERIFY_TOKENS: usize = 64;
 pub const MAX_BURST_VERIFY_TOKENS: usize = 128;
 /// Maximum tokens per batched prefill chunk across both ExpertSplit & PP2 inter-GPU handoffs (`C = 2048`).
 pub const MAX_PP_TOKENS: usize = 2048;
-/// Qwen4-35B-A3B top-k routed experts per token.
-pub const MAX_TOPK: usize = 8;
+/// Capacity of the mapped selection and weight planes, independent of active routing.
+pub const MAX_TOPK: usize = 16;
 /// Qwen4-35B-A3B hidden dimension.
 pub const HIDDEN_DIM: usize = 2048;
 /// Qwen4-35B-A3B hyper-connection stream width (`hc_count * hidden_size`).
@@ -40,8 +40,8 @@ pub const OFF_FLAG_GPU1: usize = 64; // u32: GPU1 -> GPU0 (expert-split)
 pub const OFF_FLAG_PP_FWD: usize = 128; // u32: GPU0 -> GPU1 (pp2 forward)
 pub const OFF_FLAG_PP_BACK: usize = 192; // u32: GPU1 -> GPU0 (pp2 return)
 pub const OFF_NTOK: usize = 256; // i32: active token count M
-pub const OFF_SEL: usize = 512; // [MAX_PP_TOKENS][MAX_TOPK] i32 (8 KB)
-pub const OFF_WTS: usize = OFF_SEL + MAX_PP_TOKENS * MAX_TOPK * 4; // [MAX_PP_TOKENS][MAX_TOPK] f32 (8 KB)
+pub const OFF_SEL: usize = 512; // [MAX_PP_TOKENS][MAX_TOPK] i32
+pub const OFF_WTS: usize = OFF_SEL + MAX_PP_TOKENS * MAX_TOPK * 4; // [MAX_PP_TOKENS][MAX_TOPK] f32
 pub const OFF_X_BF16: usize = OFF_WTS + MAX_PP_TOKENS * MAX_TOPK * 4; // [MAX_PP_TOKENS][HIDDEN_DIM] u16 bf16 (1 MB)
 pub const OFF_Y_GPU1: usize = OFF_X_BF16 + MAX_PP_TOKENS * HIDDEN_DIM * 2; // [256][2048] f32 (2 MB)
 pub const OFF_PP_STREAMS: usize = OFF_Y_GPU1 + MAX_PP_TOKENS * HIDDEN_DIM * 4; // [256][8192] f32 (8 MB)

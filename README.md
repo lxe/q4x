@@ -99,6 +99,14 @@ hf download lxe/Qwen4-35B-A3B-q4x \
 
 ---
 
+## Experimental expert routing
+
+Q4x routes each token to eight experts by default. Pass `--moe-top-k 16` to `serve`, `eval`, or `bench` to run the target model with sixteen routed experts. This option changes the model's predictions and increases work per token. The MTP drafter still uses eight experts, and the shared expert keeps its own gate.
+
+The [token_alpha experiment](https://github.com/sgl-project/sglang/issues/57122) keeps the original eight weights while adding contributions from ranks 9 through 16. For each token and layer, Q4x sorts the router logits `z` in descending order and sets `w[i] = exp(z[i] - z[0]) / sum(exp(z[j] - z[0]) for j in 0..8)` for every selected expert. With sixteen equal logits each weight is 1/8, so the routed weights sum to two.
+
+Routing width applies to all requests on the server. To test Swift with expanded routing, add `--moe-top-k 16 --attn-overlay swift=/path/to/swift-attn-overlay.q4x` to the launch command and request `Qwen4-35B-A3B:swift`. Check `moe_top_k` on `/health`. Restart without `--moe-top-k` to restore stock routing. The sampling parameter `top_k` still controls vocabulary selection.
+
 ## Runtime Overlays & Fine-Tunes
 
 `q4x` supports loading attention overlays, style tunes, and uncensored/abliterated writer overlays directly on top of the base checkpoint with **0 ms reload time** and isolated prefix caches. Switch between base and overlay combinations per request or from the WebUI model dropdown.

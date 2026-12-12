@@ -51,6 +51,7 @@ pub struct ServerConfig {
     pub writer_overlays: Vec<(String, f32)>,
     /// Whether Burst Speculative Editing (`--burst-edit`) is enabled by default.
     pub burst_edit: bool,
+    pub moe_top_k: usize,
 }
 
 impl Default for ServerConfig {
@@ -69,6 +70,7 @@ impl Default for ServerConfig {
             lm_head_overlays: Vec::new(),
             writer_overlays: Vec::new(),
             burst_edit: false,
+            moe_top_k: 8,
         }
     }
 }
@@ -427,6 +429,7 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
             "pending": st.engine.pending(),
             "vision": st.engine.supports_vision(),
             "spec_mode": st.engine.spec_mode().as_str(),
+            "moe_top_k": st.cfg.moe_top_k,
             "burst_edit": st.cfg.burst_edit
         })),
     )

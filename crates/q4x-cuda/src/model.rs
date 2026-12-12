@@ -13,7 +13,7 @@
 use crate::gpu::{Arg, Buf, Event, Gpu, GraphExec, HostBuf, Kernel};
 use crate::handoff::{
     ExchangeBuf, Topology, HC_DIM, HIDDEN_DIM, MAX_BURST_VERIFY_TOKENS, MAX_EXCHANGE_TOKENS,
-    MAX_TOPK, MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS, OFF_SEL, OFF_WTS, OFF_X_BF16, OFF_Y_GPU1,
+    MAX_VERIFY_TOKENS, NUM_GRAPH_FLAGS, OFF_SEL, OFF_WTS, OFF_X_BF16, OFF_Y_GPU1,
 };
 use crate::spec::{
     lossless_verify, lossless_verify_topk_stochastic, next_uniform, BurstDrafter, BurstSource,
@@ -57,6 +57,8 @@ pub struct EngineStats {
     pub max_ctx: usize,
     pub topology: Topology,
     pub spec_mode: SpecMode,
+    /// Target routed expert count. 16 preserves the training top-8 denominator.
+    pub moe_top_k: usize,
     pub kv_mode: KvMode,
     pub gpu0_weight_mb: f64,
     pub gpu1_weight_mb: f64,
@@ -77,6 +79,8 @@ pub struct EngineStats {
 
 #[derive(Debug, Clone)]
 pub struct Q4xEngineConfig {
+    /// Target routed experts per token (8 or calibrated 16).
+    pub moe_top_k: usize,
     pub model_path: PathBuf,
     pub source_dir: Option<PathBuf>,
     pub dflash2_path: Option<PathBuf>,
@@ -126,6 +130,7 @@ impl Default for Q4xEngineConfig {
             expert_rank_path: None,
             topology: Topology::ExpertSplit,
             spec_mode: SpecMode::None,
+            moe_top_k: 8,
             kv_mode: KvMode::Int8,
             max_ctx: 65536,
             load_mtp: false,
@@ -169,6 +174,7 @@ pub struct DebugLayerDump {
 
 #[allow(dead_code)]
 struct Kernels {
+    moe_top_k: usize,
     f32_to_bf16_vec: Kernel,
     f32_to_f16_vec: Kernel,
     bf16_to_f32_vec: Kernel,
@@ -270,9 +276,9 @@ struct Kernels {
     had128_f32: Kernel,
     trellis_dequant_nk_f16: Kernel,
     trellis_gemv_inner: Kernel,
-    router_topk8_publish: Kernel,
-    router_topk8_publish_q8: Kernel,
-    router_topk8_publish_t8_inline: Kernel,
+    router_topk_publish: Kernel,
+    router_topk_publish_q8: Kernel,
+    router_topk_publish_t8_inline: Kernel,
     moe_unpack_x_bf16: Kernel,
     moe_unpack_x_q8: Kernel,
     moe_unpack_x_bf16_to_q8: Kernel,
@@ -340,8 +346,14 @@ struct Kernels {
 }
 
 impl Kernels {
-    fn load(g: &Gpu) -> Result<Self> {
+    fn load(g: &Gpu, moe_top_k: usize) -> Result<Self> {
+        let moe = |name: &str| match moe_top_k {
+            8 => g.kernel(name),
+            16 => g.moe16_kernel(name),
+            _ => bail!("unsupported expert count {moe_top_k}"),
+        };
         Ok(Self {
+            moe_top_k,
             f32_to_bf16_vec: g.kernel("f32_to_bf16_vec")?,
             f32_to_f16_vec: g.kernel("f32_to_f16_vec")?,
             bf16_to_f32_vec: g.kernel("bf16_to_f32_vec")?,
@@ -443,33 +455,33 @@ impl Kernels {
             had128_f32: g.kernel("had128_f32")?,
             trellis_dequant_nk_f16: g.kernel("trellis_dequant_nk_f16")?,
             trellis_gemv_inner: g.kernel("trellis_gemv_inner")?,
-            router_topk8_publish: g.kernel("router_topk8_publish")?,
-            router_topk8_publish_q8: g.kernel("router_topk8_publish_q8")?,
-            router_topk8_publish_t8_inline: g.kernel("router_topk8_publish_t8_inline")?,
-            moe_unpack_x_bf16: g.kernel("moe_unpack_x_bf16")?,
-            moe_unpack_x_q8: g.kernel("moe_unpack_x_q8")?,
-            moe_unpack_x_bf16_to_q8: g.kernel("moe_unpack_x_bf16_to_q8")?,
-            moe_gu_q8_dp4a: g.kernel("moe_gu_q8_dp4a")?,
-            moe_gu_q8_dp4a_grouped: g.kernel("moe_gu_q8_dp4a_grouped")?,
-            moe_down_q8_dp4a: g.kernel("moe_down_q8_dp4a")?,
-            moe_gu_dense_or_q8: g.kernel("moe_gu_dense_or_q8")?,
-            moe_down_dense_or_q8: g.kernel("moe_down_dense_or_q8")?,
-            moe_group_unique_experts: g.kernel("moe_group_unique_experts")?,
-            moe_group_unique_csr: g.kernel("moe_group_unique_csr")?,
-            moe_trellis_prep_x: g.kernel("moe_trellis_prep_x")?,
-            moe_trellis_inner_m1: g.kernel("moe_trellis_inner_m1")?,
-            moe_trellis_inner_m1_mul1: g.kernel("moe_trellis_inner_m1_mul1")?,
-            moe_trellis_inner_grouped: g.kernel("moe_trellis_inner_grouped")?,
-            moe_trellis_inner_mma_grouped: g.kernel("moe_trellis_inner_mma_grouped")?,
-            moe_trellis_inner_mma_mul1: g.kernel("moe_trellis_inner_mma_mul1")?,
-            moe_trellis_inner_mma_mul1_t8: g.kernel("moe_trellis_inner_mma_mul1_t8")?,
-            moe_trellis_inner_mma_prefill_mul1: g.kernel("moe_trellis_inner_mma_prefill_mul1")?,
-            moe_trellis_swiglu_prep_dn: g.kernel("moe_trellis_swiglu_prep_dn")?,
-            moe_trellis_down_reduce: g.kernel("moe_trellis_down_reduce")?,
+            router_topk_publish: moe("router_topk_publish")?,
+            router_topk_publish_q8: moe("router_topk_publish_q8")?,
+            router_topk_publish_t8_inline: moe("router_topk_publish_t8_inline")?,
+            moe_unpack_x_bf16: moe("moe_unpack_x_bf16")?,
+            moe_unpack_x_q8: moe("moe_unpack_x_q8")?,
+            moe_unpack_x_bf16_to_q8: moe("moe_unpack_x_bf16_to_q8")?,
+            moe_gu_q8_dp4a: moe("moe_gu_q8_dp4a")?,
+            moe_gu_q8_dp4a_grouped: moe("moe_gu_q8_dp4a_grouped")?,
+            moe_down_q8_dp4a: moe("moe_down_q8_dp4a")?,
+            moe_gu_dense_or_q8: moe("moe_gu_dense_or_q8")?,
+            moe_down_dense_or_q8: moe("moe_down_dense_or_q8")?,
+            moe_group_unique_experts: moe("moe_group_unique_experts")?,
+            moe_group_unique_csr: moe("moe_group_unique_csr")?,
+            moe_trellis_prep_x: moe("moe_trellis_prep_x")?,
+            moe_trellis_inner_m1: moe("moe_trellis_inner_m1")?,
+            moe_trellis_inner_m1_mul1: moe("moe_trellis_inner_m1_mul1")?,
+            moe_trellis_inner_grouped: moe("moe_trellis_inner_grouped")?,
+            moe_trellis_inner_mma_grouped: moe("moe_trellis_inner_mma_grouped")?,
+            moe_trellis_inner_mma_mul1: moe("moe_trellis_inner_mma_mul1")?,
+            moe_trellis_inner_mma_mul1_t8: moe("moe_trellis_inner_mma_mul1_t8")?,
+            moe_trellis_inner_mma_prefill_mul1: moe("moe_trellis_inner_mma_prefill_mul1")?,
+            moe_trellis_swiglu_prep_dn: moe("moe_trellis_swiglu_prep_dn")?,
+            moe_trellis_down_reduce: moe("moe_trellis_down_reduce")?,
             swiglu_f32: g.kernel("swiglu_f32")?,
-            moe_combine_hc: g.kernel("moe_combine_hc")?,
-            moe_combine_proj_hc: g.kernel("moe_combine_proj_hc")?,
-            moe_combine_hc_and_norm: g.kernel("moe_combine_hc_and_norm")?,
+            moe_combine_hc: moe("moe_combine_hc")?,
+            moe_combine_proj_hc: moe("moe_combine_proj_hc")?,
+            moe_combine_hc_and_norm: moe("moe_combine_hc_and_norm")?,
             sampler_argmax_p1: g.kernel("sampler_argmax_p1")?,
             sampler_argmax_p2: g.kernel("sampler_argmax_p2")?,
             sampler_argmax_conf_p1: g.kernel("sampler_argmax_conf_p1")?,
@@ -584,8 +596,8 @@ struct Scratch {
     sub_out: Buf,          // [C, 2048] f32
     act_q8: Buf,           // [MAX_EXCHANGE_TOKENS, 10240] i8 (decode/verify dp4a)
     act_d8: Buf,           // [MAX_EXCHANGE_TOKENS, 320] f32
-    moe_hq: Buf,           // [MAX_EXCHANGE_TOKENS, 8, 512] i8
-    moe_hd: Buf,           // [MAX_EXCHANGE_TOKENS, 8, 16] f32
+    moe_hq: Buf,           // [MAX_EXCHANGE_TOKENS, K, 512] i8
+    moe_hd: Buf,           // [MAX_EXCHANGE_TOKENS, K, 16] f32
     w_dequant_f16: Buf,    // max dense matrix [10240, 2048] f16 = 40 MB (covers df2.fc too!)
     qsa_scores: Buf,       // [QSA_SCORE_BATCH, max_blocks] f32
     qsa_part_o: Buf,       // [MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS, 16, 256] f32 (4 MB, decode/verify only!)
@@ -595,7 +607,7 @@ struct Scratch {
     moe_uniq_e: Buf,       // [256] i32
     moe_uniq_cnt: Buf,     // [256] i32
     moe_uniq_offsets: Buf, // [256] i32 (CSR prefill offsets)
-    moe_uniq_slots: Buf,   // [max(128*16, C*8)] i32
+    moe_uniq_slots: Buf,   // [max(16*K*16, C*K)] i32
     // Aliased per-phase views inside `_work_arena`
     mixed_f16: ArenaSlice,    // [C, 10240] f16 (prefill cuBLAS input, disjoint tail of arena)
     mixed_bf16: ArenaSlice,   // [C, 10240] bf16 (same tail slot as mixed_f16)
@@ -626,13 +638,13 @@ struct Scratch {
     qsa_attn_out: ArenaSlice, // [C, 4096] f32
     // MoE + Shared Expert (Phase E)
     router_logits: ArenaSlice, // [C, 256] f32
-    moe_sel: ArenaSlice,       // [C, 8] i32
-    moe_wts: ArenaSlice,       // [C, 8] f32
-    moe_h: ArenaSlice,         // [C, 8, 512] f16 (or [16, 8, 512] f32)
+    moe_sel: ArenaSlice,       // [C, K] i32
+    moe_wts: ArenaSlice,       // [C, K] f32
+    moe_h: ArenaSlice,         // [C, K, 512] f16 (or [16, K, 512] f32)
     moe_y: ArenaSlice,         // [C, 2048] f32
-    moe_x_had: ArenaSlice,     // [C, 8, 2048] f16 (or [16, 8, 2048] f32)
-    moe_gu_inner: ArenaSlice,  // [C, 8, 1024] f32
-    moe_dn_inner: ArenaSlice,  // [C, 8, 2048] f32 (aliases dead moe_x_had + moe_gu_inner!)
+    moe_x_had: ArenaSlice,     // [C, K, 2048] f16 (or [16, K, 2048] f32)
+    moe_gu_inner: ArenaSlice,  // [C, K, 1024] f32
+    moe_dn_inner: ArenaSlice,  // [C, K, 2048] f32 (aliases dead moe_x_had + moe_gu_inner!)
     sh_gate: ArenaSlice,       // [C, 512] f32
     sh_up: ArenaSlice,         // [C, 512] f32
     sh_h: ArenaSlice,          // [C, 512] f32
@@ -668,7 +680,7 @@ struct Scratch {
 }
 
 impl Scratch {
-    fn alloc(g: &Gpu, max_ctx: usize, vocab_size: usize, is_gpu0: bool, verify_cap: usize) -> Result<Self> {
+    fn alloc(g: &Gpu, max_ctx: usize, vocab_size: usize, is_gpu0: bool, verify_cap: usize, moe_top_k: usize) -> Result<Self> {
         let verify_cap = verify_cap.max(MAX_VERIFY_TOKENS);
         let c = PREFILL_CHUNK;
         let max_blocks = (max_ctx / QSA_POOL).max(16);
@@ -678,12 +690,12 @@ impl Scratch {
         // Sparse >2048 prefill now uses Tensor-Core `qsa_attn_sparse_prefill_mma` (zero part_o!),
         // so `qsa_attn_splitkv` only runs for `t_len <= MAX_EXCHANGE_TOKENS` (4 MB vs 128 MB!).
         let qsa_part_slots = MAX_EXCHANGE_TOKENS * QSA_MAX_SPLITS;
-        let moe_h_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * 512 * 4).max(c * MAX_TOPK * 512 * 2);
+        let moe_h_bytes = (MAX_EXCHANGE_TOKENS * moe_top_k * 512 * 4).max(c * moe_top_k * 512 * 2);
         let moe_xhad_bytes =
-            (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
-        let moe_gu_bytes = c * MAX_TOPK * 1024 * 4;
-        let moe_dn_bytes = c * MAX_TOPK * HIDDEN_DIM * 4;
-        let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS).max(c * MAX_TOPK);
+            (MAX_EXCHANGE_TOKENS * moe_top_k * HIDDEN_DIM * 4).max(c * moe_top_k * HIDDEN_DIM * 2);
+        let moe_gu_bytes = c * moe_top_k * 1024 * 4;
+        let moe_dn_bytes = c * moe_top_k * HIDDEN_DIM * 4;
+        let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * moe_top_k * MAX_EXCHANGE_TOKENS).max(c * moe_top_k);
 
         // Compute mutually-exclusive phase layouts inside `_work_arena` (all 256B-aligned).
         // Phase A: PLE (112 KB/tok)
@@ -746,9 +758,9 @@ impl Scratch {
         let off_router_logits = 0usize;
         let sz_router_logits = (c * 256 * 4).max(4 * 8 * 256 * 4);
         let off_moe_sel = align256(off_router_logits + sz_router_logits);
-        let sz_moe_sel = c * MAX_TOPK * 4;
+        let sz_moe_sel = c * moe_top_k * 4;
         let off_moe_wts = align256(off_moe_sel + sz_moe_sel);
-        let sz_moe_wts = c * MAX_TOPK * 4;
+        let sz_moe_wts = c * moe_top_k * 4;
         let off_moe_y = align256(off_moe_wts + sz_moe_wts);
         let sz_moe_y = c * HIDDEN_DIM * 4;
         let off_sh_gate = align256(off_moe_y + sz_moe_y);
@@ -805,8 +817,8 @@ impl Scratch {
             sub_out: g.alloc(c * HIDDEN_DIM * 4)?,
             act_q8: g.alloc(MAX_EXCHANGE_TOKENS * 10240)?,
             act_d8: g.alloc(MAX_EXCHANGE_TOKENS * 320 * 4)?,
-            moe_hq: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 512)?,
-            moe_hd: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 16 * 4)?,
+            moe_hq: g.alloc(MAX_EXCHANGE_TOKENS * moe_top_k * 512)?,
+            moe_hd: g.alloc(MAX_EXCHANGE_TOKENS * moe_top_k * 16 * 4)?,
             w_dequant_f16: g.alloc(10240 * 2048 * 2)?, // 40 MB reusable cuBLAS weight buffer
             qsa_scores: g.alloc(QSA_SCORE_BATCH * max_blocks * 4)?,
             qsa_part_o: g.alloc(qsa_part_slots * QSA_NH * QSA_HD * 4)?,
@@ -913,14 +925,14 @@ struct AuxMoeScratch {
 }
 
 impl AuxMoeScratch {
-    fn alloc(g: &Gpu) -> Result<Self> {
+    fn alloc(g: &Gpu, moe_top_k: usize) -> Result<Self> {
         let c = PREFILL_CHUNK;
-        let h_bytes = (MAX_EXCHANGE_TOKENS * MAX_TOPK * 512 * 4).max(c * MAX_TOPK * 512 * 2);
+        let h_bytes = (MAX_EXCHANGE_TOKENS * moe_top_k * 512 * 4).max(c * moe_top_k * 512 * 2);
         let xhad_bytes =
-            (MAX_EXCHANGE_TOKENS * MAX_TOPK * HIDDEN_DIM * 4).max(c * MAX_TOPK * HIDDEN_DIM * 2);
-        let gu_bytes = c * MAX_TOPK * 1024 * 4;
-        let dn_bytes = c * MAX_TOPK * HIDDEN_DIM * 4;
-        let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * MAX_TOPK * MAX_EXCHANGE_TOKENS).max(c * MAX_TOPK);
+            (MAX_EXCHANGE_TOKENS * moe_top_k * HIDDEN_DIM * 4).max(c * moe_top_k * HIDDEN_DIM * 2);
+        let gu_bytes = c * moe_top_k * 1024 * 4;
+        let dn_bytes = c * moe_top_k * HIDDEN_DIM * 4;
+        let uniq_slots_elems = (MAX_EXCHANGE_TOKENS * moe_top_k * MAX_EXCHANGE_TOKENS).max(c * moe_top_k);
 
         let off_xhad = 0usize;
         let off_gu = align256(off_xhad + xhad_bytes);
@@ -929,14 +941,14 @@ impl AuxMoeScratch {
         let base = work_arena.ptr;
         Ok(Self {
             _work_arena: work_arena,
-            sel: g.alloc(c * MAX_TOPK * 4)?,
-            wts: g.alloc(c * MAX_TOPK * 4)?,
+            sel: g.alloc(c * moe_top_k * 4)?,
+            wts: g.alloc(c * moe_top_k * 4)?,
             x_f32: g.alloc(c * HIDDEN_DIM * 4)?,
             xq: g.alloc(MAX_EXCHANGE_TOKENS * HIDDEN_DIM)?,
             xd: g.alloc(MAX_EXCHANGE_TOKENS * (HIDDEN_DIM / 32) * 4)?,
             h: g.alloc(h_bytes)?,
-            hq: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 512)?,
-            hd: g.alloc(MAX_EXCHANGE_TOKENS * MAX_TOPK * 16 * 4)?,
+            hq: g.alloc(MAX_EXCHANGE_TOKENS * moe_top_k * 512)?,
+            hd: g.alloc(MAX_EXCHANGE_TOKENS * moe_top_k * 16 * 4)?,
             x_had: ArenaSlice { ptr: base + off_xhad as u64, bytes: xhad_bytes },
             gu_inner: ArenaSlice { ptr: base + off_gu as u64, bytes: gu_bytes },
             dn_inner: ArenaSlice { ptr: base, bytes: dn_bytes },
@@ -1042,6 +1054,7 @@ pub struct Q4xEngine {
     gpu0: Gpu,
     gpu1: Option<Gpu>,
     k0: Kernels,
+    draft_kernels: Option<Kernels>,
     k1: Option<Kernels>,
     xch: Option<ExchangeBuf>,
     pub weights: ModelWeights,
@@ -1068,7 +1081,7 @@ pub struct Q4xEngine {
     rb_pending: bool,
     /// If GPU1's target graph was pre-launched during DFlash2/MTP drafting, holds its `(t_len, use_sparse, lm_mode, lm_head_idx)` key!
     prelaunched_g1: Option<(usize, bool, u8, usize)>,
-    /// Zero-initialized 4-byte device counter on GPU0 for 8-CTA `router_topk8_publish_t8_inline`
+    /// Zero-initialized 4-byte device counter on GPU0 for 8-CTA `router_topk_publish_t8_inline`
     route_done_cnt: Buf,
     /// Pre-uploaded `<|MASK|>` BF16 embedding on GPU0 for 1-token DFlash2 HtoD init
     df2_mask_embed_bf16: Option<Buf>,
@@ -1394,6 +1407,10 @@ impl Q4xEngine {
     }
 
     pub fn load(cfg: Q4xEngineConfig) -> Result<Self> {
+        let moe_top_k = cfg.moe_top_k;
+        if !matches!(moe_top_k, 8 | 16) {
+            bail!("--moe-top-k must be 8 or 16");
+        }
         let n_gpus = Gpu::count()?;
         if n_gpus < 1 {
             bail!("no CUDA GPUs detected");
@@ -1416,9 +1433,15 @@ impl Q4xEngine {
             None
         };
 
-        let k0 = Kernels::load(&gpu0)?;
+        let k0 = Kernels::load(&gpu0, moe_top_k)?;
+        // The MTP proposal is trained for eight experts. Only change the target.
+        let draft_kernels = if moe_top_k != 8 && (cfg.load_mtp || cfg.spec_mode == SpecMode::Mtp) {
+            Some(Kernels::load(&gpu0, 8)?)
+        } else {
+            None
+        };
         let k1 = match &gpu1 {
-            Some(g1) => Some(Kernels::load(g1)?),
+            Some(g1) => Some(Kernels::load(g1, moe_top_k)?),
             None => None,
         };
         let xch = if gpu1.is_some() {
@@ -1492,17 +1515,17 @@ impl Q4xEngine {
             verify_cap,
         )?;
 
-        let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true, verify_cap)?;
+        let s0 = Scratch::alloc(&gpu0, cfg.max_ctx, tc.vocab_size, true, verify_cap, moe_top_k)?;
         let loop_sc = match &weights.loop_adapter {
             Some(la) => Some(LoopScratch::alloc(&gpu0, la.rank, la.loop_cd_omega != 0.0)?),
             None => None,
         };
         let (s1_full, s1_aux) = match (&gpu1, topology) {
             (Some(g1), Topology::Pp2) => (
-                Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false, verify_cap)?),
+                Some(Scratch::alloc(g1, cfg.max_ctx, tc.vocab_size, false, verify_cap, moe_top_k)?),
                 None,
             ),
-            (Some(g1), Topology::ExpertSplit) => (None, Some(AuxMoeScratch::alloc(g1)?)),
+            (Some(g1), Topology::ExpertSplit) => (None, Some(AuxMoeScratch::alloc(g1, moe_top_k)?)),
             _ => (None, None),
         };
         let q80p_g0 = Q80pScratch::alloc(&gpu0, None)?;
@@ -1537,6 +1560,7 @@ impl Q4xEngine {
             max_ctx: cfg.max_ctx,
             topology,
             spec_mode: cfg.spec_mode,
+            moe_top_k,
             kv_mode: cfg.kv_mode,
             gpu0_weight_mb,
             gpu1_weight_mb,
@@ -1593,6 +1617,7 @@ impl Q4xEngine {
             gpu0,
             gpu1,
             k0,
+            draft_kernels,
             k1,
             xch,
             weights,
@@ -7206,7 +7231,7 @@ impl Q4xEngine {
             if use_grouped {
                 gpu.launch(
                     k.moe_gu_q8_dp4a_grouped,
-                    ((inter as u32).div_ceil(4), (t_len * MAX_TOPK) as u32, 1),
+                    ((inter as u32).div_ceil(4), (t_len * k.moe_top_k) as u32, 1),
                     128,
                     0,
                     &[
@@ -7226,7 +7251,7 @@ impl Q4xEngine {
             } else {
                 gpu.launch(
                     k.moe_gu_q8_dp4a,
-                    ((inter as u32).div_ceil(4), MAX_TOPK as u32, t_len as u32),
+                    ((inter as u32).div_ceil(4), k.moe_top_k as u32, t_len as u32),
                     128,
                     0,
                     &[
@@ -7241,7 +7266,7 @@ impl Q4xEngine {
                     ],
                 )?;
             }
-            let nb_h = t_len * MAX_TOPK * (512 / 32);
+            let nb_h = t_len * k.moe_top_k * (512 / 32);
             gpu.launch(
                 k.quantize_f32_to_q8,
                 ((nb_h as u32).div_ceil(4), 1, 1),
@@ -7251,7 +7276,7 @@ impl Q4xEngine {
                     Arg::P(h_ptr),
                     Arg::P(hq_ptr),
                     Arg::P(hd_ptr),
-                    Arg::I((t_len * MAX_TOPK) as i32),
+                    Arg::I((t_len * k.moe_top_k) as i32),
                     Arg::I(inter),
                 ],
             )?;
@@ -7276,7 +7301,7 @@ impl Q4xEngine {
         if pool.has_other_non_trellis {
             gpu.launch(
                 k.moe_gu_dense_or_q8,
-                ((inter as u32).div_ceil(4), MAX_TOPK as u32, t_len as u32),
+                ((inter as u32).div_ceil(4), k.moe_top_k as u32, t_len as u32),
                 128,
                 0,
                 &[
@@ -7309,7 +7334,7 @@ impl Q4xEngine {
         if pool.has_trellis {
             let use_mma = use_grouped;
             let use_prefill_n64 = use_csr && pool.only_mul1_10_12;
-            let max_uniq = (t_len * MAX_TOPK).min(pool.n_resident).max(1) as u32;
+            let max_uniq = (t_len * k.moe_top_k).min(pool.n_resident).max(1) as u32;
             let mma_kern = if pool.only_mul1_10_12 {
                 if use_csr {
                     k.moe_trellis_inner_mma_prefill_mul1
@@ -7326,7 +7351,7 @@ impl Q4xEngine {
             };
             gpu.launch(
                 k.moe_trellis_prep_x,
-                ((HIDDEN_DIM / 128 / 4) as u32, MAX_TOPK as u32, t_len as u32),
+                ((HIDDEN_DIM / 128 / 4) as u32, k.moe_top_k as u32, t_len as u32),
                 128,
                 0,
                 &[
@@ -7387,7 +7412,7 @@ impl Q4xEngine {
             } else {
                 gpu.launch(
                     m1_kern,
-                    ((1024 / 16) as u32, MAX_TOPK as u32, 1),
+                    ((1024 / 16) as u32, k.moe_top_k as u32, 1),
                     128,
                     0,
                     &[
@@ -7403,7 +7428,7 @@ impl Q4xEngine {
             }
             gpu.launch(
                 k.moe_trellis_swiglu_prep_dn,
-                (MAX_TOPK as u32, t_len as u32, 1),
+                (k.moe_top_k as u32, t_len as u32, 1),
                 128,
                 0,
                 &[
@@ -7464,7 +7489,7 @@ impl Q4xEngine {
             } else {
                 gpu.launch(
                     m1_kern,
-                    ((HIDDEN_DIM / 16) as u32, MAX_TOPK as u32, 1),
+                    ((HIDDEN_DIM / 16) as u32, k.moe_top_k as u32, 1),
                     128,
                     0,
                     &[
@@ -7794,8 +7819,8 @@ impl Q4xEngine {
 
             let rlog_ptr = self.s0.router_logits.ptr + (off * 256 * 4) as u64;
             let x_ptr = self.s0.mixed.ptr + (off * HIDDEN_DIM * 4) as u64;
-            let sel_ptr = self.s0.moe_sel.ptr + (off * MAX_TOPK * 4) as u64;
-            let wts_ptr = self.s0.moe_wts.ptr + (off * MAX_TOPK * 4) as u64;
+            let sel_ptr = self.s0.moe_sel.ptr + (off * self.k0.moe_top_k * 4) as u64;
+            let wts_ptr = self.s0.moe_wts.ptr + (off * self.k0.moe_top_k * 4) as u64;
             let h_ptr = self.s0.moe_h.ptr;
             let y0_ptr = self.s0.moe_y.ptr + (off * HIDDEN_DIM * 4) as u64;
             let st_ptr = self.s0.streams.ptr + (off * HC_DIM * 4) as u64;
@@ -7814,12 +7839,12 @@ impl Q4xEngine {
             let xch_y1_d = xch.y_gpu1_dev() + (sub * HIDDEN_DIM) as u64;
 
             // 1. GPU0: Softmax top-8 + zero-copy publish to WC mapped host memory + signal ROUTE FIRST
-            // For decode (`sub <= 8`), 1-CTA `router_topk8_publish_t8_inline` routes all tokens in
+            // For decode (`sub <= 8`), 1-CTA `router_topk_publish_t8_inline` routes all tokens in
             // parallel (1 warp/token), blasts x to WC host memory, and writes `route_flag` inline —
             // killing the 4.1 us x 40 = 149 us/step `cuStreamWriteValue32` CUDA Graph bubble!
             if sub <= 8 {
                 self.gpu0.launch(
-                    self.k0.router_topk8_publish_t8_inline,
+                    self.k0.router_topk_publish_t8_inline,
                     (sub as u32, 1, 1),
                     256,
                     0,
@@ -7847,7 +7872,7 @@ impl Q4xEngine {
                 )?;
             } else if use_q8_xch {
                 self.gpu0.launch(
-                    self.k0.router_topk8_publish_q8,
+                    self.k0.router_topk_publish_q8,
                     (sub as u32, 1, 1),
                     256,
                     0,
@@ -7870,7 +7895,7 @@ impl Q4xEngine {
                 self.gpu0.write_value(route_flag, seq)?;
             } else {
                 self.gpu0.launch(
-                    self.k0.router_topk8_publish,
+                    self.k0.router_topk_publish,
                     (sub as u32, 1, 1),
                     256,
                     0,
@@ -7920,8 +7945,8 @@ impl Q4xEngine {
 
                 // Stage A: H2D copy stream (`g1.side`) waits on GPU0 route_flag, copies sel+wts, then streams x_q8/d
                 g1.wait_value_side(route_flag, seq)?;
-                g1.htod_ptr_side(aux1.sel.ptr, xch.host_ptr(OFF_SEL), sub * MAX_TOPK * 4)?;
-                g1.htod_ptr_side(aux1.wts.ptr, xch.host_ptr(OFF_WTS), sub * MAX_TOPK * 4)?;
+                g1.htod_ptr_side(aux1.sel.ptr, xch.host_ptr(OFF_SEL), sub * self.k0.moe_top_k * 4)?;
+                g1.htod_ptr_side(aux1.wts.ptr, xch.host_ptr(OFF_WTS), sub * self.k0.moe_top_k * 4)?;
                 for m in 0..n_st {
                     let m_off = m * chunk;
                     if m_off >= sub {
@@ -7972,8 +7997,8 @@ impl Q4xEngine {
                         g1,
                         k1,
                         pool1,
-                        aux1.sel.ptr + (m_off * MAX_TOPK * 4) as u64,
-                        aux1.wts.ptr + (m_off * MAX_TOPK * 4) as u64,
+                        aux1.sel.ptr + (m_off * self.k0.moe_top_k * 4) as u64,
+                        aux1.wts.ptr + (m_off * self.k0.moe_top_k * 4) as u64,
                         aux1.x_f32.ptr,
                         aux1.xq.ptr,
                         aux1.xd.ptr,
@@ -8171,7 +8196,7 @@ impl Q4xEngine {
                 eprintln!(
                     "  [L20 M={sub} ExpertSplit] uniq_experts: GPU0={u0} + GPU1={u1} = {} / {} raw slots | GPU0 wait_gpu1={w_us:.1} us",
                     u0 + u1,
-                    sub * MAX_TOPK,
+                    sub * self.k0.moe_top_k,
                 );
             } else {
                 self.gpu0.wait_value(gpu1_flag, seq)?;
@@ -8333,7 +8358,7 @@ impl Q4xEngine {
             }
         }
         gpu.launch(
-            k.router_topk8_publish,
+            k.router_topk_publish,
             (t_len as u32, 1, 1),
             256,
             0,
@@ -8370,8 +8395,8 @@ impl Q4xEngine {
                 gpu,
                 k,
                 pool,
-                sc.moe_sel.ptr + (off * MAX_TOPK * 4) as u64,
-                sc.moe_wts.ptr + (off * MAX_TOPK * 4) as u64,
+                sc.moe_sel.ptr + (off * k.moe_top_k * 4) as u64,
+                sc.moe_wts.ptr + (off * k.moe_top_k * 4) as u64,
                 sc.mixed.ptr + (off * HIDDEN_DIM * 4) as u64,
                 sc.act_q8.ptr,
                 sc.act_d8.ptr,
@@ -10400,7 +10425,7 @@ impl Q4xEngine {
         )?;
         Self::run_moe_single_gpu(
             &self.gpu0,
-            &self.k0,
+            self.draft_kernels.as_ref().unwrap_or(&self.k0),
             &self.s0,
             &mtp.layer,
             false,
@@ -10963,7 +10988,7 @@ pub fn self_test_trellis() -> Result<()> {
     use q4x_core::trellis::{matvec_trellis, trellis_bytes};
 
     let gpu = Gpu::new(0)?;
-    let k = Kernels::load(&gpu)?;
+    let k = Kernels::load(&gpu, 8)?;
     let (n, cols) = (256usize, 256usize);
     let max_t = 16usize;
 
@@ -11167,4 +11192,92 @@ pub fn self_test_trellis() -> Result<()> {
         println!("  PASS dual-GPU cuBLAS BF16 on GPU1");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod routing_tests {
+    use super::*;
+    use Arg::{I, P};
+
+    #[test]
+    #[ignore = "requires an NVIDIA GPU matching CUDA_ARCHS"]
+    fn routed_weights_match_top_eight_denominator() -> Result<()> {
+        let gpu = Gpu::new(0)?;
+        // Ties, different permutations, and a large offset to exercise stable exponentiation.
+        let rows = [
+            [0.0f32; 256],
+            std::array::from_fn(|i| ((i * 37) % 256) as f32 * 0.125),
+            std::array::from_fn(|i| 1234.0 - ((i * 59) % 256) as f32 * 0.015625),
+        ];
+        let logits = gpu.upload(&rows)?;
+        let t = rows.len();
+        let x = gpu.alloc_zeroed(t * 2048 * 4)?;
+        let bf = gpu.alloc(t * 2048 * 2)?;
+        let q = gpu.alloc(t * 2048)?;
+        let scales = gpu.alloc(t * 64 * 2)?;
+        for width in [8, 16] {
+            let k = Kernels::load(&gpu, width)?;
+            let n = t * width;
+            for (path, kernel) in [
+                k.router_topk_publish,
+                k.router_topk_publish_q8,
+                k.router_topk_publish_t8_inline,
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let ids = gpu.alloc(n * 4)?;
+                let weights = gpu.alloc(n * 4)?;
+                let peer_ids = gpu.alloc(n * 4)?;
+                let peer_weights = gpu.alloc(n * 4)?;
+                let gate = gpu.upload(&[1.25f32, -0.5, 2.0])?;
+                let mut args = vec![
+                    P(logits.ptr),
+                    P(x.ptr),
+                    P(ids.ptr),
+                    P(weights.ptr),
+                    P(0),
+                    P(peer_ids.ptr),
+                    P(peer_weights.ptr),
+                ];
+                match path {
+                    0 => args.extend([P(bf.ptr), P(gate.ptr)]),
+                    1 => args.extend([P(q.ptr), P(scales.ptr), P(gate.ptr)]),
+                    _ => args.extend([
+                        P(bf.ptr),
+                        P(q.ptr),
+                        P(scales.ptr),
+                        P(gate.ptr),
+                        P(0),
+                        P(0),
+                        P(0),
+                        I(0),
+                    ]),
+                }
+                args.extend([I(t as i32), I(2048), I(1)]);
+                if path == 2 {
+                    args.push(I(1));
+                }
+                gpu.launch(kernel, (t as u32, 1, 1), 256, 0, &args)?;
+                gpu.sync()?;
+                let selected = gpu.download::<i32>(ids.ptr, n)?;
+                let w = gpu.download::<f32>(weights.ptr, n)?;
+                assert_eq!(gpu.download::<i32>(peer_ids.ptr, n)?, selected);
+                assert_eq!(gpu.download::<f32>(peer_weights.ptr, n)?, w);
+                assert_eq!(gpu.download::<f32>(gate.ptr, t)?, [1.25, -0.5, 2.0]);
+                for (token, row) in rows.iter().enumerate() {
+                    let mut order: Vec<usize> = (0..256).collect();
+                    order.sort_by(|&a, &b| row[b].total_cmp(&row[a]));
+                    let exp = |&i: &usize| (f64::from(row[i]) - f64::from(row[order[0]])).exp();
+                    let denom: f64 = order[..8].iter().map(exp).sum();
+                    for (j, id) in order[..width].iter().enumerate() {
+                        let slot = token * width + j;
+                        assert_eq!(selected[slot], *id as i32);
+                        assert!((f64::from(w[slot]) - exp(id) / denom).abs() < 1e-6);
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
 }

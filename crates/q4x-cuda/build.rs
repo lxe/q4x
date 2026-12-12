@@ -28,7 +28,13 @@ fn main() {
     // Target SM86 (RTX 3090 on .102) by default; override via CUDA_ARCHS="86,89,120"
     let archs = env::var("CUDA_ARCHS").unwrap_or_else(|_| "86".into());
 
-    let mut cmd = Command::new(&nvcc);
+    compile(&nvcc, &archs, "q4x.cu", &out);
+    // Compile only the MoE kernels a second time. The default engine never loads this module.
+    compile(&nvcc, &archs, "moe16.cu", &out.with_file_name("moe16.fatbin"));
+}
+
+fn compile(nvcc: &str, archs: &str, source: &str, out: &std::path::Path) {
+    let mut cmd = Command::new(nvcc);
     cmd.args([
         "--fatbin",
         "-std=c++17",
@@ -47,7 +53,7 @@ fn main() {
     if let Ok(d) = env::var("Q4X_KDEFS") {
         cmd.args(d.split_whitespace());
     }
-    cmd.args(["src/kernels/q4x.cu", "-o"]).arg(&out);
+    cmd.arg(format!("src/kernels/{source}")).arg("-o").arg(out);
 
     let st = cmd
         .status()
