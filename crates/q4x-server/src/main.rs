@@ -135,6 +135,9 @@ enum Cmd {
         /// Per-expert routing frequency ranking JSON (`expert-rank.json`) for 50/50 GPU split.
         #[arg(long)]
         rank: Option<PathBuf>,
+        /// Use identically formatted target routed experts from a second Q4X checkpoint.
+        #[arg(long, conflicts_with = "mock")]
+        expert_weights_from: Option<PathBuf>,
         /// Dual-GPU execution topology.
         #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
         topology: CliTopology,
@@ -235,6 +238,9 @@ enum Cmd {
         /// Expert ranking JSON for GPU0/GPU1 split.
         #[arg(long)]
         rank: Option<PathBuf>,
+        /// Use identically formatted target routed experts from a second Q4X checkpoint.
+        #[arg(long, conflicts_with = "mock")]
+        expert_weights_from: Option<PathBuf>,
         /// Dual-GPU topology.
         #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
         topology: CliTopology,
@@ -320,6 +326,9 @@ enum Cmd {
         /// Expert ranking JSON.
         #[arg(long)]
         rank: Option<PathBuf>,
+        /// Use identically formatted target routed experts from a second Q4X checkpoint.
+        #[arg(long, conflicts_with = "mock")]
+        expert_weights_from: Option<PathBuf>,
         /// Dual-GPU topology.
         #[arg(long, value_enum, default_value_t = CliTopology::ExpertSplit)]
         topology: CliTopology,
@@ -501,6 +510,7 @@ async fn main() -> Result<()> {
             vision_tower,
             draft_vocab,
             rank,
+            expert_weights_from,
             topology,
             spec,
             burst_edit,
@@ -662,6 +672,7 @@ async fn main() -> Result<()> {
                         mtp_path: mtp,
                         draft_vocab_path: draft_vocab,
                         expert_rank_path: rank,
+                        expert_weights_from,
                         topology: eff_topo,
                         spec_mode,
                         kv_mode: kv_mode.into(),
@@ -706,7 +717,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, kv_mode, moe_top_k, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_attn_overlays, parsed_lm_overlays, parsed_writer_overlays);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, vision_tower, draft_vocab, rank, expert_weights_from, kv_mode, moe_top_k, gpu0_expert_frac, device, replicas, gpus, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, parsed_attn_overlays, parsed_lm_overlays, parsed_writer_overlays);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -751,6 +762,7 @@ async fn main() -> Result<()> {
             model,
             ple,
             rank,
+            expert_weights_from,
             topology,
             kv_mode,
             moe_top_k,
@@ -819,6 +831,7 @@ async fn main() -> Result<()> {
                         mtp_path: None,
                         draft_vocab_path: None,
                         expert_rank_path: rank,
+                        expert_weights_from,
                         topology: topology.into(),
                         spec_mode: SpecMode::None,
                         kv_mode: kv_mode.into(),
@@ -874,7 +887,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, rank, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_attn_overlay, eval_lm_head_overlay, eval_writer_overlay);
+                    let _ = (model, ple, rank, expert_weights_from, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, ctx, teacher, per_pos, max_seqs, eval_attn_overlay, eval_lm_head_overlay, eval_writer_overlay);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -890,6 +903,7 @@ async fn main() -> Result<()> {
             mtp,
             draft_vocab,
             rank,
+            expert_weights_from,
             topology,
             kv_mode,
             moe_top_k,
@@ -967,6 +981,7 @@ async fn main() -> Result<()> {
                         mtp_path: mtp,
                         draft_vocab_path: draft_vocab,
                         expert_rank_path: rank,
+                        expert_weights_from,
                         topology: topology.into(),
                         spec_mode,
                         kv_mode: kv_mode.into(),
@@ -995,7 +1010,7 @@ async fn main() -> Result<()> {
                 }
                 #[cfg(not(feature = "cuda"))]
                 {
-                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, burst_edit);
+                    let _ = (model, ple, dflash2, dflash2_config, mtp, draft_vocab, rank, expert_weights_from, topology, kv_mode, moe_top_k, gpu0_expert_frac, device, loop_dir, loop_depth, loop_cd_omega, control_vector, cvec_mode, cvec_layer_start, cvec_layer_end, burst_edit);
                     bail!(
                         "binary built without `--features cuda`; rebuild with `--features cuda` or pass `--mock`"
                     );
@@ -1018,6 +1033,21 @@ fn parse_moe_top_k(s: &str) -> Result<usize, String> {
 #[cfg(test)]
 mod routing_tests {
     use super::*;
+
+    #[test]
+    fn expert_source_is_optional_and_requires_real_inference() {
+        for command in ["serve", "bench", "eval"] {
+            let path = |args: &[&str]| match Cli::try_parse_from(args).unwrap().cmd {
+                Cmd::Serve { expert_weights_from, .. }
+                | Cmd::Bench { expert_weights_from, .. }
+                | Cmd::Eval { expert_weights_from, .. } => expert_weights_from,
+            };
+            assert_eq!(path(&["q4x", command]), None);
+            let flag = "--expert-weights-from";
+            assert_eq!(path(&["q4x", command, flag, "s.q4x"]), Some(PathBuf::from("s.q4x")));
+            assert!(Cli::try_parse_from(["q4x", command, "--mock", flag, "s.q4x"]).is_err());
+        }
+    }
 
     #[test]
     fn serve_routing_is_opt_in() {

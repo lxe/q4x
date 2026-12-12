@@ -1420,6 +1420,7 @@ fn load_layer(
     repack0: Kernel,
     repack1: Option<Kernel>,
     src: &WeightSource<'_>,
+    expert_src: &WeightSource<'_>,
     cfg: &Qwen4TextConfig,
     layer_prefix: &str,
     layer_idx: usize,
@@ -1535,7 +1536,7 @@ fn load_layer(
 
     let experts_g0 = upload_expert_pool(
         gpu0,
-        src,
+        expert_src,
         layer_prefix,
         layer_idx,
         is_mtp,
@@ -1546,7 +1547,7 @@ fn load_layer(
         if !g1_experts.is_empty() {
             Some(upload_expert_pool(
                 g1,
-                src,
+                expert_src,
                 layer_prefix,
                 layer_idx,
                 is_mtp,
@@ -1581,6 +1582,7 @@ pub struct LoadOptions {
     pub mtp_path: Option<PathBuf>,
     pub draft_vocab_path: Option<PathBuf>,
     pub expert_rank_path: Option<PathBuf>,
+    pub expert_weights_from: Option<PathBuf>,
     pub topology: Topology,
     pub load_mtp: bool,
     pub gpu0_expert_frac: Option<f32>,
@@ -1653,6 +1655,34 @@ impl ModelWeights {
         } else {
             WeightSource::Bf16St(bf16_st_holder.as_ref().unwrap())
         };
+
+        // Keep attention, shared experts, routing gates and the MTP draft on their
+        // original sources. Only the target's routed matrices may be replaced.
+        let expert_file = if let Some(path) = &opts.expert_weights_from {
+            let file = Q4xFile::open(path)
+                .with_context(|| format!("open expert weights {}", path.display()))?;
+            let base = q4x_holder.as_ref().context("--expert-weights-from requires a Q4X base")?;
+            for layer in 0..tc.num_hidden_layers {
+                for proj in ["gate_up_proj", "down_proj"] {
+                    let name = format!("model.language_model.layers.{layer}.mlp.experts.{proj}");
+                    let a = base.meta(&name)?;
+                    let b = file.meta(&name)?;
+                    if a.shape != b.shape
+                        || a.dtype != b.dtype
+                        || a.nbytes != b.nbytes
+                        || serde_json::to_value(&a.meta)? != serde_json::to_value(&b.meta)?
+                    {
+                        bail!("incompatible expert format for {name} in --expert-weights-from");
+                    }
+                }
+            }
+            eprintln!("[q4x] using routed experts from {}", path.display());
+            Some(file)
+        } else {
+            None
+        };
+        let expert_override = expert_file.as_ref().map(WeightSource::Q4x);
+        let expert_src = expert_override.as_ref().unwrap_or(&src);
 
         let repack0 = gpu0.kernel("repack_q8_0_to_planar")?;
         let repack1 = match gpu1 {
@@ -1748,6 +1778,7 @@ impl ModelWeights {
                 repack0,
                 repack1,
                 &src,
+                expert_src,
                 tc,
                 &pfx,
                 l,
@@ -1945,6 +1976,7 @@ impl ModelWeights {
                 None,
                 repack0,
                 None,
+                mtp_src,
                 mtp_src,
                 tc,
                 "mtp.layers.0",

@@ -107,6 +107,19 @@ The [token_alpha experiment](https://github.com/sgl-project/sglang/issues/57122)
 
 Routing width applies to all requests on the server. To test Swift with expanded routing, add `--moe-top-k 16 --attn-overlay swift=/path/to/swift-attn-overlay.q4x` to the launch command and request `Qwen4-35B-A3B:swift`. Check `moe_top_k` on `/health`. Restart without `--moe-top-k` to restore stock routing. The sampling parameter `top_k` still controls vocabulary selection.
 
+## Expert calibration for Swift
+
+Q4x can use the compressed experts from standalone Swift while keeping the original attention choices. With a compatible base Q4X checkpoint, add both flags to the server command.
+
+```sh
+--expert-weights-from /path/to/swift-qwen4-best-v2.q4x \
+--attn-overlay swift=/path/to/swift-attn-overlay.q4x
+```
+
+`Qwen4-35B-A3B:swift` then selects Swift attention with Swift-calibrated experts. The unsuffixed model keeps the original attention. **Every route shares the selected expert weights**, including the unsuffixed route. Restart without `--expert-weights-from` for the original base quantization. The expert count remains independent of this option.
+
+`serve`, `eval` and `bench` accept the flag. The loader checks the shape, data type, byte count and quantization metadata of the stacked gate/up and down matrices for every target layer. It uploads each expert only once. Routing gates, shared experts, embeddings and draft weights keep their original sources. Use two quantizations of the same underlying experts. Matching layouts alone cannot establish that the original weights agree.
+
 ## Runtime Overlays & Fine-Tunes
 
 `q4x` supports loading attention overlays, style tunes, and uncensored/abliterated writer overlays directly on top of the base checkpoint with **0 ms reload time** and isolated prefix caches. Switch between base and overlay combinations per request or from the WebUI model dropdown.

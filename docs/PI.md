@@ -6,6 +6,10 @@ This profile starts Pi on `Qwen4-35B-A3B:swift` at low reasoning effort. Q4x use
 
 Load the [Swift attention overlay](https://huggingface.co/lxe/Swift-Qwen4-35B-A3B-q4x-overlay) by adding `--attn-overlay swift=/path/to/swift-attn-overlay.q4x` to the [Q4x launch command](../README.md#quick-start). Leave `--moe-top-k` at its default of eight. Check that `/health` lists the Swift model, reports `moe_top_k` as 8 and has a `ctx` of 524288.
 
+Q4x keeps the model in GPU memory while the server runs. Starting a new Pi session reuses those weights. A server dedicated to Swift can load the standalone Swift checkpoint directly, with Pi configured to request the model ID that server advertises.
+
+For [Swift-calibrated experts](../README.md#expert-calibration-for-swift), add `--expert-weights-from /path/to/swift-qwen4-best-v2.q4x` to the server alongside the attention overlay. Pi uses the same model IDs. Every model on that server shares those experts. For a stock base comparison, omit the expert override and select the unsuffixed model.
+
 The example files target Pi 1.10.0 and a Q4x server on localhost port 8090. Change `providers.q4x.baseUrl` in [models.json](../examples/pi/models.json) for a remote host. The example assumes a server without authentication.
 
 To try the profile separately from an existing Pi configuration, run these commands from the Q4x repository root.
