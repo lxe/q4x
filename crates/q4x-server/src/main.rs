@@ -147,6 +147,9 @@ enum Cmd {
         /// Enable Burst Speculative Editing (warm forward-cursor re-locking, AIMD bursts up to 128 rows, hybrid MTP/lookup blending, OpenAI `prediction` buffers).
         #[arg(long)]
         burst_edit: bool,
+        /// Preserve `<think>` blocks from earlier user turns in chat history (default false: strips prior user turns' thinking while preserving interleaved thinking inside the current user turn).
+        #[arg(long)]
+        preserve_thinking: bool,
         /// QSA KV cache precision (`int8`, `nvfp4`, or `fp16`).
         #[arg(long, value_enum, default_value_t = CliKvMode::Int8)]
         kv_mode: CliKvMode,
@@ -514,6 +517,7 @@ async fn main() -> Result<()> {
             topology,
             spec,
             burst_edit,
+            preserve_thinking,
             kv_mode,
             moe_top_k,
             gpu0_expert_frac,
@@ -744,6 +748,7 @@ async fn main() -> Result<()> {
                     writer_overlays: cfg_writer_specs,
                     burst_edit,
                     moe_top_k,
+                    preserve_thinking,
                     ..Default::default()
                 },
             );

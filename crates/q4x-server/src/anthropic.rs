@@ -130,7 +130,13 @@ pub async fn messages(
             }
         };
 
-    let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
+    let prompt_ids = match st.tok.render_chat_tokens_with_preserve(
+        &messages,
+        &tools,
+        effort,
+        true,
+        st.cfg.preserve_thinking,
+    ) {
         Ok(ids) => ids,
         Err(e) => {
             return anthropic_error(

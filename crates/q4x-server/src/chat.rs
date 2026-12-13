@@ -183,6 +183,23 @@ pub trait ChatTokenizer: Send + Sync {
         tools: &[CanonicalTool],
         reasoning_effort: ReasoningEffort,
         add_generation_prompt: bool,
+    ) -> Result<Vec<u32>> {
+        self.render_chat_tokens_with_preserve(
+            messages,
+            tools,
+            reasoning_effort,
+            add_generation_prompt,
+            false,
+        )
+    }
+
+    fn render_chat_tokens_with_preserve(
+        &self,
+        messages: &[CanonicalMessage],
+        tools: &[CanonicalTool],
+        reasoning_effort: ReasoningEffort,
+        add_generation_prompt: bool,
+        preserve_thinking: bool,
     ) -> Result<Vec<u32>>;
 
     fn decode_tokens(&self, ids: &[u32]) -> String;
@@ -1093,12 +1110,13 @@ impl ChatTokenizer for MockTokenizer {
         self.ctrl
     }
 
-    fn render_chat_tokens(
+    fn render_chat_tokens_with_preserve(
         &self,
         messages: &[CanonicalMessage],
         tools: &[CanonicalTool],
         reasoning_effort: ReasoningEffort,
         add_generation_prompt: bool,
+        preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
         let mut out = Vec::new();
 
@@ -1136,13 +1154,16 @@ impl ChatTokenizer for MockTokenizer {
         self.push_plain(&mut out, "\n");
 
         let start_idx = usize::from(has_explicit_system);
-        for msg in &messages[start_idx..] {
+        let last_user_idx = messages.iter().rposition(|m| m.role == "user");
+        for (idx, msg) in messages.iter().enumerate().skip(start_idx) {
             out.push(self.ctrl.im_start);
             self.push_plain(&mut out, &msg.role);
             self.push_plain(&mut out, "\n");
             if msg.role == "assistant" {
                 out.push(self.ctrl.think_start);
-                if reasoning_effort != ReasoningEffort::Off {
+                let keep_rc = preserve_thinking
+                    || last_user_idx.map_or(true, |lu| idx >= lu);
+                if reasoning_effort != ReasoningEffort::Off && keep_rc {
                     if let Some(rc) = &msg.reasoning_content {
                         self.push_plain(&mut out, rc);
                     }
@@ -1236,12 +1257,13 @@ impl ChatTokenizer for q4x_core::tokenizer::Qwen4Tokenizer {
         }
     }
 
-    fn render_chat_tokens(
+    fn render_chat_tokens_with_preserve(
         &self,
         messages: &[CanonicalMessage],
         tools: &[CanonicalTool],
         reasoning_effort: ReasoningEffort,
         add_generation_prompt: bool,
+        preserve_thinking: bool,
     ) -> Result<Vec<u32>> {
         use q4x_core::tokenizer::{
             ChatEncodeOpts, ChatMessage, ContentPart, MessageContent,
@@ -1306,7 +1328,7 @@ impl ChatTokenizer for q4x_core::tokenizer::Qwen4Tokenizer {
             add_generation_prompt,
             enable_thinking: None,
             reasoning_effort: Some(core_effort),
-            preserve_thinking: true,
+            preserve_thinking,
         };
 
         let tools_arg = (!core_tools.is_empty()).then_some(core_tools.as_slice());
@@ -1460,5 +1482,71 @@ mod tests {
             .unwrap_or_else(|e| panic!("streamed JSON invalid: {e}\n{args_streamed}"));
         assert_eq!(reparsed["path"], "cube.py");
         assert_eq!(reparsed["content"], code);
+    }
+
+    #[test]
+    fn preserve_thinking_false_strips_only_prior_user_turns_and_keeps_interleaved() {
+        let tok = MockTokenizer::new();
+        let msgs = vec![
+            CanonicalMessage {
+                role: "user".into(),
+                content: "First question".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                image_count: 0,
+            },
+            CanonicalMessage {
+                role: "assistant".into(),
+                content: "First answer".into(),
+                reasoning_content: Some("OLD_THINK_FROM_TURN_1".into()),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                image_count: 0,
+            },
+            CanonicalMessage {
+                role: "user".into(),
+                content: "Second question".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                image_count: 0,
+            },
+            CanonicalMessage {
+                role: "assistant".into(),
+                content: String::new(),
+                reasoning_content: Some("CURRENT_INTERLEAVED_THINK".into()),
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                image_count: 0,
+            },
+            CanonicalMessage {
+                role: "tool".into(),
+                content: "tool output".into(),
+                reasoning_content: None,
+                tool_calls: vec![],
+                tool_call_id: None,
+                name: None,
+                image_count: 0,
+            },
+        ];
+
+        let stripped_ids = tok
+            .render_chat_tokens_with_preserve(&msgs, &[], ReasoningEffort::Xhigh, true, false)
+            .unwrap();
+        let stripped = tok.decode_tokens(&stripped_ids);
+        assert!(!stripped.contains("OLD_THINK_FROM_TURN_1"), "prior user turn thinking should be stripped");
+        assert!(stripped.contains("CURRENT_INTERLEAVED_THINK"), "current turn interleaved thinking must be kept");
+
+        let preserved_ids = tok
+            .render_chat_tokens_with_preserve(&msgs, &[], ReasoningEffort::Xhigh, true, true)
+            .unwrap();
+        let preserved = tok.decode_tokens(&preserved_ids);
+        assert!(preserved.contains("OLD_THINK_FROM_TURN_1"));
+        assert!(preserved.contains("CURRENT_INTERLEAVED_THINK"));
     }
 }

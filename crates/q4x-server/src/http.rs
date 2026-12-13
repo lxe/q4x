@@ -52,6 +52,9 @@ pub struct ServerConfig {
     /// Whether Burst Speculative Editing (`--burst-edit`) is enabled by default.
     pub burst_edit: bool,
     pub moe_top_k: usize,
+    /// Whether to preserve `<think>` blocks from earlier user turns (`false` strips prior user turns'
+    /// thinking while keeping interleaved thinking within the current user turn).
+    pub preserve_thinking: bool,
 }
 
 impl Default for ServerConfig {
@@ -71,6 +74,7 @@ impl Default for ServerConfig {
             writer_overlays: Vec::new(),
             burst_edit: false,
             moe_top_k: 8,
+            preserve_thinking: false,
         }
     }
 }
@@ -430,7 +434,8 @@ async fn health(State(st): State<Arc<AppState>>) -> Response {
             "vision": st.engine.supports_vision(),
             "spec_mode": st.engine.spec_mode().as_str(),
             "moe_top_k": st.cfg.moe_top_k,
-            "burst_edit": st.cfg.burst_edit
+            "burst_edit": st.cfg.burst_edit,
+            "preserve_thinking": st.cfg.preserve_thinking
         })),
     )
         .into_response()

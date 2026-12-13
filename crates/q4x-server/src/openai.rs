@@ -90,6 +90,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub enable_thinking: Option<bool>,
     #[serde(default)]
+    pub preserve_thinking: Option<bool>,
+    #[serde(default)]
     pub chat_template_kwargs: Option<ChatTemplateKwargs>,
     /// Per-request toggle for loaded runtime control vector (`false` sets scale=0.0).
     #[serde(default)]
@@ -198,6 +200,8 @@ pub struct ChatTemplateKwargs {
     pub enable_thinking: Option<bool>,
     #[serde(default)]
     pub reasoning_effort: Option<String>,
+    #[serde(default)]
+    pub preserve_thinking: Option<bool>,
 }
 
 pub async fn chat_completions(
@@ -249,8 +253,18 @@ pub async fn chat_completions(
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
     let single_tool = req.parallel_tool_calls == Some(false);
+    let preserve_thinking = req
+        .preserve_thinking
+        .or_else(|| req.chat_template_kwargs.as_ref().and_then(|k| k.preserve_thinking))
+        .unwrap_or(st.cfg.preserve_thinking);
 
-    let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
+    let prompt_ids = match st.tok.render_chat_tokens_with_preserve(
+        &messages,
+        &tools,
+        effort,
+        true,
+        preserve_thinking,
+    ) {
         Ok(ids) => ids,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
@@ -872,7 +886,13 @@ pub async fn responses(
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
     let single_tool = req.parallel_tool_calls == Some(false);
-    let prompt_ids = match st.tok.render_chat_tokens(&messages, &tools, effort, true) {
+    let prompt_ids = match st.tok.render_chat_tokens_with_preserve(
+        &messages,
+        &tools,
+        effort,
+        true,
+        st.cfg.preserve_thinking,
+    ) {
         Ok(ids) => ids,
         Err(e) => return openai_error(StatusCode::BAD_REQUEST, "invalid_request_error", e.to_string()),
     };
