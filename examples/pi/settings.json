@@ -12,6 +12,62 @@
       "q4x/Qwen4-35B-A3B:swift": {
         "reserveTokens": 393216,
         "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:styletune": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:uncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:openuncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:orcarouter": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:styletune+uncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:styletune+openuncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:styletune+orcarouter": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+styletune": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+uncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+openuncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+orcarouter": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+styletune+uncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+styletune+openuncensored": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
+      },
+      "q4x/Qwen4-35B-A3B:swift+styletune+orcarouter": {
+        "reserveTokens": 393216,
+        "keepRecentTokens": 32768
       }
     }
   }
